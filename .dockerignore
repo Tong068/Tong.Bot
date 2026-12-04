@@ -1,0 +1,11 @@
+.git
+.private
+data
+artifacts
+**/bin
+**/obj
+**/node_modules
+**/dist
+.env
+**/*.log
+**/*.tongstate

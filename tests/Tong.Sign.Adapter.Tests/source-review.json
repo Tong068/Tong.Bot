@@ -1,0 +1,174 @@
+{
+  "recorded_at_utc": "2026-12-04T11:41:10.391293+00:00",
+  "source_repository": "F:\\备份\\Lagrange.Core",
+  "source_head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+  "source_tracked_dirty_paths": [
+    "Lagrange.Core/Common/Entity/BotSsoPacket.cs",
+    "Lagrange.Core/Common/TongMacSdkClient.cs",
+    "Lagrange.Core/Common/TongMacSignProvider.cs",
+    "Lagrange.Core/Internal/Context/PacketContext.Mac.cs",
+    "Lagrange.Core/Internal/Context/TongLoginBridge.cs",
+    "Lagrange.Core/Internal/Packets/Struct/SsoPacker.cs",
+    "docs/tong-mac-sdk.md",
+    "docs/tong-mac-source.json",
+    "tests/Tong.Adapter.Tests/MacIntegrationChecks.cs"
+  ],
+  "source_root_license_files": [],
+  "reused_test_inputs": [
+    {
+      "path": "tests/Tong.Adapter.Tests/Program.cs",
+      "sha256": "0bd59e0989f9eddca164edfc89780e005f3da6e893db28e36a20075219bfad26"
+    },
+    {
+      "path": "tests/Tong.Adapter.Tests/MacIntegrationChecks.cs",
+      "sha256": "7970e8fd3d44766a1ea57ac6e018bbc2668a168a41229db6d020276c6adee5bc"
+    },
+    {
+      "path": "tests/Tong.Adapter.Tests/EasyLoginChecks.cs",
+      "sha256": "9e6b79534534e1b5922256a4f3113c2e5bc51f7f29e96e394daafaf70daffb47"
+    }
+  ],
+  "reviewed_contract_docs": [
+    {
+      "path": "F:\\备份\\Tong.sign\\docs\\http-protocol.md",
+      "sha256": "8f51e920db374ad2a79528e776d950df20de7a481b89eef7e55b2182da2fb4f9"
+    },
+    {
+      "path": "F:\\备份\\Tong.sign\\docs\\sign-service.md",
+      "sha256": "07902cf71bb9fbe85610810f6dbbcfefdc0e466d8216fa45e525b9b4ffef42c0"
+    },
+    {
+      "path": "F:\\备份\\Tong.sign\\docs\\linux-o3.md",
+      "sha256": "174d9792247c0673a0cc757c430bda530af33d353298c707b0fda16779e47079"
+    },
+    {
+      "path": "F:\\备份\\Tong.sign\\docs\\macos-o3.md",
+      "sha256": "9bbccccc83af955eeefccfb6bdbbdacb081f3965407efcbd601c3b90b40819b2"
+    },
+    {
+      "path": "F:\\备份\\Tong.sign\\docs\\macos-sdk-api.md",
+      "sha256": "87cde70c8569cabe98d56994b8a42f7da537060a732b068a488ba76bfa7cd2f3"
+    }
+  ],
+  "four_project_source_count": 456,
+  "four_project_target_count": 457,
+  "source_digest": "51ab8524a29ef611dadafd07208b8ba70692c0f9c40adf86fb06362b187e190c",
+  "target_digest": "fb2c73f2bfd682e4638cf129895937656e6d16613798783b23275124a2aac324",
+  "copied_source_differences": [
+    {
+      "path": "Lagrange.Core/BotContext.cs",
+      "source_sha256": "fb4f43ed907bfabcbf80d2636dd639e2d99664834ed70c5f447c11367b7c0f0d",
+      "target_sha256": "af0067df3703ee93655729c869e5486769e147cefa856d5b95898e60d229db11"
+    },
+    {
+      "path": "Lagrange.Core/Common/BotKeystore.cs",
+      "source_sha256": "bc60ced668785d43585d19faa2641113697e5e8b342549dfed3060f8b645b07e",
+      "target_sha256": "53beedb703b3a698273328f3572b853f0962ad05b3640ca49fface6c627a1315"
+    },
+    {
+      "path": "Lagrange.Core/Common/TongMacSdkClient.cs",
+      "source_sha256": "eac09ccf7b7d214216d75035c64ca237494e903da81ad685ede3df65bba30f28",
+      "target_sha256": "891d1ffd0dadad25c0fb5ab54315cd5b7f8e86229263735baa43d71416003d8b"
+    },
+    {
+      "path": "Lagrange.Core/Common/TongMacSignProvider.cs",
+      "source_sha256": "525db286e627db9c280461b6051e9c9141dc1ad0c8d22a26c44b93c84f8cd93d",
+      "target_sha256": "8ba8006bb45e2b571fc2b6fdfe88bedff6226e9864328db265d50928c32b28c2"
+    },
+    {
+      "path": "Lagrange.Core/Common/TongSignProvider.Runtime.cs",
+      "source_sha256": null,
+      "target_sha256": "396d68de3f095b63265f451486e7150840bd1975d029cb113c7cfb1ef6d25a94"
+    },
+    {
+      "path": "Lagrange.Core/Common/TongSignProvider.cs",
+      "source_sha256": "9685e2cc7388e1ab1362dbb5d70f1c3b72189eb09bd8602ce195e624e31c04eb",
+      "target_sha256": "3137ca138e502ee0055dfcf3b49ae08b0e3ce51b5c5d77e5865dddf517af7cf7"
+    },
+    {
+      "path": "Lagrange.Core/Events/EventInvoker.cs",
+      "source_sha256": "c8e2a0473dc85c250f1eb9965e538adc9f8fa804c9ef8528d048f8ac1a5d56ea",
+      "target_sha256": "3412032b69a7d7452f0ee2f706d1ee586cd9c789e5574474d00e41a991c667e5"
+    },
+    {
+      "path": "Lagrange.Core/Internal/Context/EventContext.cs",
+      "source_sha256": "fe8a8726abc22b1872fcdf1e41e48bf47cf86d527b11dcf67088127648ff6253",
+      "target_sha256": "6138999c3add979f65c1ff25b77afb350c9f54ef61820d5a90ff7a2c6c2213c1"
+    },
+    {
+      "path": "Lagrange.Core/Internal/Context/PacketContext.Tong.cs",
+      "source_sha256": "77f8accf2d50bdb85cde25048580239c231212067877db090245d81c91e5df15",
+      "target_sha256": "3d8f474a30b3479fbcecf8b68d9cc0561aa40ccb9cfae58944a2e3063c5262fd"
+    },
+    {
+      "path": "Lagrange.Core/Internal/Context/ServiceContext.cs",
+      "source_sha256": "9d3d99c0790f4286c620db592c49dbbee5b33cac857e11d7c0dc812e7c51cb9b",
+      "target_sha256": "5665c7065014673597daca0e5cfbba41552047d102e01deef657aafd983171d4"
+    },
+    {
+      "path": "Lagrange.Core/Internal/Logic/WtExchangeLogic.cs",
+      "source_sha256": "7369f8cada2109f42431321230f338c51f782338f8ee8ae2de2ffcdc633e99ec",
+      "target_sha256": "6978f737d2523354570765d8dea5229fb3b244388a6da2018440e01a75dc3a5e"
+    },
+    {
+      "path": "Lagrange.Core/Internal/Packets/Struct/SsoPacker.cs",
+      "source_sha256": "61b298e5471ec6924d4f83c37f7e6f2337279e9310f06149c902e430c5d75ee4",
+      "target_sha256": "516c9c9980ceb82a7ac2dd2d9a999064a193b080c9eef20435ed8927118bf8db"
+    },
+    {
+      "path": "Lagrange.Core/Internal/Services/System/InfoSyncService.cs",
+      "source_sha256": "add2cd55f0874d9fafae386413837f22e8db0f6efd845f540a149f3a6cad01d3",
+      "target_sha256": "574bc278b60db919d313268117d94ddbbefc1d60d9748d861b6b39b998923f2b"
+    },
+    {
+      "path": "Lagrange.Core/Message/Entities/FaceEntity.cs",
+      "source_sha256": "fc40f04397f99ca92f1b9582839c9c4e83a2c7f6940c4fac62ddc0c82625d731",
+      "target_sha256": "818686d0415e88ae06c547b0c862de178cdd20be5560d1fc2ed20de11d0fdf30"
+    }
+  ],
+  "test_source_sha256": {
+    "EasyLoginChecks.cs": "3ae7529822002e083f929da208cba90761a6a3f533cef38dc5af0ec2ac92a0dd",
+    "MacIntegrationChecks.cs": "21897fc004432801f7c1e46102a4bf3a199897e601e0ce61d3d08786723cb3bc",
+    "Program.cs": "4cb7333f039901ad8466fc3c8ad40ad4a42946c577ea36f525a0fc478a68db9a",
+    "SignContractChecks.cs": "37e60d757b45044f300fb0d62551e44965d4abf1848e517602d3f26e22ea406f"
+  },
+  "scope": "Source/build snapshot only; no config, credentials, session, QR or production logs read. Runtime agent changes are recorded, not authored by this test task.",
+  "latest_validation": {
+    "recorded_at_utc": "2026-12-04T11:41:10.391293+00:00",
+    "sdk": "10.0.404",
+    "command": "./scripts/test-sign-contracts.ps1 -NoRestore",
+    "full_reruns_after_user_instruction": 1,
+    "build_warnings": 0,
+    "build_errors": 0,
+    "ported_checks_passed": 58,
+    "additional_groups_passed": 8,
+    "additional_groups_failed": 0,
+    "exit_code": 0,
+    "failure": null,
+    "o3_regression": {
+      "sso_retcode": -7,
+      "response_body_hex": "0405",
+      "expected_body_bytes": 2,
+      "observed_body_bytes": 2,
+      "status": "passed"
+    },
+    "input_digest_before_build": "fb2c73f2bfd682e4638cf129895937656e6d16613798783b23275124a2aac324",
+    "input_digest_after_run": "fb2c73f2bfd682e4638cf129895937656e6d16613798783b23275124a2aac324",
+    "source_changes_during_validation": [],
+    "synthetic_run_output_sha256": "b9ddaf6846a21c69f06f21309a0539bdde015fd05bdeb1ba91d7bfd053a72a15",
+    "assemblies": {
+      ".artifacts\\bin\\Tong.Sign.Adapter.Tests\\release\\Lagrange.Core.dll": "2dcbc46b1c698f6ee93d2299c7cab1fdc20635dc45178eee4a63bdd70305a64c",
+      ".artifacts\\bin\\Tong.Sign.Adapter.Tests\\release\\Lagrange.Proto.dll": "d702710954e125f9aa2f9a5b9468efc3e6386110d0578b2419e02cf2c69ee40f",
+      ".artifacts\\bin\\Tong.Sign.Adapter.Tests\\release\\Tong.Adapter.Tests.dll": "a153057dbd4c54a9b71eaa98483ccb2e482662c2300f959fc0e48edd18e0dfa1"
+    }
+  },
+  "reported_live_validation": {
+    "source": "Explicit user/main-agent report in this task, 2026-12-04; not executed or independently inspected by the offline validation agent",
+    "sign_health_and_capability": "both profiles available",
+    "mac_qr_login": "passed",
+    "mac_token_ready": true,
+    "specified_group_text_send": "passed",
+    "real_qq_push": "passed",
+    "migration": "resumption pending; no completion claim"
+  }
+}

@@ -1,0 +1,14 @@
+.private/
+data/
+**/bin/
+**/obj/
+**/node_modules/
+web/dist/
+src/Tong.Bot/wwwroot/
+.env
+*.user
+*.log
+*.tongstate
+artifacts/
+**/__pycache__/
+*.pyc
