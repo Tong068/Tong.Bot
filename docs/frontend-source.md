@@ -1,6 +1,8 @@
-# Tong 管理前端来源与实现说明
+## 历史实现记录
 
-## 原创实现边界
+本文保留了分阶段的实现记录；其中初版配色、旧 API 细节、旧构建编号和前期验证结果均为历史记录。当前管理页面构建到 `web/dist`，由 Rust 服务挂载在 `/admin/`，只调用 Tong.Bot `/admin/api`。当前协议与迁移边界以本节接口表、[管理 API](admin-api.md) 和[验证记录](validation.md)为准。
+
+## 初版原创实现边界（历史记录）
 
 2026-12-04，按用户变更后的授权方向：只参考 SnowLuma 的功能和交互需求，独立实现 Tong 管理前端。此次没有复制、移植、改名复用 SnowLuma 的组件实现、样式、图片、图标、字体、资源或依赖配置；没有声称获得其代码的派生或再分发授权。功能参考不是代码来源。
 
@@ -49,11 +51,11 @@ npm.cmd test --prefix web
 npm.cmd run build --prefix web
 ```
 
-生产输出到 `src/Tong.Bot/wwwroot`；入口 `/admin/`，哈希导航，无 Node 生产服务。资源 URL 为 `/admin/assets/...`，由 .NET 的 `/admin` 静态目录映射提供。遵循 [Vite 输出目录文档](https://vite.dev/config/build-options#build-outdir)，`emptyOutDir:false` 避免清空共享后端目录；发布应从干净构建目录打包或由发布流程管理旧哈希资源。
+生产输出到 `web/dist`；入口 `/admin/`，哈希导航，无 Node 生产服务。资源 URL 为 `/admin/assets/...`，由 Rust 服务的静态目录 fallback 提供。构建只清理由 Vite 专用的 `web/dist`；Docker 和 Rust 部署都直接打包该目录。
 
 开发命令 `npm.cmd run dev --prefix web`，默认代理 `http://127.0.0.1:5080`。可设置 `TONG_API_PROXY`；代理保留 Origin，服务端 `AdminOrigin` 必须与开发页面的实际 Origin 一致。生产始终同源。
 
-依赖由 `web/package-lock.json` 锁定。运行时代码第三方许可证随 `web/public/third-party-licenses.txt` 进入 wwwroot。编译器、测试框架与构建工具只用于开发。
+依赖由 `web/package-lock.json` 锁定。运行时代码第三方许可证随 `web/public/third-party-licenses.txt` 进入 `web/dist`，再由部署打包到静态目录。编译器、测试框架与构建工具只用于开发。
 
 ## 实际接口约定与差异
 
@@ -63,7 +65,7 @@ npm.cmd run build --prefix web
 | --- | --- |
 | session / auth | `GET /session`，含可选 initialized；`POST /auth/login` 和 `/auth/logout`；401 返回登录页，无 mutation 自动重试 |
 | instances | 直接数组 InstanceStatus camelCase；创建、修改、start/stop/logout、图片二维码；每 5 秒可见页面刷新 |
-| 设备 | 仅未 bound 且 offline/stopped/logged_out/error，connected/online 均 false 时可改名；Mac 型号不可编辑；后端仍为最终校验 |
+| 设备 | Rust 后端当前只创建 Linux profile；仅未绑定且离线实例允许编辑设备名，限 ASCII 字母、数字、下划线和短横线；后端负责最终校验 |
 | QR | 带会话 GET 图片 blob，每 5 秒更新；实例 online 后停止获取，组件退出 revoke object URL |
 | nodes | OneBotNodeStatus 数组：id/transport/instanceId/state/updatedAt/error/sent/failures/lost；独立于 QQ 状态；全局 http_api/forward_ws 的 listening 标记可用，区分监听入口与已连接节点 |
 | sign/status | configured/healthy/error/hostOs?/hostArch?/profiles；服务端约 10 秒缓存，无账号也显示独立健康；与账号 tokenReady 区分 |
@@ -71,9 +73,9 @@ npm.cmd run build --prefix web
 | debug/call | `{instanceId,action,params}`；展示 OneBot status/retcode/data 和耗时；写操作显式确认后执行；未知发送结果不自动重试 |
 | debug/upload | multipart file，仅 PNG/JPEG/GIF/WEBP、最大 512 KiB；返回 file/size/mediaType；仅填入 image.data.file，不触发 QQ 发送 |
 | 消息构建 | 文本、at、face、image、reply 消息段；可增加、移除和上移；目标 ID 使用十进制字符串避免 JS int64 精度丢失；具体运行时能力仍可能返回 unsupported |
-| export | POST password/stopSource，密码至少 12 字符；直接下载加密 blob；默认停止源实例 |
+| export | POST password/stopSource，迁移密码至少 8 个 Unicode 字符；直接下载加密 blob；始终停止并暂停源实例 |
 | migration/preview | multipart file/password；展示 masked account、profile、deviceName、conditions[]；不展示票据 |
-| migration/import | previewId 与可选 overwriteId；MIGRATION_INSTANCE_CONFLICT 保留预览；显式选择已停止目标并确认覆盖；成功后刷新列表 |
+| migration/import | 只提交 previewId 并创建新实例；QQ 账号或设备身份重复时拒绝导入；不覆盖已有实例 |
 | logs | GET QqLog[]；服务端当前快照最多 512 条；前端最多 2000 条；筛选账号/方向/类型/内容，方向 system/in/out 与类型 lifecycle/message 使用中文显示、保留原值筛选；暂停/自动滚动/换行/复制/详情/JSONL 导出 |
 | events | diagnostics SSE，data 为 sequence/time/kind/instanceId/data；qq_log 镜像进入日志；api_call/onebot 等进入事件视图 |
 
@@ -97,13 +99,13 @@ npm.cmd run build --prefix web
 
 ## 验证与集成边界
 
-前端使用 Vitest + Testing Library 验证会话请求头、上传 multipart、发送显式确认、试一下预填、四 tab 键盘与草稿保持、导入冲突后显式覆盖、无实例签名状态、设备锁定、恶意 HTML 纯文本呈现、日志组合筛选、SSE 丢失/重置/重连/有界缓存/快照重叠等行为。
+前端使用 Vitest + Testing Library 验证会话请求头、上传 multipart、发送显式确认、试一下预填、四 tab 键盘与草稿保持、重复迁移导入拒绝、无实例签名状态、设备锁定、恶意 HTML 纯文本呈现、日志组合筛选、SSE 丢失/重置/重连/有界缓存/快照重叠等行为。
 
-最终验证（2026-12-04）：`npm run typecheck` 通过；`npm test` 4 个测试文件、23 项测试全部通过；`npm run build` 通过，产物 JS 329.73 kB（gzip 103.84 kB）、CSS 19.69 kB（gzip 5.15 kB）。浏览器集成检查按任务分工由主代理完成。本轮没有执行实际 QQ 消息发送、扫码登录或真实登录态迁移。共享 master 上仅编辑 web/** 与本说明（另含约定的 wwwroot 构建产物），未创建分支/worktree、未提交。
+前期验证记录（2026-12-04）：`npm run typecheck`、当时的前端测试和 `npm run build` 通过；当时的包体与浏览器检查数据不代表当前产物。真实 QQ 消息发送、扫码登录及真实登录态迁移属于单独验收，记录见[验证记录](validation.md)。
 
 本次集成修复验证：事件视图清空后新事件可见、暂停时旧事件不回流、stream_reset 后低序号可见、中文日志筛选保留协议值、全局 HTTP listening 可用。2026-12-04 最后生产入口引用 `assets/index-DZ9g5aGT.js`，CSS 为 `assets/index-C3fzJezb.css`；本轮未重复浏览器检查。
 
-## OneBot 网页配置追加（2026-12-04）
+## OneBot 网页配置追加（2026-12-04，历史记录）
 
 按用户“参考前端重新写、网页自由配置”的要求，功能参考扩展到以下文件；同一 HEAD、同一受限许可证，参考文件相对 HEAD 没有本地修改。未复制源码、CSS 或资源，未修改参考目录。
 
@@ -117,3 +119,53 @@ npm.cmd run build --prefix web
 本轮复用原生 `dialog.showModal()` 与显式标签表单，按已查阅 Modern Web Guidance 的 `dialog` 和 `accessibility` 规则实现新编辑器；例如“DON'T open it with show() or the open attribute.”及“Connect Labels Programmatically”。四分类支持方向键/Home/End，手机两列标签、单列字段、弹窗内部滚动。消息数组格式固定，不展示未实现选项。
 
 追加后验证：34/34 前端测试、TypeScript 和 Vite 生产构建通过。生产 JS `index-jJp37dmv.js` 352.80 kB（gzip 111.03 kB），CSS `index-BLNPQTe3.css` 23.39 kB（gzip 5.79 kB）。真实 Chrome 桌面及 390×844 手机视口完成新增停用节点、修改超时并保留 token、取消编辑、删除确认取消、正向 WS 启停；无页面横向溢出。实机连接和重启验证见 `validation.md`。
+
+## 紧凑界面重构（2026-12-04 历史记录）
+
+本轮按用户确认的方向，进一步参考 SnowLuma 的窄侧栏、账号筛选、分栏布局及淡紫色明暗主题，参考范围扩展到布局与 CSS 的视觉组织。上文“未读取 CSS”、海蓝配色和只读环境变量节点是前期记录。本轮独立编写 Tong 的 React/CSS，没有复制参考项目组件或静态素材，也未修改参考目录。
+
+- 默认首页为运行概览：在线账号、可用/启用连接、签名服务、事件流，辅以账号/连接摘要、最近 10 条日志及异常。跳转账号、连接与日志时可携带账号筛选；保留旧 `#connections` 页面别名。
+- 桌面采用 64px 导航栏，可展开为 216px；手机为原生 dialog 左侧抽屉。淡紫色强调搭配中性背景，支持浅色、深色及跟随系统；localStorage 仅保存主题和侧栏偏好。
+- 账号页改为语义表格，窄容器堆叠；设备细节折叠。连接页采用账号选择、全部/四种类型标签、搜索/状态筛选和紧凑行，保留独立启停、编辑、删除确认、地址复制、凭据保留/轮换和 revision 冲突处理。
+- 调试页保留四标签草稿与发送确认。文档目录/内容并排，消息编辑/请求预览/响应并排；日志为桌面列式、手机堆叠式虚拟列表。
+- `workspaceData.ts` 统一持有账号、连接与签名数据；可见时每 5 秒刷新，同一资源不会重叠请求，编辑时暂停连接轮询，版本失效防止旧读取覆盖保存结果。失败保留上次数据，初次失败显示未知数量和重试提示。
+- 原生 dialog 保留浏览器焦点管理，并在 React 卸载后把焦点恢复到仍存在的触发按钮；不另造焦点陷阱。
+
+OneBot 只读取持久化网页节点。前端不再合并全局无所属账号的节点；后端移除旧环境配置、管理端口 OneBot 路由与默认传输服务。原有节点 JSON 格式及 API 契约保持兼容，迁移影响见 [OneBot 网页配置说明](onebot-web-config.md)。
+
+本轮 Modern Web Guidance 查询并应用 `responsive-table`、`css-layout`、`accessibility`：
+
+- 表格放入带名称、`tabindex="0"` 的滚动区域；确切原文：“Add a `tabindex="0"` attribute to the container”。
+- 网格和弹性布局允许子项收缩，长地址/JSON 在各自区域换行或滚动；确切原文：“Set `min-inline-size: 0` (or `min-width: 0`) on flex items”。
+- 保留原生模态行为、显式标签、键盘标签切换和粗指针目标；确切原文：“Don't implement focus traps for native modal dialogs”。
+
+验证：6 个测试文件、44/44 前端测试通过，TypeScript 与 Vite 构建通过。最终 JS `index-gk5up5gb.js` 359.34 kB（gzip 112.75 kB），CSS `index-BvwJz_RZ.css` 28.91 kB（gzip 6.54 kB）。1440×900 下账号页完整显示 8 行、连接页完整显示 7 行。另检查 1920×1080、768×1024、390×844、深色/浅色、空数据、读取失败、长文本、模态编辑及焦点恢复，具体边界见 [验证记录](validation.md)。
+
+可复现布局预览：构建后运行 `node web/tests/preview-server.mjs`，访问 `http://127.0.0.1:18742/admin/`。此进程只提供模拟 API，不连接 QQ、不保存业务数据；可通过 `/__fixtures/scenario?value=normal|empty|error|account-error` 切换场景后刷新页面。生产程序不包含此服务。截图保存在忽略目录 `.private/frontend-preview/`。
+
+## SnowLuma 调试台直接移植（2026-12-05）
+
+按用户要求，从 `F:/备份/SnowLuma-dev/packages/webui/src` 直接移植测试台、消息构建、实时活动和 API 浏览器及其依赖组件到 `web/src/tong/`。本节取代前文调试页的独立重写说明；原目录未修改。来源文件与 SHA-256 记录在 `web/src/tong/provenance.json`，许可证保留于 `web/licenses/SnowLuma-LICENSE.txt`。
+
+保留原版四标签、可搜索选择器、联系人与群成员选择、参数说明/枚举/默认值、消息段及嵌套转发、拖动和按钮排序、JSON 树复制、历史预填、实时活动筛选/暂停/导出、流式调用与上传任务进度。API 文档取自 Tong.Bot 的 `/admin/api/catalog`，展示实际支持的接口与本地契约，不复制另一后端的能力声明。示例、返回结构和部分执行/结果未知提示一并保留。
+
+适配层位于 `tong/lib/api.tsx`：以实例 UUID 调用管理接口，继续使用管理 Cookie 和 CSRF；账号标签显示名称及 QQ。实时活动接入独立的 OneBot SSE，流式调用接入 NDJSON，上传使用现有账号隔离的分片协议。业务后端仍为 Tong.Bot。测试台、消息构建和活动面板在标签切换时保持挂载，以保留草稿及任务；离开调试页会取消上传/流式等待并断开活动订阅。
+
+额外修复：表单与 JSON 切换保存内容，大整数 ID 保持字符串，不能无损还原的消息段留在原文编辑；切换账号清空发送目标，已删除账号的历史记录不能隐式绑定另一账号；选择器下一次点击不被上次选择吞掉；局部 CSS 消除 Tong 全局按钮/输入框规则对原版组件的干扰。
+
+遵循项目 `emil-design-eng` 的交互细节原则，并查询、应用 Modern Web Guidance 的 `tabs` 指南。原文：“Keep tabs on a single row. DO NOT wrap them onto multiple rows”；“MANDATORY: Do not indicate the selected tab with color alone”。保留原版单行横向滚动、选中下划线及方向键/Home/End导航，支持减少动态效果与强制颜色。
+
+联系人头像与系统表情预览沿用原版 QQ 图片端点（`qlogo.cn`、`gtimg.cn`）；没有新增字体 CDN 或 JavaScript CDN。此前“没有外部请求”的历史说明不包含本次直接移植的图片加载。
+
+## SnowLuma 侧栏与主题移植（2026-12-05）
+
+按用户要求继续移植原版侧栏、顶部栏及“跟随系统／浅色／深色”切换逻辑，接入 Tong.Bot 的六个页面。参考来源包括 `components/layout/sidebar.tsx`、`main-layout.tsx`、`top-bar.tsx`、`components/theme-toggle.tsx`、`contexts/ThemeContext.tsx`、`LayoutContext.tsx` 和 `hooks/use-media-query.ts`；来源清单共 37 项，SHA-256 与原目录一致。主题与侧栏的直接移植取代上文历史记录中的独立布局实现。
+
+- 桌面保留原版 64/248px 收起和展开宽度、选中高亮与底部固定按钮。悬停展开覆盖正文，固定展开才预留空间；键盘聚焦导航时立即展开，跳转后聚焦目标页面标题。
+- 保留导航排序、显示／隐藏与恢复默认；排序也支持上下方向键。概览和系统设置始终可达。主题、固定状态与导航偏好保存在当前浏览器并同步其他标签页，兼容原有 `tong.theme` 和 `tong.sidebar`。
+- 手机以及宽屏触屏设备使用单独的原生模态 `dialog`，保留左侧抽屉、遮罩、关闭按钮、Esc 和焦点恢复。普通业务弹窗继续居中。键盘打开、关闭及 Esc 不等待滑动动画；鼠标和触屏保留滑动效果，减少动态效果设置可关闭运动。
+- 主题使用原版三按钮与点击位置圆形过渡。首次绘制前恢复主题，系统模式响应操作系统变化，手动主题保持独立；返回系统模式删除手动覆盖。原生表单控件和滚动条同步 `color-scheme`。键盘、减少动态效果或不支持 View Transitions 的浏览器直接切换，连续快速切换不会让旧回调覆盖新选择。
+
+桌面布局和顶部栏经过适配，导航使用项目现有 hash 路由；手机抽屉使用浏览器原生模态能力，未引入原版路由和 Sheet 依赖。对应代码在 `web/src/appearance.tsx`、`web/src/tong/components/layout/`、`web/src/tong/components/theme-toggle.tsx` 和 `web/src/tong/contexts/NavigationContext.tsx`。
+
+继续按项目 `emil-design-eng` 检查键盘响应、运动偏好及焦点；查阅 Modern Web Guidance 的 `dark-mode-toggle`、`dark-mode`、`navigation-drawer`，验证已移植的主题覆盖、首屏恢复与原生模态行为。此次补充修正键盘抽屉，不另增滑动手势。测试范围及截图见[验证记录](validation.md)。

@@ -1,0 +1,346 @@
+//! Signing transport only: no QQ tickets, D2 keys or TCP connection are sent here.
+use crate::core::{self, Error, Result, check, signing::Signature};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+mod tong;
+
+#[derive(Clone)]
+pub struct Endpoint {
+    http: reqwest::Client,
+    url: String,
+    token: Zeroizing<String>,
+    events: Option<crate::Events>,
+    // Keep the last immutable request for each live/unresolved device across waiter/owner drops.
+    owners: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Arc<tong::http::LogicalRequest>>,
+        >,
+    >,
+}
+impl Endpoint {
+    pub fn new_tong(url: &str, token: &str) -> Result<Self> {
+        let u = reqwest::Url::parse(url).map_err(|_| Error {
+            code: "CONNECTION_URL_INVALID",
+        })?;
+        check(
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && u.path() == "/",
+            "CONNECTION_URL_INVALID",
+        )?;
+        check(
+            (4..=256).contains(&token.len()) && token.bytes().all(|b| (33..=126).contains(&b)),
+            "CREDENTIAL_INVALID",
+        )?;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| Error {
+                code: "HTTP_INIT_FAILED",
+            })?;
+        Ok(Self {
+            http,
+            url: u.as_str().trim_end_matches('/').into(),
+            token: Zeroizing::new(token.into()),
+            events: None,
+            owners: Default::default(),
+        })
+    }
+    pub(crate) fn with_events(mut self, events: crate::Events) -> Self {
+        self.events = Some(events);
+        self
+    }
+    pub async fn capabilities(&self, _id: &str) -> Result<Value> {
+        let value = tong::capabilities(self).await?;
+        tong_capabilities(&value)
+    }
+    pub fn transport_path(&self) -> &'static str {
+        "/api/tong/v1/contexts"
+    }
+    pub async fn open(&self, device: &crate::device::Device, uin: &str) -> Result<Context> {
+        check(uin == "0", "TONG_SIGN_FRESH_QR_REQUIRED")?;
+        tong::Owner::open(self.clone(), &device.device_id, None).await
+    }
+    pub(crate) async fn open_easy(
+        &self,
+        device: &crate::device::Device,
+        uin: u32,
+    ) -> Result<Context> {
+        tong::Owner::open(self.clone(), &device.device_id, Some(uin)).await
+    }
+}
+
+fn tong_capabilities(value: &Value) -> Result<Value> {
+    let profile = value["profiles"]
+        .as_array()
+        .and_then(|profiles| profiles.iter().find(|p| p["profile"] == core::PROFILE))
+        .ok_or(Error {
+            code: "SIGN_PROFILE_UNAVAILABLE",
+        })?;
+    check(
+        profile["cold_signing"] == true
+            && profile["full_lifecycle"] == true
+            && profile["transport"] == "/api/tong/v1/contexts",
+        "SIGN_PROFILE_UNAVAILABLE",
+    )?;
+    // Tong.sign does not publish a device template. This is the client's saved
+    // protocol identity, not a claim about the signing service's host kernel.
+    let os = std::env::var("TONG_BOT_DEVICE_OS_VERSION")
+        .ok()
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .ok()
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_else(|| "6.8.0".into());
+    Ok(json!({"role":"signing-service","profile":core::PROFILE,
+        "transport":"/api/tong/v1/contexts", "deviceTemplate":{"protocolOs":"Linux","osVersion":os},
+        "source":value}))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskKind {
+    Security,
+    Report,
+}
+pub struct Packet {
+    pub command: String,
+    pub body: Vec<u8>,
+    pub signature: Signature,
+    callback: Value,
+    pub kind: TaskKind,
+    generation: u64,
+    pub(crate) delivery: crate::transport::WriteState,
+}
+pub struct Context {
+    endpoint: Endpoint,
+    socket: Option<uuid::Uuid>,
+    // None means closed; there is no alternate signing transport.
+    owner: Option<tong::Owner>,
+}
+impl Context {
+    /// Writes each prepared QQ packet once; dispatch is driven by actual TCP writes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_signed(
+        &mut self,
+        conn: &crate::transport::Connection,
+        packet: Option<&Packet>,
+        seq: u32,
+        command: &str,
+        frame: Vec<u8>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<core::sso::Response, crate::transport::RequestError> {
+        use crate::transport::{Delivery, RequestError};
+        let fail = |e: Error| RequestError {
+            code: e.code,
+            delivery: Delivery::NotSent,
+        };
+        check(
+            self.socket == Some(conn.identity()),
+            "SIGNING_CONNECTION_MISMATCH",
+        )
+        .map_err(fail)?;
+        let delivery = if let Some(p) = packet {
+            self.owner()
+                .map_err(fail)?
+                .validate_packet(p)
+                .map_err(fail)?;
+            check(
+                p.callback["binding"]["seq"] == seq && p.command == command,
+                "SIGNING_CALLBACK_BINDING",
+            )
+            .map_err(fail)?;
+            p.delivery.clone()
+        } else {
+            self.owner()
+                .map_err(fail)?
+                .validate_login(seq, command)
+                .map_err(fail)?;
+            self.login_write_state().map_err(fail)?
+        };
+        let exchange = conn.exchange_tracked(seq, command, frame, deadline, cancel, &delivery);
+        tokio::pin!(exchange);
+        let result = tokio::select! {
+            biased;
+            _ = delivery.wait() => {
+                let receipt = async {
+                    match packet { Some(p) => self.dispatched(p).await, None => self.login_dispatched().await }
+                };
+                let (receipt, result) = tokio::join!(receipt, &mut exchange);
+                receipt.map_err(|e| RequestError { code: e.code, delivery: Delivery::Unknown })?;
+                result
+            }
+            result = &mut exchange => {
+                if delivery.written() {
+                    match packet { Some(p) => self.dispatched(p).await, None => self.login_dispatched().await }
+                        .map_err(|e| RequestError { code: e.code, delivery: Delivery::Unknown })?;
+                }
+                result
+            }
+        };
+        if result.is_err() {
+            self.unresolved().await.map_err(|e| RequestError {
+                code: e.code,
+                delivery: if delivery.written() {
+                    Delivery::Unknown
+                } else {
+                    Delivery::NotSent
+                },
+            })?;
+        }
+        result
+    }
+    fn owner(&mut self) -> Result<&mut tong::Owner> {
+        self.owner.as_mut().ok_or(Error {
+            code: "CONTEXT_CLOSED",
+        })
+    }
+    pub async fn connected(&mut self, conn: &crate::transport::Connection) -> Result<()> {
+        check(
+            self.socket != Some(conn.identity()) && !conn.cancelled().is_cancelled(),
+            "SIGNING_CONNECTION_MISMATCH",
+        )?;
+        self.owner()?.connected().await?;
+        self.socket = Some(conn.identity());
+        Ok(())
+    }
+    pub(crate) fn transport_uin(&mut self) -> Result<u32> {
+        Ok(self.owner()?.uin)
+    }
+    pub async fn sign_login(
+        &mut self,
+        operation: &str,
+        uin: u32,
+        command: &str,
+        body: &[u8],
+        sequence: u32,
+        id: &str,
+    ) -> Result<Signature> {
+        let result = self
+            .owner()?
+            .sign(Some(operation), uin, command, body, sequence)
+            .await;
+        if let Some(events) = &self.endpoint.events {
+            events.signature_result(id, result.as_ref().err().map(|e| e.code));
+        }
+        result
+    }
+    pub async fn login_dispatched(&mut self) -> Result<()> {
+        self.owner()?.login_dispatched().await
+    }
+    pub(crate) fn login_write_state(&mut self) -> Result<crate::transport::WriteState> {
+        self.owner()?.login_write_state()
+    }
+    /// Reconcile an abandoned HTTP operation without granting QQ dispatch permission.
+    pub async fn reconcile(&mut self) -> Result<()> {
+        self.owner()?.reconcile().await
+    }
+    pub async fn unresolved(&mut self) -> Result<()> {
+        self.owner()?.unresolved().await
+    }
+    pub async fn login_completed(&mut self, outcome: Value) -> Result<()> {
+        self.owner()?.login_completed(outcome).await
+    }
+    pub async fn initialize_account(&mut self) -> Result<()> {
+        self.owner()?.initialize_account().await
+    }
+    pub async fn sign(
+        &mut self,
+        command: &str,
+        body: &[u8],
+        sequence: u32,
+        id: &str,
+    ) -> Result<Signature> {
+        let owner = self.owner()?;
+        let result = owner.sign(None, owner.uin, command, body, sequence).await;
+        if let Some(events) = &self.endpoint.events {
+            events.signature_result(id, result.as_ref().err().map(|e| e.code));
+        }
+        result
+    }
+    pub async fn next(&mut self, sequence: u32) -> Result<Option<Packet>> {
+        self.owner()?.next(sequence).await
+    }
+    pub async fn dispatched(&mut self, p: &Packet) -> Result<()> {
+        self.owner()?.dispatched(p).await
+    }
+    pub async fn submit(&mut self, p: &Packet, response: &core::sso::Response) -> Result<()> {
+        self.owner()?.submit(p, response).await
+    }
+    pub fn task_ready(&self) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.task_ready())
+    }
+    pub fn fail(&mut self) {
+        if let Some(owner) = self.owner.as_mut() {
+            owner.failed = true;
+        }
+    }
+    pub async fn close(&mut self) {
+        if let Some(owner) = self.owner.as_mut() {
+            match owner.close().await {
+                Ok(()) => {
+                    self.owner = None;
+                }
+                Err(e) => tracing::warn!(operation = "sign-close", code = e.code),
+            }
+        }
+    }
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(mut owner) = self.owner.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                if let Err(e) = owner.close().await {
+                    tracing::warn!(operation = "sign-close", code = e.code);
+                }
+            });
+        }
+    }
+}
+pub async fn cancellable<T>(
+    cancel: &CancellationToken,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {biased;_=cancel.cancelled()=>Err(Error{code:"ABORTED"}),value=future=>value}
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn tong_capabilities_require_the_supported_full_lifecycle_profile() {
+        let profile = json!({"profile":core::PROFILE,"cold_signing":true,
+            "full_lifecycle":true,"transport":"/api/tong/v1/contexts"});
+        assert!(tong_capabilities(&json!({"profiles":[profile.clone()]})).is_ok());
+        for (key, value) in [
+            ("profile", json!("unsupported")),
+            ("cold_signing", json!(false)),
+            ("full_lifecycle", json!(false)),
+            ("full_lifecycle", json!("true")),
+            ("transport", json!("/v1/contexts")),
+        ] {
+            let mut invalid = profile.clone();
+            invalid[key] = value;
+            assert_eq!(
+                tong_capabilities(&json!({"profiles":[invalid]}))
+                    .unwrap_err()
+                    .code,
+                "SIGN_PROFILE_UNAVAILABLE"
+            );
+        }
+        assert!(tong_capabilities(&json!({"profiles":[]})).is_err());
+    }
+}

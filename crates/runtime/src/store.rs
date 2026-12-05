@@ -1,0 +1,200 @@
+use crate::core::{Error, Result, check};
+use fs2::FileExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+pub fn private_directory(path: &Path) -> Result<PathBuf> {
+    check(
+        path.components().any(|c| c.as_os_str() == ".private"),
+        "PRIVATE_PATH_REQUIRED",
+    )?;
+    // Inspect every existing ancestor before creation; symlinks/junctions cannot redirect state.
+    let absolute = std::path::absolute(path).map_err(|_| Error { code: "STATE_IO" })?;
+    check(
+        !absolute
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "PRIVATE_PATH_REQUIRED",
+    )?;
+    for ancestor in absolute.ancestors() {
+        if let Ok(m) = fs::symlink_metadata(ancestor) {
+            check(!m.file_type().is_symlink(), "STATE_SYMLINK")?;
+        }
+    }
+    fs::create_dir_all(&absolute).map_err(|_| Error { code: "STATE_IO" })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error { code: "STATE_IO" })?;
+    }
+    fs::canonicalize(absolute).map_err(|_| Error { code: "STATE_IO" })
+}
+fn file_options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.write(true).read(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+/// A held OS lock and persistent owner identity; a stale marker is not silently removed.
+pub struct Store {
+    pub root: PathBuf,
+    lock: Option<File>,
+    id: String,
+}
+impl Store {
+    pub fn acquire(path: &Path) -> Result<Self> {
+        let root = private_directory(path)?;
+        let p = root.join("owner.lock");
+        let mut lock = file_options().open(p).map_err(|_| Error {
+            code: "SESSION_STORE_BUSY",
+        })?;
+        lock.try_lock_exclusive().map_err(|_| Error {
+            code: "SESSION_STORE_BUSY",
+        })?;
+        let id = uuid::Uuid::new_v4().to_string();
+        lock.write_all(
+            serde_json::to_string(&serde_json::json!({"owner":id,"pid":std::process::id()}))
+                .unwrap()
+                .as_bytes(),
+        )
+        .map_err(|_| Error { code: "STATE_IO" })?;
+        lock.sync_all().map_err(|_| Error { code: "STATE_IO" })?;
+        Ok(Self {
+            root,
+            lock: Some(lock),
+            id,
+        })
+    }
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        read_private(&self.root, name)
+    }
+    pub fn write(&self, name: &str, data: &[u8]) -> Result<()> {
+        write_private(&self.root, name, data)
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        let p = self.root.join("owner.lock");
+        // Windows byte-range locks also deny reads through another handle. Close
+        // our handle first; create_new still excludes contenders until marker removal.
+        if let Some(lock) = self.lock.take() {
+            let _ = FileExt::unlock(&lock);
+            drop(lock);
+        }
+        if fs::read_to_string(&p).is_ok_and(|s| s.contains(&self.id)) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+pub(crate) fn target(root: &Path, name: &str) -> Result<PathBuf> {
+    check(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && !name.starts_with('.'),
+        "STATE_NAME_INVALID",
+    )?;
+    let p = root.join(name);
+    if let Ok(m) = fs::symlink_metadata(&p) {
+        check(m.is_file() && !m.file_type().is_symlink(), "STATE_SYMLINK")?;
+    }
+    Ok(p)
+}
+pub fn read_private(root: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let p = target(root, name)?;
+    let f = match File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error { code: "STATE_IO" }),
+    };
+    check(
+        f.metadata().map_err(|_| Error { code: "STATE_IO" })?.len() <= 1024 * 1024,
+        "STATE_SIZE_LIMIT",
+    )?;
+    let mut b = Vec::new();
+    f.take(1024 * 1024 + 1)
+        .read_to_end(&mut b)
+        .map_err(|_| Error { code: "STATE_IO" })?;
+    check(b.len() <= 1024 * 1024, "STATE_SIZE_LIMIT")?;
+    Ok(Some(b))
+}
+pub fn write_private(root: &Path, name: &str, data: &[u8]) -> Result<()> {
+    check(data.len() <= 1024 * 1024, "STATE_SIZE_LIMIT")?;
+    let p = target(root, name)?;
+    let tmp = root.join(format!("{}-{}.tmp", name, uuid::Uuid::new_v4()));
+    let mut f = file_options()
+        .open(&tmp)
+        .map_err(|_| Error { code: "STATE_IO" })?;
+    f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| Error { code: "STATE_IO" })?;
+    drop(f);
+    fs::rename(&tmp, p).map_err(|_| Error { code: "STATE_IO" })?;
+    #[cfg(unix)]
+    {
+        File::open(root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error { code: "STATE_IO" })?;
+    }
+    Ok(())
+}
+pub fn remove_private(root: &Path, name: &str) -> Result<bool> {
+    let path = target(root, name)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error { code: "STATE_IO" }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn account_lock_write_replace_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private/account");
+        let first = Store::acquire(&root).unwrap();
+        assert_eq!(
+            Store::acquire(&root).err().unwrap().code,
+            "SESSION_STORE_BUSY"
+        );
+        first.write("state.json", b"first").unwrap();
+        first.write("state.json", b"second").unwrap();
+        assert_eq!(first.read("state.json").unwrap().unwrap(), b"second");
+        drop(first);
+        let next = Store::acquire(&root).unwrap();
+        assert_eq!(next.read("state.json").unwrap().unwrap(), b"second");
+    }
+    #[test]
+    fn stale_owner_and_traversal_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = private_directory(&tmp.path().join(".private/account")).unwrap();
+        fs::write(root.join("owner.lock"), b"stale-owner").unwrap();
+        assert_eq!(
+            Store::acquire(&root).err().unwrap().code,
+            "SESSION_STORE_BUSY"
+        );
+        assert!(write_private(&root, "../escape", b"x").is_err());
+        assert!(private_directory(&tmp.path().join("public")).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = private_directory(&tmp.path().join(".private/account")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("linked")).unwrap();
+        assert!(private_directory(&root.join("linked/child")).is_err());
+        std::os::unix::fs::symlink(tmp.path().join("target"), root.join("state.json")).unwrap();
+        assert!(write_private(&root, "state.json", b"x").is_err());
+    }
+}

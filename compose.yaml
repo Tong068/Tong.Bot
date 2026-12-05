@@ -8,16 +8,7 @@ services:
       - "127.0.0.1:3001:3001"
       - "127.0.0.1:3002:3002"
     environment:
-      TONG_BOT_ADMIN_ORIGIN: ${TONG_BOT_ADMIN_ORIGIN:-http://127.0.0.1:8080}
-      TONG_BOT_ADMIN_USERNAME: ${TONG_BOT_ADMIN_USERNAME:?set initial administrator username}
-      TONG_BOT_ADMIN_PASSWORD: ${TONG_BOT_ADMIN_PASSWORD:?set initial administrator password}
-      TONG_BOT_SIGN_URL: ${TONG_BOT_SIGN_URL:?set private Tong.sign URL ending /api/}
-      TONG_BOT_SIGN_TOKEN: ${TONG_BOT_SIGN_TOKEN:?set fixed Tong.sign token}
-      TONG_BOT_ONEBOT_TOKEN: ${TONG_BOT_ONEBOT_TOKEN:-}
-      TONG_BOT_ONEBOT_INSTANCE: ${TONG_BOT_ONEBOT_INSTANCE:-}
-      TONG_BOT_REVERSE_WS_URL: ${TONG_BOT_REVERSE_WS_URL:-}
-      TONG_BOT_HTTP_EVENT_URL: ${TONG_BOT_HTTP_EVENT_URL:-}
-      TONG_BOT_HTTP_EVENT_SECRET: ${TONG_BOT_HTTP_EVENT_SECRET:-}
+      TONG_BOT_ADMIN_ORIGIN: ${TONG_BOT_ADMIN_ORIGIN:-}
     volumes:
       - tong-bot-data:/data
     read_only: true

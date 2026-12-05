@@ -1,0 +1,743 @@
+use super::*;
+use crate::onebot;
+use axum::extract::{Query, WebSocketUpgrade, ws::Message as AxMessage};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use hmac::Mac;
+use serde::Serialize;
+use tong_runtime::manager::Record;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Settings {
+    listen: SocketAddr,
+    #[serde(default)]
+    http_listen: Option<SocketAddr>,
+    #[serde(default)]
+    ws_listen: Option<SocketAddr>,
+    http: bool,
+    ws: bool,
+    reverse_url: String,
+    post_url: String,
+    event_types: std::collections::BTreeSet<String>,
+    token: String,
+    #[serde(default)]
+    http_token: String,
+    #[serde(default)]
+    ws_token: String,
+    reverse_token: String,
+    post_token: String,
+    #[serde(default)]
+    http_secret: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            listen: ([127, 0, 0, 1], 8111).into(),
+            http_listen: None,
+            ws_listen: None,
+            http: false,
+            ws: false,
+            reverse_url: String::new(),
+            post_url: String::new(),
+            event_types: ["message", "notice", "request", "meta_event"]
+                .map(String::from)
+                .into(),
+            token: String::new(),
+            http_token: String::new(),
+            ws_token: String::new(),
+            reverse_token: String::new(),
+            post_token: String::new(),
+            http_secret: String::new(),
+        }
+    }
+}
+impl Settings {
+    fn read(app: &App, record: &Record) -> ApiResult<Self> {
+        let root = app.manager()?.root_for(record);
+        store::read_private(&root, "onebot.json")?
+            .map(|b| serde_json::from_slice(&b).map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422)))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    fn accepts(&self, event: &Value) -> bool {
+        event["post_type"]
+            .as_str()
+            .is_some_and(|kind| self.event_types.contains(kind))
+    }
+    fn validate(&self) -> ApiResult<()> {
+        if self.event_types.iter().any(|kind| {
+            !matches!(
+                kind.as_str(),
+                "message" | "notice" | "request" | "meta_event"
+            )
+        }) {
+            return Err(ApiError("EVENT_TYPE_INVALID", 422));
+        }
+        for (url, schemes) in [
+            (&self.reverse_url, ["ws", "wss"]),
+            (&self.post_url, ["http", "https"]),
+        ] {
+            if url.is_empty() {
+                continue;
+            }
+            let u = reqwest::Url::parse(url).map_err(|_| ApiError("ENDPOINT_INVALID", 422))?;
+            if !schemes.contains(&u.scheme())
+                || u.host().is_none()
+                || !u.username().is_empty()
+                || u.password().is_some()
+                || u.query().is_some()
+                || u.fragment().is_some()
+            {
+                return Err(ApiError("ENDPOINT_INVALID", 422));
+            }
+        }
+        for token in [
+            &self.token,
+            &self.http_token,
+            &self.ws_token,
+            &self.reverse_token,
+            &self.post_token,
+        ] {
+            if !token.is_empty()
+                && (!(16..=4096).contains(&token.len())
+                    || !token.bytes().all(|b| b.is_ascii_graphic()))
+            {
+                return Err(ApiError("ONEBOT_TOKEN_INVALID", 422));
+            }
+        }
+        if self.http && self.http_token.is_empty() && self.token.is_empty() {
+            return Err(ApiError("ONEBOT_TOKEN_REQUIRED", 422));
+        }
+        if self.ws && self.ws_token.is_empty() && self.token.is_empty() {
+            return Err(ApiError("ONEBOT_TOKEN_REQUIRED", 422));
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Stats {
+    clients: AtomicUsize,
+    reverse: AtomicBool,
+    post: AtomicBool,
+    last_error: std::sync::Mutex<Option<&'static str>>,
+}
+struct Running {
+    stop: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+    http_addr: Option<SocketAddr>,
+    ws_addr: Option<SocketAddr>,
+    stats: Arc<Stats>,
+}
+impl Running {
+    async fn stop(self) {
+        self.stop.cancel();
+        for mut task in self.tasks {
+            if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Adapters {
+    entries: AsyncMutex<HashMap<Uuid, Running>>,
+}
+impl Adapters {
+    pub(super) async fn remove(&self, id: Uuid) {
+        let entry = self.entries.lock().await.remove(&id);
+        if let Some(entry) = entry {
+            entry.stop().await;
+        }
+    }
+    pub(super) async fn close(&self) {
+        let items = std::mem::take(&mut *self.entries.lock().await);
+        for entry in items.into_values() {
+            entry.stop().await
+        }
+    }
+}
+fn settings_from_connections(rows: &[Value]) -> ApiResult<Settings> {
+    let mut settings = Settings::default();
+    for row in rows.iter().filter(|row| row["enabled"] == true) {
+        let kind = row["kind"]
+            .as_str()
+            .ok_or(ApiError("ONEBOT_KIND_INVALID", 422))?;
+        let secret = row["accessToken"].as_str().unwrap_or("").to_owned();
+        match kind {
+            "http_api" => {
+                let host = row["host"]
+                    .as_str()
+                    .ok_or(ApiError("ONEBOT_LISTENER_INVALID", 422))?;
+                let ip = host
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| ApiError("ONEBOT_LISTENER_INVALID", 422))?;
+                let port = row["port"]
+                    .as_u64()
+                    .filter(|port| (1024..=65535).contains(port))
+                    .ok_or(ApiError("ONEBOT_LISTENER_INVALID", 422))?
+                    as u16;
+                settings.http = true;
+                settings.http_listen = Some(SocketAddr::new(ip, port));
+                settings.http_token = secret;
+            }
+            "forward_ws" => {
+                let host = row["host"]
+                    .as_str()
+                    .ok_or(ApiError("ONEBOT_LISTENER_INVALID", 422))?;
+                let ip = host
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| ApiError("ONEBOT_LISTENER_INVALID", 422))?;
+                let port = row["port"]
+                    .as_u64()
+                    .filter(|port| (1024..=65535).contains(port))
+                    .ok_or(ApiError("ONEBOT_LISTENER_INVALID", 422))?
+                    as u16;
+                settings.ws = true;
+                settings.ws_listen = Some(SocketAddr::new(ip, port));
+                settings.ws_token = secret;
+            }
+            "reverse_ws" => {
+                settings.reverse_url = row["url"].as_str().unwrap_or("").to_owned();
+                settings.reverse_token = secret;
+            }
+            "http_post" => {
+                settings.post_url = row["url"].as_str().unwrap_or("").to_owned();
+                settings.post_token = secret;
+                settings.http_secret = row["httpSecret"].as_str().unwrap_or("").to_owned();
+            }
+            _ => return Err(ApiError("ONEBOT_KIND_INVALID", 422)),
+        }
+    }
+    settings.validate()?;
+    Ok(settings)
+}
+pub(super) async fn apply_tong_connections(
+    app: &Arc<App>,
+    record: Record,
+    rows: &[Value],
+) -> ApiResult<()> {
+    let next = settings_from_connections(rows)?;
+    apply_settings(app, record, next).await
+}
+pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Value) -> Value {
+    let kind = row["kind"].as_str().unwrap_or("unknown");
+    let enabled = row["enabled"] == true;
+    let entries = app.adapters.entries.lock().await;
+    let entry = entries.get(&record.id);
+    let error = entry.and_then(|entry| *entry.stats.last_error.lock().unwrap());
+    let (state, connected, transport) = if !enabled {
+        ("disabled", false, kind)
+    } else if let Some(error) = error {
+        ("error", false, error)
+    } else {
+        match kind {
+            "http_api" => {
+                if entry.is_some_and(|e| e.http_addr.is_some()) {
+                    ("listening", false, kind)
+                } else {
+                    ("error", false, "ONEBOT_BIND_FAILED")
+                }
+            }
+            "forward_ws" => {
+                if let Some(e) = entry.filter(|e| e.ws_addr.is_some()) {
+                    if e.stats.clients.load(Ordering::Relaxed) > 0 {
+                        ("connected", true, kind)
+                    } else {
+                        ("listening", false, kind)
+                    }
+                } else {
+                    ("error", false, "ONEBOT_BIND_FAILED")
+                }
+            }
+            "reverse_ws" => {
+                if entry.is_some_and(|e| e.stats.reverse.load(Ordering::Relaxed)) {
+                    ("connected", true, kind)
+                } else {
+                    ("reconnecting", false, kind)
+                }
+            }
+            "http_post" => {
+                if entry.is_some_and(|e| e.stats.post.load(Ordering::Relaxed)) {
+                    ("connected", true, kind)
+                } else {
+                    ("reconnecting", false, kind)
+                }
+            }
+            _ => ("error", false, "ONEBOT_KIND_INVALID"),
+        }
+    };
+    json!({"id":row["id"],"name":row["name"],"kind":kind,"transport":transport,"instanceId":record.id,"state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),"configured":enabled,"error":error,"sent":0,"failures":0,"lost":0,"connections":entry.map_or(0,|e|e.stats.clients.load(Ordering::Relaxed))})
+}
+async fn apply_settings(app: &Arc<App>, record: Record, next: Settings) -> ApiResult<()> {
+    let mut entries = app.adapters.entries.lock().await;
+    if app.stop.is_cancelled() {
+        return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
+    }
+    let old = Settings::read(app, &record)?;
+    if let Some(old) = entries.remove(&record.id) {
+        old.stop().await
+    }
+    let result = async {
+        let active = start(app.clone(), record.clone(), next.clone()).await?;
+        if let Err(err) = store::write_private(
+            &app.manager()?.root_for(&record),
+            "onebot.json",
+            &serde_json::to_vec(&next).unwrap(),
+        ) {
+            active.stop().await;
+            return Err(err.into());
+        }
+        entries.insert(record.id, active);
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let prior = restore_one(&app, &record, old).await;
+        entries.insert(record.id, prior);
+    }
+    result
+}
+async fn restore_one(app: &Arc<App>, record: &Record, s: Settings) -> Running {
+    match start(app.clone(), record.clone(), s).await {
+        Ok(r) => r,
+        Err(e) => {
+            let stats = Arc::new(Stats::default());
+            *stats.last_error.lock().unwrap() = Some(e.0);
+            Running {
+                stop: app.stop.child_token(),
+                tasks: vec![],
+                http_addr: None,
+                ws_addr: None,
+                stats,
+            }
+        }
+    }
+}
+pub async fn restore(app: &Arc<App>) -> ApiResult<()> {
+    let mut entries = app.adapters.entries.lock().await;
+    let records = app.manager()?.records().await;
+    let configured = store::read_private(&app.config.private_dir, "onebot-connections.json")?
+        .map(|bytes| {
+            serde_json::from_slice::<Vec<Value>>(&bytes)
+                .map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422))
+        })
+        .transpose()?;
+    for record in records {
+        let settings = if let Some(configured) = &configured {
+            let rows = configured
+                .iter()
+                .filter(|row| row["instanceId"].as_str() == Some(&record.id.to_string()))
+                .cloned()
+                .collect::<Vec<_>>();
+            settings_from_connections(&rows)
+        } else {
+            Settings::read(app, &record)
+        };
+        match settings {
+            Ok(settings) => {
+                store::write_private(
+                    &app.manager()?.root_for(&record),
+                    "onebot.json",
+                    &serde_json::to_vec(&settings).unwrap(),
+                )?;
+                entries.insert(record.id, restore_one(app, &record, settings).await);
+            }
+            Err(err) => tracing::warn!(
+                operation = "onebot-restore",
+                code = err.0,
+                "account adapter configuration could not be read"
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    app: Arc<App>,
+    record: Record,
+    settings: Arc<Settings>,
+    stats: Arc<Stats>,
+    stop: CancellationToken,
+    slots: Arc<Semaphore>,
+}
+async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running> {
+    s.validate()?;
+    let http_listener = if s.http {
+        Some(
+            TcpListener::bind(s.http_listen.unwrap_or(s.listen))
+                .await
+                .map_err(|_| ApiError("ONEBOT_BIND_FAILED", 409))?,
+        )
+    } else {
+        None
+    };
+    let ws_listener = if s.ws {
+        Some(
+            TcpListener::bind(s.ws_listen.unwrap_or(s.listen))
+                .await
+                .map_err(|_| ApiError("ONEBOT_BIND_FAILED", 409))?,
+        )
+    } else {
+        None
+    };
+    let http_addr = http_listener
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok());
+    let ws_addr = ws_listener
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok());
+    let stop = app.stop.child_token();
+    let stats = Arc::new(Stats::default());
+    let ep = Endpoint {
+        app,
+        record,
+        settings: Arc::new(s),
+        stats: stats.clone(),
+        stop: stop.clone(),
+        slots: Arc::new(Semaphore::new(24)),
+    };
+    let mut tasks = vec![];
+    if let Some(listener) = http_listener {
+        let router = Router::new()
+            .route("/", post(http_root))
+            .route("/{action}", get(http_get).post(http_action))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                onebot::ACTION_BODY_BYTES,
+            ))
+            .layer(middleware::from_fn_with_state(ep.clone(), auth))
+            .with_state(ep.clone());
+        let cancel = stop.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(cancel.cancelled_owned())
+                .await;
+        }));
+    }
+    if let Some(listener) = ws_listener {
+        let router = Router::new()
+            .route("/", get(upgrade))
+            .route("/ws", get(upgrade))
+            .layer(middleware::from_fn_with_state(ep.clone(), auth))
+            .with_state(ep.clone());
+        let cancel = stop.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(cancel.cancelled_owned())
+                .await;
+        }));
+    }
+    if !ep.settings.reverse_url.is_empty() {
+        tasks.push(tokio::spawn(reverse(ep.clone())))
+    }
+    if !ep.settings.post_url.is_empty() {
+        tasks.push(tokio::spawn(report(ep)))
+    }
+    Ok(Running {
+        stop,
+        tasks,
+        http_addr,
+        ws_addr,
+        stats,
+    })
+}
+async fn auth(State(ep): State<Endpoint>, req: Request, next: Next) -> Response {
+    let websocket = req.uri().path() == "/ws" || req.headers().contains_key("sec-websocket-key");
+    let configured = if websocket {
+        if ep.settings.ws_token.is_empty() {
+            &ep.settings.token
+        } else {
+            &ep.settings.ws_token
+        }
+    } else if ep.settings.http_token.is_empty() {
+        &ep.settings.token
+    } else {
+        &ep.settings.http_token
+    };
+    let expected = Sha256::digest(format!("Bearer {configured}"));
+    let headers = req.headers();
+    let actual = Sha256::digest(
+        headers
+            .get(header::AUTHORIZATION)
+            .map_or(&[][..], |v| v.as_bytes()),
+    );
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+        || !bool::from(expected.ct_eq(&actual))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(permit) = ep.slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let response = tokio::select! {
+        _ = ep.stop.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        result = tokio::time::timeout(Duration::from_secs(onebot::ACTION_TIMEOUT_SECONDS+10), next.run(req)) => match result {
+            Ok(response) => response,
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        }
+    };
+    response.map(|body| {
+        let frames = body.into_data_stream().map(move |frame| {
+            let _hold = &permit;
+            frame
+        });
+        axum::body::Body::from_stream(frames)
+    })
+}
+async fn http_get(
+    State(ep): State<Endpoint>,
+    Path(name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    http(ep, json!({"action":name,"params":params})).await
+}
+async fn http_action(
+    State(ep): State<Endpoint>,
+    Path(name): Path<String>,
+    Json(params): Json<Value>,
+) -> Response {
+    http(ep, json!({"action":name,"params":params})).await
+}
+async fn http_root(State(ep): State<Endpoint>, Json(request): Json<Value>) -> Response {
+    http(ep, request).await
+}
+async fn http(ep: Endpoint, r: Value) -> Response {
+    if !ep.settings.http {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if onebot::stream_action(&r) {
+        let frames = onebot::frames(ep.app, ep.record, r)
+            .take_until(ep.stop.cancelled_owned())
+            .map(|v| Ok::<_, Infallible>(format!("{v}\r\n\r\n")));
+        return (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            axum::body::Body::from_stream(frames),
+        )
+            .into_response();
+    }
+    Json(onebot::last(ep.app, ep.record, r).await).into_response()
+}
+async fn upgrade(State(ep): State<Endpoint>, ws: WebSocketUpgrade) -> Response {
+    if !ep.settings.ws {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(permit) = ep.slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    ws.max_message_size(onebot::ACTION_BODY_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            session(ep, socket).await
+        })
+}
+trait Frame {
+    fn json(v: &Value) -> Self;
+    fn text(self) -> Option<String>;
+    fn closed(&self) -> bool;
+}
+macro_rules! frame {
+    ($ty:ty) => {
+        impl Frame for $ty {
+            fn json(v: &Value) -> Self {
+                Self::Text(v.to_string().into())
+            }
+            fn text(self) -> Option<String> {
+                if let Self::Text(s) = self {
+                    Some(s.to_string())
+                } else {
+                    None
+                }
+            }
+            fn closed(&self) -> bool {
+                matches!(self, Self::Close(_))
+            }
+        }
+    };
+}
+frame!(AxMessage);
+frame!(WsMessage);
+async fn session<S, M, E>(ep: Endpoint, socket: S)
+where
+    S: Stream<Item = Result<M, E>> + Sink<M, Error = E> + Unpin,
+    M: Frame,
+{
+    let (mut sink, mut source) = socket.split();
+    let mut events = ep.app.events.onebot_events(&ep.record.uin);
+    let self_id = ep.record.uin.parse::<u64>().unwrap();
+    ep.stats.clients.fetch_add(1, Ordering::Relaxed);
+    let drive = async {
+        let send = |value: Value| M::json(&value);
+        let time = || core::clock_micros().unwrap_or(0) / 1_000_000;
+        let meta = ep.settings.event_types.contains("meta_event");
+        if meta {
+            sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"lifecycle","sub_type":"connect"}))).await.ok()?;
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        let mut actions = futures_util::stream::SelectAll::new();
+        loop {
+            tokio::select! {
+                item = source.next() => {
+                    let frame = item?.ok()?;
+                    if frame.closed() { return None::<()>; }
+                    let Some(text) = frame.text() else { continue };
+                    match serde_json::from_str::<Value>(&text) {
+                        Ok(request) => {
+                            if actions.len() >= 16 {
+                                let mut error = onebot::failed(100,"ACTION_QUEUE_FULL");
+                                if let Some(echo) = request.get("echo") { error["echo"] = echo.clone(); }
+                                error["delivery"] = "not-sent".into();
+                                sink.send(send(error)).await.ok()?;
+                            } else {
+                                actions.push(onebot::frames(ep.app.clone(), ep.record.clone(), request));
+                            }
+                        }
+                        Err(_) => sink.send(send(onebot::failed(1400,"INVALID_JSON"))).await.ok()?,
+                    }
+                }
+                Some(reply) = actions.next(), if !actions.is_empty() => {
+                    sink.send(send(reply)).await.ok()?;
+                }
+                event = events.recv() => {
+                    let event = event.ok()?;
+                    if ep.settings.accepts(&event) {
+                        sink.send(M::json(&event)).await.ok()?;
+                    }
+                }
+                _ = tick.tick(), if meta => {
+                    let status = ep.app.manager.as_ref()?.onebot_status(&ep.record).await;
+                    sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"heartbeat","interval":30000,"status":status}))).await.ok()?;
+                }
+            }
+        }
+    };
+    tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
+    ep.stats.clients.fetch_sub(1, Ordering::Relaxed);
+}
+async fn reverse(ep: Endpoint) {
+    let drive = async {
+        loop {
+            let Ok(mut req) = ep.settings.reverse_url.as_str().into_client_request() else {
+                break;
+            };
+            req.headers_mut()
+                .insert("x-self-id", ep.record.uin.parse().unwrap());
+            req.headers_mut()
+                .insert("x-client-role", HeaderValue::from_static("Universal"));
+            if !ep.settings.reverse_token.is_empty() {
+                req.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", ep.settings.reverse_token)
+                        .parse()
+                        .unwrap(),
+                );
+            }
+            let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+            cfg.max_message_size = Some(onebot::ACTION_BODY_BYTES);
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
+            )
+            .await
+            {
+                Ok(Ok((socket, _))) => {
+                    ep.stats.reverse.store(true, Ordering::Relaxed);
+                    session(ep.clone(), socket).await;
+                    ep.stats.reverse.store(false, Ordering::Relaxed);
+                }
+                _ => *ep.stats.last_error.lock().unwrap() = Some("REVERSE_WS_CONNECT_FAILED"),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
+    tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_transport_settings_map_to_each_runtime_adapter() {
+        let token = "a".repeat(16);
+        let rows = [
+            json!({"kind":"http_api","enabled":true,"host":"127.0.0.1","port":3001,"accessToken":token}),
+            json!({"kind":"forward_ws","enabled":true,"host":"127.0.0.1","port":3002,"accessToken":token}),
+            json!({"kind":"reverse_ws","enabled":true,"url":"wss://example.test/onebot","accessToken":token}),
+            json!({"kind":"http_post","enabled":true,"url":"https://example.test/events","accessToken":"","httpSecret":"http-secret"}),
+        ];
+        let settings = settings_from_connections(&rows)
+            .unwrap_or_else(|_| panic!("valid OneBot connection configuration rejected"));
+        assert_eq!(settings.http_listen.unwrap().port(), 3001);
+        assert_eq!(settings.ws_listen.unwrap().port(), 3002);
+        assert_eq!(settings.http_token, token);
+        assert_eq!(settings.ws_token, token);
+        assert_eq!(settings.reverse_url, "wss://example.test/onebot");
+        assert_eq!(settings.reverse_token, token);
+        assert_eq!(settings.post_url, "https://example.test/events");
+        assert_eq!(settings.http_secret, "http-secret");
+    }
+}
+async fn report(ep: Endpoint) {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .unwrap();
+    let mut events = ep.app.events.onebot_events(&ep.record.uin);
+    let drive = async {
+        loop {
+            let v = match events.recv().await {
+                Ok(v) => v,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_EVENT_GAP");
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if !ep.settings.accepts(&v) {
+                continue;
+            }
+            let Ok(body) = serde_json::to_vec(v.as_ref()) else {
+                continue;
+            };
+            let mut req = client
+                .post(&ep.settings.post_url)
+                .header("X-Self-ID", &ep.record.uin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            if !ep.settings.post_token.is_empty() {
+                req = req.bearer_auth(&ep.settings.post_token)
+            }
+            if !ep.settings.http_secret.is_empty() {
+                type HmacSha1 = hmac::Hmac<sha1::Sha1>;
+                if let Ok(mut signer) = HmacSha1::new_from_slice(ep.settings.http_secret.as_bytes())
+                {
+                    signer.update(&body);
+                    req = req.header(
+                        "X-Signature",
+                        format!("sha1={}", hex::encode(signer.finalize().into_bytes())),
+                    );
+                }
+            }
+            let ok = req.send().await.is_ok_and(|r| r.status().is_success());
+            ep.stats.post.store(ok, Ordering::Relaxed);
+            if !ok {
+                *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_FAILED")
+            }
+        }
+    };
+    tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
+}

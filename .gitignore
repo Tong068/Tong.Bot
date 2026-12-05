@@ -1,12 +1,10 @@
 .private/
 data/
-**/bin/
-**/obj/
+target/
 **/node_modules/
 web/dist/
-src/Tong.Bot/wwwroot/
+wwwroot/
 .env
-*.user
 *.log
 *.tongstate
 artifacts/

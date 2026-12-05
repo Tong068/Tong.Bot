@@ -1,0 +1,1284 @@
+use crate::{
+    Events,
+    core::{self, Error, Result, check, codec, sso},
+    store::Store,
+    transport::{Connection, Delivery, RequestError},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::Mutex,
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tokio_util::sync::CancellationToken;
+mod recent;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Session {
+    pub schema: u32,
+    pub format: String,
+    pub profile: String,
+    pub phase: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub sso_app_id: u32,
+    pub uin: String,
+    pub authenticated: bool,
+    pub registered: bool,
+    pub d2: String,
+    pub d2_key: String,
+    pub tgt: String,
+    pub ticket_tlvs: HashMap<String, String>,
+    pub outer_tlvs: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_mode: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+}
+impl Session {
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        check(b.len() <= 1024 * 1024, "SESSION_STATE_FORMAT")?;
+        let value: serde_json::Value = serde_json::from_slice(b).map_err(|_| Error {
+            code: "SESSION_STATE_FORMAT",
+        })?;
+        for key in ["issuedAt", "verifiedAt", "signingMode"] {
+            check(
+                value.get(key).is_none_or(|v| !v.is_null()),
+                "SESSION_STATE_FORMAT",
+            )?;
+        }
+        let s: Self = serde_json::from_value(value).map_err(|_| Error {
+            code: "SESSION_STATE_FORMAT",
+        })?;
+        check(
+            s.schema == 1
+                && s.format == "Tong/session/v1"
+                && s.profile == core::PROFILE
+                && s.phase == "tickets-issued"
+                && core::signing::valid_device(&s.device_id)
+                && s.sso_app_id > 0
+                && !s.authenticated
+                && !s.registered,
+            "SESSION_STATE_FORMAT",
+        )?;
+        check(
+            s.uin
+                .parse::<u32>()
+                .ok()
+                .is_some_and(|v| v > 0 && v.to_string() == s.uin)
+                && !s.device_name.is_empty()
+                && s.device_name.len() <= 255
+                && !s.device_name.contains('\0'),
+            "SESSION_STATE_FORMAT",
+        )?;
+        for v in [&s.d2, &s.tgt, &s.d2_key] {
+            check(
+                !v.is_empty()
+                    && v.len().is_multiple_of(2)
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "SESSION_STATE_FORMAT",
+            )?;
+        }
+        check(
+            s.d2_key.len() == 32
+                && s.ticket_tlvs.get("323") == Some(&s.d2)
+                && s.ticket_tlvs.get("773") == Some(&s.d2_key)
+                && s.ticket_tlvs.get("266") == Some(&s.tgt)
+                && s.signing_mode.is_none_or(|m| m <= 2),
+            "SESSION_STATE_FORMAT",
+        )?;
+        for map in [&s.ticket_tlvs, &s.outer_tlvs] {
+            for (tag, bytes) in map {
+                check(
+                    tag.parse::<u16>().is_ok_and(|v| v.to_string() == *tag)
+                        && bytes.len().is_multiple_of(2)
+                        && bytes
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "SESSION_STATE_FORMAT",
+                )?;
+            }
+        }
+        for timestamp in [&s.issued_at, &s.verified_at].into_iter().flatten() {
+            check(
+                time::OffsetDateTime::parse(
+                    timestamp,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok(),
+                "SESSION_STATE_FORMAT",
+            )?;
+        }
+        s.uid()?;
+        Ok(s)
+    }
+    fn login_nickname(&self) -> Option<String> {
+        let raw = self.ticket_tlvs.get("282")?;
+        if raw.len() > 2 * (5 + 255) {
+            return None;
+        }
+        let bytes = hex::decode(raw).ok()?;
+        let (&len, name) = bytes.get(4..)?.split_first()?;
+        if len == 0 || usize::from(len) != name.len() {
+            return None;
+        }
+        std::str::from_utf8(name).ok().map(str::to_owned)
+    }
+    pub fn uid(&self) -> Result<String> {
+        let mut b = hex::decode(self.ticket_tlvs.get("1347").ok_or(Error {
+            code: "SESSION_UID_MISSING",
+        })?)
+        .map_err(|_| Error {
+            code: "SESSION_UID_INVALID",
+        })?;
+        for n in [9, 11, 1] {
+            b = codec::blob(&codec::decode(&b, 1000)?, n)?
+                .ok_or(Error {
+                    code: "SESSION_UID_MISSING",
+                })?
+                .to_vec();
+        }
+        let uid = String::from_utf8(b).map_err(|_| Error {
+            code: "SESSION_UID_INVALID",
+        })?;
+        check(
+            !uid.is_empty()
+                && uid.len() <= 128
+                && uid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+            "SESSION_UID_INVALID",
+        )?;
+        Ok(uid)
+    }
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub running: bool,
+    pub online: bool,
+    pub state: String,
+    pub code: String,
+    pub generation: u64,
+    pub registered: bool,
+    pub heartbeat_count: u64,
+    pub transport_heartbeat_count: u64,
+    pub heartbeat_interval_seconds: u64,
+    pub verified_at: Option<u64>,
+    pub received_messages: u64,
+    #[serde(skip)]
+    pub received_this_generation: bool,
+    #[serde(skip)]
+    pub online_devices: Option<Vec<core::message::OnlineDevice>>,
+    #[serde(skip)]
+    pub login_nickname: Option<String>,
+}
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            running: false,
+            online: false,
+            state: "stopped".into(),
+            code: "ACCOUNT_STOPPED".into(),
+            generation: 0,
+            registered: false,
+            heartbeat_count: 0,
+            transport_heartbeat_count: 0,
+            heartbeat_interval_seconds: 120,
+            verified_at: None,
+            received_messages: 0,
+            received_this_generation: false,
+            online_devices: None,
+            login_nickname: None,
+        }
+    }
+}
+impl Status {
+    pub fn failure_code(&self) -> Option<&str> {
+        (!self.running && !matches!(self.code.as_str(), "ACCOUNT_STOPPED" | "ABORTED"))
+            .then_some(self.code.as_str())
+    }
+}
+pub struct Account {
+    owner_pushes: tokio::sync::broadcast::Sender<(u64, OwnerPush)>,
+    traffic: std::sync::Mutex<Option<Arc<crate::transport::Traffic>>>,
+    created: Instant,
+    address: String,
+    status: Arc<Mutex<Status>>,
+    events: Events,
+    task: Mutex<Option<JoinHandle<()>>>,
+    cancel: Mutex<CancellationToken>,
+    root: PathBuf,
+    log_messages: bool,
+    endpoint: Option<crate::remote::Endpoint>,
+    expected_uin: std::sync::RwLock<Option<String>>,
+    qr: Arc<Mutex<Option<crate::login::QrImage>>>,
+    sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::business::Job>>>,
+    roster_queries: Mutex<Option<tokio::sync::mpsc::Sender<crate::roster::Query>>>,
+    packets: Mutex<Option<tokio::sync::mpsc::Sender<crate::business::RawJob>>>,
+    cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    history_next: Mutex<Instant>,
+    recent_generation: Mutex<Option<u64>>,
+}
+#[derive(Clone)]
+pub enum OwnerPush {
+    Message(serde_json::Value),
+    Transcription(core::interactions::PttResult),
+    InfoSync(Arc<Vec<u8>>),
+}
+impl Account {
+    pub fn receive_healthy(&self, status: &Status) -> bool {
+        status.online
+            && self
+                .traffic
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|traffic| traffic.receive_healthy(status.generation))
+    }
+    pub fn owner_pushes(&self) -> tokio::sync::broadcast::Receiver<(u64, OwnerPush)> {
+        self.owner_pushes.subscribe()
+    }
+    pub fn new(root: PathBuf, events: Events, log_messages: bool) -> Arc<Self> {
+        Arc::new(Self {
+            owner_pushes: tokio::sync::broadcast::channel(128).0,
+            traffic: Default::default(),
+            created: Instant::now(),
+            #[cfg(feature = "synthetic-peer")]
+            address: format!(
+                "127.0.0.1:{}",
+                std::env::var("TONG_SYNTHETIC_PORT")
+                    .ok()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(0)
+            ),
+            #[cfg(not(feature = "synthetic-peer"))]
+            address: "msfwifi.3g.qq.com:8080".into(),
+            root,
+            status: Arc::new(Mutex::new(Status::default())),
+            events,
+            task: Mutex::new(None),
+            cancel: Mutex::new(CancellationToken::new()),
+            log_messages,
+            endpoint: None,
+            expected_uin: std::sync::RwLock::new(None),
+            qr: Arc::new(Mutex::new(None)),
+            sender: Mutex::new(None),
+            roster_queries: Mutex::new(None),
+            packets: Mutex::new(None),
+            cache_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            history_next: Mutex::new(Instant::now()),
+            recent_generation: Mutex::new(None),
+        })
+    }
+    pub fn with_remote(
+        root: PathBuf,
+        events: Events,
+        log_messages: bool,
+        endpoint: crate::remote::Endpoint,
+        uin: String,
+    ) -> Arc<Self> {
+        let mut a = Self::new(root, events, log_messages);
+        let v = Arc::get_mut(&mut a).unwrap();
+        v.endpoint = Some(endpoint.with_events(v.events.clone()));
+        *v.expected_uin.write().unwrap() = Some(uin);
+        a
+    }
+    pub fn with_remote_pending(
+        root: PathBuf,
+        events: Events,
+        log_messages: bool,
+        endpoint: crate::remote::Endpoint,
+    ) -> Arc<Self> {
+        let mut account = Self::new(root, events, log_messages);
+        let value = Arc::get_mut(&mut account).unwrap();
+        value.endpoint = Some(endpoint.with_events(value.events.clone()));
+        account
+    }
+    pub fn uptime(&self) -> u64 {
+        self.created.elapsed().as_secs()
+    }
+    pub fn own_uid(&self) -> Result<String> {
+        let raw = crate::store::read_private(&self.root, "session-state.json")?.ok_or(Error {
+            code: "SESSION_UID_MISSING",
+        })?;
+        let session = Session::parse(&raw)?;
+        check(
+            self.expected_uin
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|uin| *uin == session.uin),
+            "SESSION_OWNER_MISMATCH",
+        )?;
+        session.uid()
+    }
+    pub async fn status(&self) -> Status {
+        let mut s = self.status.lock().await.clone();
+        let now = core::clock_micros().unwrap_or(0) / 1000;
+        s.online = s.running
+            && s.registered
+            && s.verified_at.is_some_and(|t| {
+                now.saturating_sub(t) <= (s.heartbeat_interval_seconds + 15) * 1000
+            });
+        s
+    }
+    async fn state(&self, state: &str, code: &str) {
+        let mut s = self.status.lock().await;
+        s.state = state.into();
+        s.code = code.into();
+        if state != "online-verified" {
+            s.online = false;
+        }
+        self.events.publish("account", json!(*s));
+        tracing::info!(
+            operation = "account-state",
+            state,
+            code,
+            generation = s.generation
+        );
+    }
+    pub async fn start(self: &Arc<Self>) -> Result<()> {
+        self.start_mode(false, false).await
+    }
+    pub async fn send(
+        &self,
+        request: core::message::SendText,
+        request_id: String,
+    ) -> crate::business::Outcome {
+        self.send_segments(
+            request.target,
+            vec![core::message::OutgoingSegment::Text(request.text)],
+            request_id,
+        )
+        .await
+    }
+    pub async fn send_segments(
+        &self,
+        target: core::message::Target,
+        segments: Vec<core::message::OutgoingSegment>,
+        request_id: String,
+    ) -> crate::business::Outcome {
+        core::message::encode_message(&target, &segments, 1, 1).map_err(|e| RequestError {
+            code: e.code,
+            delivery: Delivery::NotSent,
+        })?;
+        if !self.status().await.online {
+            return Err(RequestError {
+                code: "ONLINE_STATE",
+                delivery: Delivery::NotSent,
+            });
+        }
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let sender = self.sender.lock().await.clone().ok_or(RequestError {
+            code: "ONLINE_STATE",
+            delivery: Delivery::NotSent,
+        })?;
+        sender
+            .try_send(crate::business::Job {
+                target,
+                segments,
+                request_id,
+                reply,
+                cancel,
+            })
+            .map_err(|_| RequestError {
+                code: "MESSAGE_SEND_IN_PROGRESS",
+                delivery: Delivery::NotSent,
+            })?;
+        receive.await.unwrap_or(Err(RequestError {
+            code: "CONNECTION_CLOSED",
+            delivery: Delivery::Unknown,
+        }))
+    }
+    pub async fn packet_status(&self) -> serde_json::Value {
+        let mut value = self
+            .traffic
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or_else(|| serde_json::json!({"available":false}), |s| s.snapshot());
+        value["online"] = self.status().await.online.into();
+        value
+    }
+    pub async fn request(
+        &self,
+        command: String,
+        body: Vec<u8>,
+    ) -> std::result::Result<sso::Response, RequestError> {
+        self.request_inner(command, body, false).await
+    }
+    async fn request_inner(
+        &self,
+        command: String,
+        body: Vec<u8>,
+        owner_sync: bool,
+    ) -> std::result::Result<sso::Response, RequestError> {
+        let fail = |code| RequestError {
+            code,
+            delivery: Delivery::NotSent,
+        };
+        if !owner_sync || command != sso::sync::REQUEST {
+            sso::ordinary_command(&command).map_err(|e| fail(e.code))?;
+        }
+        if !self.status().await.online {
+            return Err(fail("ACCOUNT_OFFLINE"));
+        }
+        let sender = self
+            .packets
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| fail("ACCOUNT_OFFLINE"))?;
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        sender
+            .try_send(crate::business::RawJob {
+                command,
+                body,
+                cancel,
+                reply,
+                owner_sync,
+            })
+            .map_err(|_| fail("SSO_QUEUE_FULL"))?;
+        response.await.unwrap_or(Err(RequestError {
+            code: "CONNECTION_CLOSED",
+            delivery: Delivery::Unknown,
+        }))
+    }
+    /// One gate for all history callers of this account. Dropping the caller
+    /// cancels its wait; no reservation or queued request survives reconnect.
+    pub async fn history_slot(&self) {
+        let mut next = self.history_next.lock().await;
+        tokio::time::sleep_until(*next).await;
+        *next = Instant::now() + Duration::from_millis(300);
+    }
+    pub async fn roster(
+        &self,
+        kind: crate::roster::Kind,
+        refresh: bool,
+        lookup: Option<u32>,
+    ) -> Result<Arc<crate::roster::Snapshot>> {
+        let queries = self.roster_queries.lock().await.clone().ok_or(Error {
+            code: "ACCOUNT_OFFLINE",
+        })?;
+        check(self.status().await.online, "ACCOUNT_OFFLINE")?;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        queries
+            .try_send(crate::roster::Query {
+                kind,
+                refresh,
+                lookup,
+                reply,
+            })
+            .map_err(|e| Error {
+                code: match e {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => "ROSTER_BUSY",
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "CONNECTION_CLOSED",
+                },
+            })?;
+        response.await.map_err(|_| Error {
+            code: "CONNECTION_CLOSED",
+        })?
+    }
+    pub async fn start_qr(self: &Arc<Self>) -> Result<()> {
+        self.start_mode(true, false).await
+    }
+    /// Explicitly renew tickets for this owner; old state remains until A1 succeeds.
+    pub async fn renew_qr(self: &Arc<Self>) -> Result<()> {
+        self.start_mode(true, true).await
+    }
+    pub async fn qr(&self) -> Result<crate::login::QrImage> {
+        self.qr
+            .lock()
+            .await
+            .as_ref()
+            .filter(|q| q.expires_at > core::clock_micros().unwrap_or(0) / 1000)
+            .cloned()
+            .ok_or(Error {
+                code: "QR_UNAVAILABLE",
+            })
+    }
+    async fn start_mode(self: &Arc<Self>, allow_qr: bool, renew: bool) -> Result<()> {
+        let mut task = self.task.lock().await;
+        check(
+            task.as_ref().is_none_or(|t| t.is_finished()),
+            "ACCOUNT_ALREADY_RUNNING",
+        )?;
+        if let Some(t) = task.take() {
+            let _ = t.await;
+        }
+        check(self.endpoint.is_some(), "CONNECTION_NOT_CONFIGURED")?;
+        let store = Store::acquire(&self.root)?;
+        let saved = store.read("session-state.json")?;
+        if allow_qr && !renew {
+            check(saved.is_none(), "QR_EXISTING_OWNER_STATE")?;
+        }
+        let session = saved.as_ref().map(|b| Session::parse(b)).transpose()?;
+        let device = crate::device::Device::load(&store)?;
+        if let Some(s) = &session {
+            check(
+                self.expected_uin
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|uin| *uin == s.uin)
+                    && s.device_id == device.device_id
+                    && s.device_name == device.device_name,
+                "SESSION_BINDING_MISMATCH",
+            )?;
+        }
+
+        check(
+            session.as_ref().is_none_or(|s| s.signing_mode.is_some()),
+            "SIGNING_POLICY_MISSING",
+        )?;
+        check(session.is_some() || allow_qr, "LOGIN_QR_REQUIRED")?;
+        let cancel = CancellationToken::new();
+        *self.cancel.lock().await = cancel.clone();
+        let this = self.clone();
+        *self.qr.lock().await = None;
+        {
+            let mut status = self.status.lock().await;
+            status.running = true;
+            status.online = false;
+            status.registered = false;
+            status.state = if session.is_some() && !renew {
+                "restoring"
+            } else {
+                "fetching-qr"
+            }
+            .into();
+            status.code = if session.is_some() && !renew {
+                "LOGIN_RESTORE_STARTED"
+            } else {
+                "QR_FETCH_STARTED"
+            }
+            .into();
+            this.events.publish("account", json!(*status));
+        }
+        *task = Some(tokio::spawn(async move {
+            let result = async {
+                let (session, signer) = match session.filter(|_| !renew) {
+                    Some(s) => {
+                        crate::login::resume(&store, this.endpoint.as_ref().unwrap(), s, &cancel)
+                            .await?
+                    }
+                    None => {
+                        this.state("fetching-qr", "QR_FETCH_STARTED").await;
+                        let expected_uin = this
+                            .expected_uin
+                            .read()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "0".into());
+                        crate::login::perform(
+                            &store,
+                            this.endpoint.as_ref().unwrap(),
+                            &expected_uin,
+                            &cancel,
+                            this.qr.clone(),
+                            this.events.clone(),
+                            this.status.clone(),
+                        )
+                        .await?
+                    }
+                };
+                *this.expected_uin.write().unwrap() = Some(session.uin.clone());
+                this.run(session, &store, &cancel, signer).await
+            }
+            .await;
+            {
+                *this.sender.lock().await = None;
+                let mut s = this.status.lock().await;
+                s.running = false;
+                s.online = false;
+                s.registered = false;
+            }
+            this.state(
+                "stopped",
+                result.as_ref().err().map_or("ACCOUNT_STOPPED", |e| e.code),
+            )
+            .await;
+            drop(store);
+            tracing::info!(operation = "owner-release", code = "OWNER_RELEASED");
+        }));
+        Ok(())
+    }
+    pub async fn stop(&self) -> Result<()> {
+        let mut task = self.task.lock().await;
+        self.cancel.lock().await.cancel();
+        if let Some(mut t) = task.take() {
+            let outcome = timeout(Duration::from_secs(20), &mut t).await;
+            if outcome.is_err() {
+                t.abort();
+                let _ = t.await;
+            }
+            if !matches!(outcome, Ok(Ok(()))) {
+                let code = if outcome.is_err() {
+                    "ACCOUNT_SHUTDOWN_TIMEOUT"
+                } else {
+                    "ACCOUNT_TASK_FAILED"
+                };
+                {
+                    let mut s = self.status.lock().await;
+                    s.running = false;
+                    s.online = false;
+                    s.registered = false;
+                }
+                *self.sender.lock().await = None;
+                *self.qr.lock().await = None;
+                self.state("stopped", code).await;
+                return Err(Error { code });
+            }
+        }
+        Ok(())
+    }
+    async fn run(
+        &self,
+        session: Session,
+        store: &Store,
+        cancel: &CancellationToken,
+        mut initial_signer: Option<crate::remote::Context>,
+    ) -> Result<()> {
+        let mut seen = VecDeque::new();
+        for attempt in 0..=3 {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            {
+                let mut s = self.status.lock().await;
+                s.generation += 1;
+                s.received_this_generation = false;
+                s.online_devices = None;
+                s.login_nickname = session.login_nickname();
+                s.registered = false;
+                s.verified_at = None;
+                s.heartbeat_count = 0;
+                s.transport_heartbeat_count = 0;
+            }
+            self.state("connecting", "ACCOUNT_CONNECTING").await;
+            let result = self
+                .connected(&session, store, cancel, &mut seen, &mut initial_signer)
+                .await;
+            // A completed connection cannot authorize HTTP operations while the
+            // owner waits to reconnect. The last heartbeat belongs to that socket.
+            {
+                let mut s = self.status.lock().await;
+                s.online = false;
+                s.registered = false;
+                s.verified_at = None;
+            }
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 3
+                        && matches!(
+                            e.code,
+                            "CONNECTION_CLOSED"
+                                | "CONNECT_FAILED"
+                                | "CONNECT_TIMEOUT"
+                                | "REQUEST_TIMEOUT"
+                        ) =>
+                {
+                    self.state("reconnecting", e.code).await;
+                    tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(1<<attempt))=>{}}
+                }
+                Err(e) => return Err(Error { code: e.code }),
+            }
+        }
+        Err(Error {
+            code: "RECONNECT_EXHAUSTED",
+        })
+    }
+    async fn connected(
+        &self,
+        s: &Session,
+        store: &Store,
+        cancel: &CancellationToken,
+        seen: &mut VecDeque<(String, Instant)>,
+        initial_signer: &mut Option<crate::remote::Context>,
+    ) -> std::result::Result<(), RequestError> {
+        let convert = |e: Error| RequestError {
+            code: e.code,
+            delivery: Delivery::NotSent,
+        };
+        let key: [u8; 16] = hex::decode(&s.d2_key).unwrap().try_into().unwrap();
+        let d2 = hex::decode(&s.d2).unwrap();
+        let tgt = hex::decode(&s.tgt).unwrap();
+        let uid = s.uid().map_err(convert)?;
+        let device = crate::device::Device::load(store).map_err(convert)?;
+        let generation = self.status.lock().await.generation;
+        let conn = Connection::connect(&self.address, generation, Some(key), cancel).await?;
+        *self.traffic.lock().unwrap() = Some(conn.traffic());
+        let family = crate::login::family().await.map_err(convert)?;
+        let (send_tx, mut sends) = tokio::sync::mpsc::channel(1);
+        *self.sender.lock().await = Some(send_tx);
+        let started = core::clock_micros().map_err(convert)? / 1_000_000;
+        let metadata = Arc::new(std::sync::Mutex::new(crate::business::Metadata::new(
+            s.signing_mode.unwrap(),
+        )));
+        if let Some(signer) = initial_signer.as_mut() {
+            signer.connected(&conn).await.map_err(convert)?;
+        }
+        let signer = Arc::new(Mutex::new(initial_signer.take()));
+        let response_metadata = metadata.clone();
+        let response_uin = s.uin.clone();
+        conn.observe(move |r| {
+            if r.protocol == 12 && r.encryption == 1 && r.uin == response_uin {
+                // Also consume authenticated late responses in wire order.
+                let _ = response_metadata
+                    .lock()
+                    .unwrap()
+                    .observe(r, r.command != sso::PUSH);
+            }
+        });
+        let channel = || crate::business::Channel {
+            cache_epoch: self.cache_epoch.clone(),
+            signer: signer.clone(),
+            conn: &conn,
+            session: s,
+            key: &key,
+            d2: &d2,
+            tgt: &tgt,
+            uid: &uid,
+            metadata: metadata.clone(),
+            started,
+            family,
+            status: self.status.clone(),
+            stop: cancel,
+            endpoint: self.endpoint.as_ref(),
+            device: &device,
+        };
+        let (roster_tx, roster_rx) = tokio::sync::mpsc::channel(16);
+        *self.roster_queries.lock().await = Some(roster_tx);
+        let (packet_tx, packet_rx) = tokio::sync::mpsc::channel(16);
+        *self.packets.lock().await = Some(packet_tx);
+        let result=async {let seq=conn.sequence()?;let wire=sso::alive(seq,&s.device_id,started,None).map_err(convert)?;
+            let r=conn.exchange(seq,sso::ALIVE,wire,Duration::from_secs(3),cancel).await?;sso::check_alive(&r).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;
+            self.state("registering","REGISTER_STARTED").await;
+            let registration=registration(s,store).map_err(convert)?;
+            let (session_id,mode)=metadata.lock().unwrap().snapshot();
+            let r=exchange(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::REGISTER,&registration,cancel).await?;
+            sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
+            let interval=sso::registration_interval(&r.body).map_err(|e|RequestError{code:e.code,delivery:if e.code=="REGISTER_REJECTED"{Delivery::ServerRejected}else{Delivery::Unknown}})?;self.status.lock().await.heartbeat_interval_seconds=interval;
+            self.status.lock().await.registered=true;self.state("registered-awaiting-heartbeat","REGISTER_OK").await;
+            let mut next_d2=Instant::now();let mut trigger=started;let mut tick=tokio::time::interval(Duration::from_secs(5));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_metrics = None;
+            let disconnected=conn.cancelled();
+            let mut acks=futures_util::stream::FuturesUnordered::new();
+            let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
+            let roster = crate::roster::serve(channel(), roster_rx);
+            tokio::pin!(roster);
+            let packets = crate::business::serve(channel(), packet_rx);
+            tokio::pin!(packets);
+            loop {if Instant::now()>=next_d2 {
+                let (session_id,mode)=metadata.lock().unwrap().snapshot();
+            let r=exchange(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&sso::heartbeat(trigger),cancel).await?;
+                sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
+                let interval=sso::heartbeat_interval(&r.body,3).map_err(convert)?;let now=core::clock_micros().map_err(convert)?/1000;
+                {let mut st=self.status.lock().await;st.heartbeat_count+=1;st.heartbeat_interval_seconds=interval;st.verified_at=Some(now);st.online=true;}
+                self.state("online-verified","D2_AUTHENTICATED").await;trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
+            }
+            tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
+                _=&mut roster=>return Ok(()),
+                _=&mut packets=>return Ok(()),
+                complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
+                    work=None;let (reply,result)=complete;
+                    if let Some(reply)=reply{let _=reply.send(result);} else if let Err(e)=result {
+                        tracing::warn!(operation="sign-task",code=e.code);
+                        return Err(e);
+                    }
+                },
+                Some(job)=sends.recv(),if work.is_none()=>{
+                    if job.cancel.is_cancelled(){let _=job.reply.send(Err(RequestError{code:"ABORTED",delivery:Delivery::NotSent}));continue}
+                    work=Some(Box::pin(crate::business::work(channel(),Some(job))));
+                },
+                _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){let seq=conn.sequence()?;let r=conn.exchange(seq,sso::ALIVE,sso::alive(seq,&s.device_id,started,Some(&uid)).map_err(convert)?,Duration::from_secs(3),cancel).await?;
+                    sso::check_alive(&r).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
+                    let status = self.status().await;
+                    let metrics = (status.transport_heartbeat_count, status.received_messages, status.online);
+                    if last_metrics != Some(metrics) {
+                        self.events.publish("account-metrics", json!({
+                            "generation": generation,
+                            "transportHeartbeatCount": status.transport_heartbeat_count,
+                            "receivedMessages": status.received_messages,
+                            "online": status.online,
+                        }));
+                        last_metrics = Some(metrics);
+                    }
+                    if work.is_none()&&signer.try_lock().is_ok_and(|s|s.as_ref().is_some_and(crate::remote::Context::task_ready)){work=Some(Box::pin(crate::business::work(channel(),None)));}
+                },
+                Some((sequence,ack))=futures_util::StreamExt::next(&mut acks),if !acks.is_empty()=>{
+                    match ack {Ok(r)=>{sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;self.events.publish("message-status",json!({"state":"push-acknowledged","sequence":sequence,"generation":generation}));},
+                    Err(e)if crate::transport::ack_unconfirmed(&e)=>{self.events.publish("message-status",json!({"state":"push-ack-unconfirmed","sequence":sequence,"code":e.code,"delivery":"unknown","generation":generation}));tracing::warn!(operation="push-ack",code=e.code,delivery="unknown",sequence,command=sso::ACK,generation);},Err(e)=>return Err(e)}
+                },
+                push=conn.next_push()=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
+                    if p.command=="ConfigPushSvc.PushReq"{self.events.publish("message-status",json!({"state":"config-push-unapplied","code":"CONFIG_PUSH_SERVER_LIST_UNSUPPORTED","generation":generation}));continue}
+                    if p.command==sso::sync::PUSH{let _=self.owner_pushes.send((generation,OwnerPush::InfoSync(Arc::new(p.body))));continue}
+                    if p.command!=sso::PUSH{return Err(RequestError{code:"ACCOUNT_KICKED",delivery:Delivery::Unknown})}
+                    let (cookie,raw)=core::message::envelope(&p.body).map_err(convert)?;
+                    if let Some(cookie)=cookie {
+                        if acks.len()>=32{return Err(RequestError{code:"MESSAGE_ACK_LIMIT",delivery:Delivery::NotSent})}
+                        let c=&conn;let k=&key;let d=&d2;let t=&tgt;let u=&uid;let (sid,mode)=metadata.lock().unwrap().snapshot();let push_sequence=p.sequence;
+                        acks.push(async move {(push_sequence,exchange(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&codec::bytes(1,cookie),cancel).await)});
+                    }
+                    if let Some(raw)=raw {match core::message::decode(&raw){Ok(m)=>{
+                        let now=Instant::now();while seen.front().is_some_and(|(_,t)|now.duration_since(*t)>Duration::from_secs(600))||seen.len()>=4096{seen.pop_front();}
+                        if seen.iter().any(|(id,_)|id==&m.event_id){continue}
+                        match crate::messages::receive(&store.root,&s.uin,&m) {
+                            Ok(Some(event))=>{
+                                seen.push_back((m.event_id.clone(),now));
+                                self.status.lock().await.received_this_generation=true;
+                                let _=self.owner_pushes.send((generation,OwnerPush::Message(event.clone())));
+                                self.events.publish_onebot(&s.uin,event);
+                            },
+                            Ok(None)=>{seen.push_back((m.event_id.clone(),now));continue},
+                            Err(e)=>self.events.publish("message-status",json!({"state":"onebot-message-unavailable","code":e.code})),
+                        }
+                        if self.log_messages {tracing::info!(operation="message",complete_text=m.complete_text,message=%m.log_line(),code="MESSAGE_RECEIVED");}
+                        else{tracing::info!(operation="message",complete_text=m.complete_text,code="MESSAGE_RECEIVED");}
+                        self.status.lock().await.received_messages+=1;let mut event=json!(m);if !self.log_messages {event["text"]=serde_json::Value::Null;event.as_object_mut().unwrap().remove("segments");}event["logLine"]=if self.log_messages{json!(m.log_line())}else{serde_json::Value::Null};self.events.publish("message",event);},Err(e)=>{
+                        let converted=if e.code=="MESSAGE_TYPE_UNSUPPORTED" {
+                            use crate::core::message::PushNotification;
+                            match core::interactions::decode(&raw,s.uin.parse().expect("validated owner")) {
+                                Ok(Some(core::interactions::Notice::Ptt(result)))=>{let _=self.owner_pushes.send((generation,OwnerPush::Transcription(result)));Ok(None)},
+                                Ok(Some(core::interactions::Notice::Poke(p)))=>crate::messages::poke(&store.root,s.uin.parse().unwrap(),&uid,p),
+                                Ok(Some(core::interactions::Notice::Reaction(r)))=>crate::messages::reaction(&store.root,s.uin.parse().unwrap(),&uid,r),
+                                Err(error)=>Err(error),
+                                Ok(None)=>match core::message::notification(&raw) {
+                                Ok(Some(PushNotification::OnlineDevices(devices))) => {
+                                    self.status.lock().await.online_devices = Some(devices);
+                                    Ok(None)
+                                }
+                                Ok(Some(PushNotification::FriendRequest(request))) =>
+                                    crate::messages::friend_request(&store.root, s.uin.parse().expect("validated account UIN"), &uid, request),
+                                Ok(Some(PushNotification::Group(n))) => crate::messages::notify(&store.root,&s.uin,&uid,n),
+                                Ok(None) => Err(e),
+                                Err(error) => Err(error),
+                                }
+                            }
+                        }else{Err(e)};
+                        match converted{
+                            Ok(Some(event))=>{self.events.publish_onebot(&s.uin,event);},
+                            Ok(None)=>{},
+                            Err(e)=>self.events.publish("message-status",json!({"state":"message-unsupported","code":e.code})),
+                        }
+                    }}}
+                }
+            }}
+        }.await;
+        *self.roster_queries.lock().await = None;
+        *self.packets.lock().await = None;
+        *self.sender.lock().await = None;
+        conn.close().await;
+        // A TCP reconnect retains this owner's authenticated signing SDK.
+        // The next connection advances its generation; final owner teardown
+        // closes the context through Context::drop.
+        *initial_signer = signer.lock().await.take();
+        if let Some(owner) = initial_signer.as_mut() {
+            owner.unresolved().await.map_err(convert)?;
+        }
+        result
+    }
+}
+#[allow(clippy::too_many_arguments)]
+async fn exchange(
+    c: &Connection,
+    s: &Session,
+    key: &[u8; 16],
+    d2: &[u8],
+    tgt: &[u8],
+    uid: &str,
+    sid: &[u8],
+    started: u64,
+    family: u8,
+    mode: u8,
+    command: &str,
+    body: &[u8],
+    cancel: &CancellationToken,
+) -> std::result::Result<sso::Response, RequestError> {
+    let seq = c.sequence()?;
+    let convert = |e: Error| RequestError {
+        code: e.code,
+        delivery: Delivery::NotSent,
+    };
+    let reserve = sso::reserve(&s.device_id, started, Some(uid), true).map_err(convert)?;
+    let frame = sso::encode_authenticated(
+        &sso::Request {
+            command,
+            sequence: seq,
+            body,
+            app_id: s.sso_app_id,
+            device: &s.device_id,
+            reserve: &reserve,
+            family,
+        },
+        &sso::Tickets {
+            uin: &s.uin,
+            d2,
+            key,
+            tgt,
+            session_id: sid,
+        },
+        mode,
+        None,
+    )
+    .map_err(convert)?;
+    c.exchange(
+        seq,
+        command,
+        frame,
+        if cfg!(test) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(15)
+        },
+        cancel,
+    )
+    .await
+}
+fn registration(s: &Session, store: &Store) -> Result<Vec<u8>> {
+    let device = crate::device::Device::load(store)?;
+    check(
+        device.device_id == s.device_id && device.device_name == s.device_name,
+        "SESSION_BINDING_MISMATCH",
+    )?;
+    let os = device.os_version;
+    Ok([
+        codec::bytes(1, &s.device_id),
+        codec::uint(2, 0),
+        codec::bytes(3, "3.2.35-54395"),
+        codec::uint(4, 0),
+        codec::uint(5, 2052),
+        codec::bytes(
+            6,
+            [
+                codec::bytes(1, &s.device_name),
+                codec::bytes(2, "Linux"),
+                codec::bytes(3, os.trim()),
+                codec::bytes(4, []),
+                codec::bytes(5, []),
+            ]
+            .concat(),
+        ),
+        codec::uint(7, 0),
+        codec::uint(8, 0),
+        codec::uint(9, 1),
+        codec::bytes(10, [codec::uint(1, 0), codec::uint(2, 0)].concat()),
+        codec::uint(11, 0),
+        codec::uint(12, 1),
+        codec::bytes(14, [codec::uint(1, 0), codec::uint(2, 0)].concat()),
+        codec::uint(16, 9),
+        codec::uint(17, 0),
+        codec::uint(18, 0),
+    ]
+    .concat())
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn ticket_file_is_bounded_canonical_and_never_saved_authentication() {
+        let uid = hex::encode(codec::bytes(
+            9,
+            codec::bytes(11, codec::bytes(1, "u_synthetic")),
+        ));
+        let good = json!({"schema":1,"format":"Tong/session/v1","profile":core::PROFILE,"phase":"tickets-issued","deviceId":"1234567890abcdef1234567890abcdef","deviceName":"synthetic","ssoAppId":537403759,"uin":"12345678","authenticated":false,"registered":false,"d2":"01","d2Key":"07070707070707070707070707070707","tgt":"02","ticketTlvs":{"323":"01","773":"07070707070707070707070707070707","266":"02","1347":uid},"outerTlvs":{},"signingMode":2});
+        let s = Session::parse(&serde_json::to_vec(&good).unwrap()).unwrap();
+        let saved = serde_json::to_value(s).unwrap();
+        assert!(saved.get("issuedAt").is_none());
+        assert!(saved.get("verifiedAt").is_none());
+        for (key, value) in [
+            ("authenticated", json!(true)),
+            ("registered", json!(true)),
+            ("issuedAt", json!(null)),
+            ("verifiedAt", json!("invalid")),
+            ("signingMode", json!(null)),
+            ("uin", json!("012345678")),
+        ] {
+            let mut invalid = good.clone();
+            invalid[key] = value;
+            assert!(Session::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+        for (tag, value) in [("01", "aa"), ("65536", "aa"), ("4", "A0"), ("4", "1")] {
+            let mut invalid = good.clone();
+            invalid["ticketTlvs"][tag] = value.into();
+            assert!(Session::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+        assert!(Session::parse(&vec![b' '; 1024 * 1024 + 1]).is_err());
+    }
+}
+#[cfg(test)]
+mod synthetic_peer {
+    use super::*;
+    use crate::core::codec::{Reader, sized32};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const UIN: &str = "12345678";
+    const KEY: [u8; 16] = [9; 16];
+    fn response(command: &str, seq: u32, body: Vec<u8>, uin: &str) -> Vec<u8> {
+        let alive = command == sso::ALIVE;
+        let h = [
+            seq.to_be_bytes().to_vec(),
+            vec![0; 4],
+            sized32([]),
+            sized32(command),
+            sized32([]),
+            vec![0; 4],
+            sized32([]),
+        ]
+        .concat();
+        let b = [sized32(h), sized32(body)].concat();
+        let b = if alive {
+            b
+        } else {
+            core::crypto::tea_encrypt(&b, &KEY).unwrap()
+        };
+        sized32(
+            [
+                if alive { 13u32 } else { 12u32 }.to_be_bytes().to_vec(),
+                vec![if alive { 0 } else { 1 }, 0],
+                sized32(if alive { "" } else { uin }),
+                b,
+            ]
+            .concat(),
+        )
+    }
+    async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String) {
+        let n = peer.read_u32().await.unwrap() as usize;
+        let mut b = vec![0; n - 4];
+        peer.read_exact(&mut b).await.unwrap();
+        let mut r = Reader::new(&b);
+        let version = r.u32().unwrap();
+        r.u8().unwrap();
+        if version == 13 {
+            let seq = r.u32().unwrap();
+            r.u8().unwrap();
+            r.sized32().unwrap();
+            let mut h = Reader::new(r.sized32().unwrap());
+            return (
+                seq,
+                String::from_utf8(h.sized32().unwrap().to_vec()).unwrap(),
+            );
+        }
+        r.sized32().unwrap();
+        r.u8().unwrap();
+        r.sized32().unwrap();
+        let plain = core::crypto::tea_decrypt(r.bytes(r.remaining()).unwrap(), &KEY).unwrap();
+        let mut p = Reader::new(&plain);
+        let mut h = Reader::new(p.sized32().unwrap());
+        let seq = h.u32().unwrap();
+        h.bytes(20).unwrap();
+        h.sized32().unwrap();
+        (
+            seq,
+            String::from_utf8(h.sized32().unwrap().to_vec()).unwrap(),
+        )
+    }
+    fn message() -> Vec<u8> {
+        let raw = [
+            codec::bytes(
+                1,
+                [
+                    codec::uint(1, 12345679),
+                    codec::bytes(8, codec::uint(1, 123456)),
+                ]
+                .concat(),
+            ),
+            codec::bytes(
+                2,
+                [
+                    codec::uint(1, 82),
+                    codec::uint(4, 42),
+                    codec::uint(5, 99),
+                    codec::uint(6, 1795943500),
+                ]
+                .concat(),
+            ),
+            codec::bytes(
+                3,
+                codec::bytes(
+                    1,
+                    [
+                        codec::bytes(
+                            2,
+                            codec::bytes(1, codec::bytes(1, "synthetic partial text")),
+                        ),
+                        codec::bytes(2, codec::bytes(2, [1, 2])),
+                    ]
+                    .concat(),
+                ),
+            ),
+        ]
+        .concat();
+        [
+            codec::bytes(1, raw),
+            codec::uint(3, 1),
+            codec::bytes(4, b"synthetic-cookie"),
+        ]
+        .concat()
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_d2_duplicate_push_ack_unknown_and_auth_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private/account");
+        let store = Store::acquire(&root).unwrap();
+        let tickets = HashMap::from([
+            ("323".into(), "01".into()),
+            ("773".into(), hex::encode(KEY)),
+            ("266".into(), "02".into()),
+            (
+                "1347".into(),
+                hex::encode(codec::bytes(
+                    9,
+                    codec::bytes(11, codec::bytes(1, "u_synthetic")),
+                )),
+            ),
+        ]);
+        let session = Session {
+            schema: 1,
+            format: "Tong/session/v1".into(),
+            profile: core::PROFILE.into(),
+            phase: "tickets-issued".into(),
+            device_id: "1234567890abcdef1234567890abcdef".into(),
+            device_name: "SyntheticPeer".into(),
+            sso_app_id: 537403759,
+            uin: UIN.into(),
+            authenticated: false,
+            registered: false,
+            d2: "01".into(),
+            d2_key: hex::encode(KEY),
+            tgt: "02".into(),
+            ticket_tlvs: tickets,
+            outer_tlvs: HashMap::new(),
+            signing_mode: Some(2),
+            issued_at: None,
+            verified_at: None,
+        };
+        store
+            .write("session-state.json", &serde_json::to_vec(&session).unwrap())
+            .unwrap();
+        let mut device = crate::device::Device::generate("synthetic-kernel").unwrap();
+        device.device_id = session.device_id.clone();
+        device.device_name = session.device_name.clone();
+        store
+            .write("device.json", &serde_json::to_vec(&device).unwrap())
+            .unwrap();
+        drop(store);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let events = Events::new();
+        let mut account = Account::with_remote(
+            root.clone(),
+            events.clone(),
+            false,
+            crate::remote::Endpoint::new_tong("http://127.0.0.1:1", &"s".repeat(40)).unwrap(),
+            UIN.into(),
+        );
+        Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+        let (bad_tx, bad_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut p, _) = listener.accept().await.unwrap();
+            for command in [sso::ALIVE, sso::REGISTER, sso::D2_HEARTBEAT] {
+                let (seq, actual) = request(&mut p).await;
+                assert_eq!(actual, command);
+                let b = if command == sso::ALIVE {
+                    4u32.to_be_bytes().to_vec()
+                } else if command == sso::REGISTER {
+                    [codec::uint(1, 0), codec::uint(4, 120)].concat()
+                } else {
+                    codec::uint(3, 120)
+                };
+                p.write_all(&response(command, seq, b, UIN)).await.unwrap();
+            }
+            let push = response(sso::PUSH, 100, message(), UIN);
+            p.write_all(&[push.clone(), push].concat()).await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(request(&mut p).await.1, sso::ACK)
+            }
+            let _ = bad_rx.await;
+            p.write_all(&response(sso::PUSH, 101, message(), "12345677"))
+                .await
+                .unwrap();
+            let mut b = [0];
+            let _ = p.read(&mut b).await;
+        });
+        // This test exercises the authenticated TCP loop only. Login and signing
+        // have separate Tong.sign lifecycle tests; do not bypass them through an
+        // obsolete signing protocol when constructing the synthetic session.
+        let this = account.clone();
+        let running = tokio::spawn(async move {
+            let store = Store::acquire(&this.root).unwrap();
+            this.status.lock().await.running = true;
+            let result = this
+                .run(session, &store, &CancellationToken::new(), None)
+                .await;
+            this.status.lock().await.running = false;
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if events
+                    .recent()
+                    .iter()
+                    .filter(|e| e.data["state"] == "push-ack-unconfirmed")
+                    .count()
+                    == 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        let status = account.status().await;
+        assert!(status.online);
+        assert_eq!(status.heartbeat_count, 1);
+        assert_eq!(status.received_messages, 1);
+        let recent = events.recent();
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|e| e.data["code"] == "D2_AUTHENTICATED")
+                .count(),
+            1,
+            "the peer confirmed exactly one D2, including the immediate maintenance tick"
+        );
+        assert!(!recent.iter().any(|e| e.kind == "account-metrics"));
+        let messages = events
+            .recent()
+            .into_iter()
+            .filter(|e| e.kind == "message")
+            .collect::<Vec<_>>();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].data["completeText"], false);
+        bad_tx.send(()).unwrap();
+        let failure = tokio::time::timeout(Duration::from_secs(3), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failure.code, "SSO_AUTHENTICATION_MISMATCH");
+        assert!(!account.status().await.online);
+        peer.await.unwrap();
+        Store::acquire(&root).unwrap();
+    }
+}

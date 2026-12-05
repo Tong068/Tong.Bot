@@ -1,0 +1,60 @@
+/* Integration of the original SnowLuma sidebar/topbar surfaces. */
+@layer base {
+  :is(.tong-sidebar-content, .tong-theme-toggle) :where(button) { display: inline-block; align-items: normal; justify-content: normal; min-block-size: 0; padding: 0; border: 0 solid transparent; border-radius: 0; background: transparent; color: inherit; font-size: inherit; font-weight: inherit; line-height: inherit; gap: 0; }
+  :is(.tong-sidebar-content, .tong-theme-toggle) button:hover:not(:disabled) { background: transparent; border-color: transparent; }
+  .tong-sidebar-content a { color: inherit; text-decoration: none; }
+}
+.tong-chrome-frame { height: 100dvh; display: flex; overflow: hidden; background: var(--sidebar); color: var(--foreground); }
+.tong-chrome-frame .tong-desktop-sidebar { position: absolute; inset: 0 auto 0 0; height: 100dvh; padding: 0; overflow: hidden; border: 0; z-index: 40; }
+.tong-chrome-frame .tong-canvas { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; overflow: hidden; margin-inline-start: 0; background: var(--background); box-shadow: 0 0 18px -6px rgb(0 0 0 / .14); }
+.tong-chrome-frame[data-desktop="true"] .tong-canvas { margin-inline-start: 64px; border-start-start-radius: 16px; }
+.tong-chrome-frame[data-desktop="true"][data-pinned="true"] .tong-canvas { margin-inline-start: 248px; }
+.tong-chrome-frame[data-keyboard="true"] .tong-sidebar-content * { transition: none; }
+.tong-chrome-frame[data-keyboard="true"] .tong-navigation-drawer { transition: none; }
+.tong-sidebar-content { height: 100%; width: 100%; min-height: 0; }
+.tong-sidebar-content nav a:hover { text-decoration: none; }
+.tong-chrome-frame .tong-content { flex: 1; min-height: 0; width: 100%; max-width: none; overflow: auto; overscroll-behavior: contain; padding: 20px max(16px, calc((100% - 1280px) / 2)); }
+.tong-topbar { display: flex; flex: 0 0 auto; align-items: center; min-height: 64px; padding: env(safe-area-inset-top) 16px 0; gap: 8px; background: var(--background); z-index: 30; }
+.tong-page-label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.tong-page-icon { color: var(--primary); }
+.tong-page-title { font-size: .875rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tong-page-description { font-size: .75rem; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tong-topbar-actions { display: flex; align-items: center; flex-shrink: 0; gap: 8px; }
+.tong-topbar-control { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted-foreground); }
+.tong-topbar-control:hover:not(:disabled) { background: var(--accent); border: 0; }
+.tong-live-status { display: inline-flex; align-items: center; gap: 6px; font-size: .75rem; padding: 4px 8px; border-radius: 6px; background: var(--bad-bg); color: var(--bad); white-space: nowrap; }
+.tong-live-status.is-live { color: var(--good); background: var(--good-bg); }
+.tong-live-status .status-dot { background: currentColor; }
+.tong-navigation-drawer { position: fixed; inset: 0 auto 0 0; margin: 0; width: 256px; max-width: 80vw; height: 100dvh; max-height: 100dvh; overflow: hidden; padding: 0; border: 0; border-radius: 0; background: var(--sidebar); color: var(--sidebar-foreground); transform: translateX(0); transition: transform .22s cubic-bezier(.32,.72,0,1); }
+.tong-navigation-drawer[open] { display: block; }
+.tong-navigation-drawer::backdrop { background: rgb(0 0 0 / .5); }
+.tong-navigation-drawer[data-closing="true"] { transform: translateX(-100%); }
+@starting-style { .tong-navigation-drawer[open] { transform: translateX(-100%); } }
+.tong-drawer-close { position: absolute; z-index: 10; inset: 8px 2px auto auto; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 0; background: var(--sidebar); border-radius: 8px; }
+.tong-navigation-drawer .tong-sidebar-content > div:first-child { padding-right: 24px; }
+.tong-appearance-options { display: grid; justify-items: start; gap: 16px; }
+.tong-appearance-options .check { gap: 8px; }
+@media (max-width: 767px) {
+  .tong-topbar { gap: 4px; padding-inline: max(10px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-right)); }
+  .tong-topbar-actions { gap: 2px; }
+  .tong-live-status, .tong-page-description { display: none; }
+  .tong-topbar-control { width: 40px; height: 44px; }
+  .tong-chrome-frame .tong-content { padding: 16px; }
+}
+@media (max-width: 399px) { .tong-page-icon { display: none; } }
+@media (pointer: coarse) {
+  .tong-theme-toggle button, .tong-topbar-control, .tong-drawer-close { min-height: 44px; min-block-size: 44px; }
+  .tong-sidebar-content nav a { min-height: 48px; }
+}
+@media (forced-colors: active) {
+  .tong-theme-toggle [aria-pressed="true"], .tong-sidebar-content [aria-current="page"] { outline: 2px solid Highlight; outline-offset: -2px; }
+}
+/* Original SnowLuma light/dark reveal; unsupported browsers use an immediate swap. */
+::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+::view-transition-old(root) { z-index: 0; }
+::view-transition-new(root) { z-index: 1; animation: tong-theme-reveal .5s cubic-bezier(.16,1,.3,1); }
+@keyframes tong-theme-reveal {
+  from { clip-path: circle(0px at var(--vt-x,50%) var(--vt-y,50%)); }
+  to { clip-path: circle(var(--vt-r,150%) at var(--vt-x,50%) var(--vt-y,50%)); }
+}
+@media (prefers-reduced-motion: reduce) { ::view-transition-old(root), ::view-transition-new(root) { animation: none !important; } }

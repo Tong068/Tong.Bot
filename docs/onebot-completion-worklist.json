@@ -1,0 +1,1042 @@
+{
+  "baseline_head": "32f88f002047ff7240b759d2b09de9d5b5a99f74",
+  "baseline_http_catalog": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\tong-onebot-baseline-20261205-132531\\http-catalog.json",
+  "baseline_counts": {
+    "actions": 223,
+    "aliases": 8,
+    "names": 231,
+    "complete": 181,
+    "partial": 42
+  },
+  "scope": "本任务开工时实际HTTP目录中的全部42项部分支持动作；逐项保留原限制码、实现路径、证据、验收条件与最终结论。",
+  "actions": [
+    {
+      "action": "get_login_info",
+      "aliases": [],
+      "baseline_reason": "NICKNAME_REQUIRES_LOGIN_PROFILE",
+      "handler": "Login",
+      "missing_or_condition": "空票据昵称回退本人资料；远端仍缺昵称时LOGIN_NICKNAME_UNAVAILABLE；需在线本人资料",
+      "existing_evidence": "onebot.rs Login；HTTP离线失败、不伪造昵称",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "profile::tests::login_uses_authenticated_name_or_matching_profile",
+        "profile::tests::login_rejects_mismatched_missing_and_failed_profile_without_fabrication"
+      ],
+      "conclusion": "剩余旧reason属于运行条件或可选可见字段；没有删除合同字段、收窄参数或伪造字段。",
+      "current_reason": "NICKNAME_REQUIRES_LOGIN_PROFILE"
+    },
+    {
+      "action": "send_msg",
+      "aliases": [],
+      "baseline_reason": "MULTI_BATCH_RECEIPTS_TEMP_SESSION_FILE_RESTRICTED",
+      "handler": "Send",
+      "missing_or_condition": "各路由、按输入顺序分批、真实ID、上传/发布/等待回执、部分成功/未知/取消均实现；临时文件按用户接受范围拒绝且不改走好友。已上传及完成消息不会丢失，不自动重放。",
+      "existing_evidence": "file_upload::mixed_batches / preparation_failure；progress超时；HTTP路由拒绝",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "file_upload::tests::ordered_mixed_deliveries_keep_each_id_and_stop_at_failure_or_cancellation",
+        "progress::tests::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "media::tests::batch_preflight_shares_media_budget_and_validates_late_options_before_uploads",
+        "media::tests::interrupted_upload_preserves_chat_unsent_and_unknown_upload_with_previous_receipts",
+        "core::onebot_segments::group_send_preserves_order_reply_and_mentions",
+        "core::sso_channel::private_send_uses_c2c_control_and_private_receipt"
+      ],
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "各路由、按输入顺序分批、真实ID、上传/发布/等待回执、部分成功/未知/取消均实现；临时文件按用户接受范围拒绝且不改走好友。已上传及完成消息不会丢失，不自动重放。",
+      "current_reason": "MULTI_BATCH_RECEIPTS_TEMP_SESSION_FILE_RESTRICTED"
+    },
+    {
+      "action": "send_private_msg",
+      "aliases": [],
+      "baseline_reason": "TEMP_SESSION_FILES_REQUIRE_FRIEND_ROUTE",
+      "handler": "PrivateSend",
+      "missing_or_condition": "各路由、按输入顺序分批、真实ID、上传/发布/等待回执、部分成功/未知/取消均实现；临时文件按用户接受范围拒绝且不改走好友。已上传及完成消息不会丢失，不自动重放。",
+      "existing_evidence": "file_upload分批/发布编码；core message/file_upload；HTTP显式路由拒绝",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "file_upload::tests::ordered_mixed_deliveries_keep_each_id_and_stop_at_failure_or_cancellation",
+        "progress::tests::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "media::tests::batch_preflight_shares_media_budget_and_validates_late_options_before_uploads",
+        "media::tests::interrupted_upload_preserves_chat_unsent_and_unknown_upload_with_previous_receipts",
+        "core::onebot_segments::group_send_preserves_order_reply_and_mentions",
+        "core::sso_channel::private_send_uses_c2c_control_and_private_receipt"
+      ],
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "各路由、按输入顺序分批、真实ID、上传/发布/等待回执、部分成功/未知/取消均实现；临时文件按用户接受范围拒绝且不改走好友。已上传及完成消息不会丢失，不自动重放。",
+      "current_reason": "TEMP_SESSION_FILES_REQUIRE_FRIEND_ROUTE"
+    },
+    {
+      "action": "send_group_msg",
+      "aliases": [],
+      "baseline_reason": "MULTI_BATCH_RECEIPTS_LEGACY_MEDIA_CONTEXT_REQUIRED",
+      "handler": "GroupSend",
+      "missing_or_condition": "各路由、按输入顺序分批、真实ID、上传/发布/等待回执、部分成功/未知/取消均实现；临时文件按用户接受范围拒绝且不改走好友。已上传及完成消息不会丢失，不自动重放。",
+      "existing_evidence": "file_upload::preparation_failure_distinguishes_chat_and_upload_delivery；有序分批；progress",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "file_upload::tests::ordered_mixed_deliveries_keep_each_id_and_stop_at_failure_or_cancellation",
+        "progress::tests::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "media::tests::batch_preflight_shares_media_budget_and_validates_late_options_before_uploads",
+        "media::tests::interrupted_upload_preserves_chat_unsent_and_unknown_upload_with_previous_receipts",
+        "core::onebot_segments::group_send_preserves_order_reply_and_mentions",
+        "core::sso_channel::private_send_uses_c2c_control_and_private_receipt"
+      ],
+      "conclusion": "各路由、按输入顺序分批、真实ID、上传/发布/等待回执、部分成功/未知/取消均实现；临时文件按用户接受范围拒绝且不改走好友。已上传及完成消息不会丢失，不自动重放。",
+      "current_reason": "MULTI_BATCH_RECEIPTS_LEGACY_MEDIA_CONTEXT_REQUIRED"
+    },
+    {
+      "action": "get_msg",
+      "aliases": [],
+      "baseline_reason": "REMOTE_LOOKUP_REQUIRES_PEER_AND_QQ_SEQUENCE",
+      "handler": "Get",
+      "missing_or_condition": "远端不能从任意本地ID反推QQ消息，需群/好友与QQ/NT序号；刷新失败显式refresh_error",
+      "existing_evidence": "history::single；HTTP冲突参数；core history；resources::refresh_message 本次继续：可选群/私聊目标在本地索引查询同样校验；HTTP验证相同目标成功、错目标/错类型明确失败。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；用隔离真实只读探针验证已有媒体/历史消息ID映射；补全媒体刷新中断时已取得消息保留。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "resources::refresh::tests::file_and_all_media_refresh_in_order_keep_independent_failures",
+        "resources::refresh::tests::cancellation_retains_message_completed_urls_and_explicit_pending_resources",
+        "HTTP local owner/target match and mismatch"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "REMOTE_LOOKUP_REQUIRES_PEER_AND_QQ_SEQUENCE"
+    },
+    {
+      "action": "get_stranger_info",
+      "aliases": [],
+      "baseline_reason": "PROFILE_OPTIONAL_FIELDS_SERVER_DEPENDENT",
+      "handler": "ObservedUser",
+      "missing_or_condition": "隐私/资料服务决定可选字段；已实现标签、生日、等级、登录天数等可证字段，不造可见性",
+      "existing_evidence": "profile::stranger_defaults；core contacts/login_days；HTTP非法UIN",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；保留资料服务后续登录天数查询故障时已完成资料；验证隐私缺省字段与真实本人读取。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "profile::tests::secondary_profile_service_keeps_success_zero_offline_and_identity_separate",
+        "profile::tests::secondary_profile_rejection_and_cancellation_preserve_received_fields"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "PROFILE_OPTIONAL_FIELDS_SERVER_DEPENDENT"
+    },
+    {
+      "action": "get_group_info",
+      "aliases": [],
+      "baseline_reason": "GROUP_DETAIL_EXTENSIONS_PARTIAL",
+      "handler": "GroupInfo",
+      "missing_or_condition": "缺失字段保留未知，详情覆盖列表；非成员缺标准字段明确失败，额外资料由远端可见性/协议决定",
+      "existing_evidence": "merge_group_detail合成；core/tests/partial_api_boundaries.rs；HTTP三个规范名 本次继续：group_info独立详情/补充列表并发查询；列表拒绝/超时不挡住完整详情，字段缺失仍明确失败。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "group_info::tests::independent_detail_survives_list_failure_and_timeout",
+        "group_info::tests::complete_detail_is_retained_if_outer_deadline_cancels_supplement",
+        "group_info::tests::matching_detail_is_required_even_when_list_can_fill_standard_fields",
+        "core::contacts group detail identities/business rejection tests",
+        "onebot::tests::group_detail_uses_real_fields_without_overwriting_fresh_values"
+      ],
+      "conclusion": "剩余旧reason属于运行条件或可选可见字段；没有删除合同字段、收窄参数或伪造字段。",
+      "current_reason": "GROUP_DETAIL_VISIBILITY_AND_LIST_ENRICHMENT"
+    },
+    {
+      "action": "get_group_member_info",
+      "aliases": [],
+      "baseline_reason": "MEMBER_EXTENSIONS_PARTIAL",
+      "handler": "MemberInfo",
+      "missing_or_condition": "NT field18及旧field32提供头衔到期时间，旧field21提供实际名片权限；均缺失时未知，unfriendly未知，用户已接受。",
+      "existing_evidence": "onebot.rs member_row；profile UTC Q龄测试；HTTP群/成员ID边界",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "读取真实NT角色/头衔到期及旧成员资料补充；名片权限与unfriendly没有来源时依用户决定表示未知。资料身份、缺失、拒绝和取消保留已取得数据；不返回参考占位常量。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "core::contacts::member_card tests",
+        "nt_member_title_expiry_preserves_unknown_zero_and_permanent",
+        "profile::tests::member_card_preserves_roster_and_profile_across_failure_cancel_and_conflicts",
+        "core::partial_api_boundaries::member_roles_use_the_fe7_wire_enum_independent_of_other_rows: 0 member / 1 owner / 2 admin"
+      ],
+      "accepted_limits": [
+        "无真实来源的card_changeable/unfriendly保持未知，不伪造"
+      ],
+      "conclusion": "有效合同成功、失败及取消路径已有合成证据；保留真实运行条件。",
+      "current_reason": "MEMBER_OPTIONAL_EXTENSIONS_FROM_REMOTE"
+    },
+    {
+      "action": "get_group_system_msg",
+      "aliases": [],
+      "baseline_reason": "PAGED_REQUESTS_WITH_RECEIVED_OWNER_INVITATION_CARDS",
+      "handler": "GroupRequest",
+      "missing_or_condition": "双箱及卡片可完整续取；收到的邀请仍依赖本地观测，审批需当前有效请求/远端权限",
+      "existing_evidence": "requests游标/邀请删除续取测试；single_use取消；runtime durable claims；HTTP空终点 本次继续：双箱跨页失败保留已读数据/作用域游标，整页原子校验，UID补全15秒/并发4。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；补齐普通箱/过滤箱/邀请卡片全路径合成SSO正常响应与单次审批状态；读取现有请求只读验证。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "requests::tests::nonempty_dual_inboxes_cross_empty_pages_and_resume_without_restarting_finished_box",
+        "requests scan cancellation/invalid pages/owner invitation continuation"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "PAGED_REQUESTS_WITH_RECEIVED_OWNER_INVITATION_CARDS"
+    },
+    {
+      "action": "set_group_anonymous",
+      "aliases": [],
+      "baseline_reason": "LEGACY_ANONYMOUS_SERVICE_FIXED_VERSION_AVAILABILITY_UNVERIFIED",
+      "handler": "Legacy",
+      "missing_or_condition": "编码与参考协议一致，显式业务ACK/拒绝/缺ACK/身份/超时取消均有测试；权限、会员和旧服务远端可用性是运行条件，不等于本地合同缺失。未执行真实写测试。",
+      "existing_evidence": "legacy匿名开关编码、数字事件ID与flag区分、ACK缺失/拒绝；HTTP冲突flag",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "legacy::tests::anonymous_exchange_checks_wire_and_keeps_denial_timeout_cancel_without_replay",
+        "legacy::tests::anonymous_identity_aliases_must_agree_and_resolve_to_same_target",
+        "legacy::tests::anonymous_ban_refuses_missing_or_rejected_remote_acknowledgements",
+        "legacy::tests::model_write_uses_owner_desktop_identity_and_checks_remote_result"
+      ],
+      "conclusion": "编码与参考协议一致，显式业务ACK/拒绝/缺ACK/身份/超时取消均有测试；权限、会员和旧服务远端可用性是运行条件，不等于本地合同缺失。未执行真实写测试。",
+      "current_reason": "LEGACY_ANONYMOUS_SERVICE_ACCOUNT_PERMISSION_REQUIRED"
+    },
+    {
+      "action": "set_group_anonymous_ban",
+      "aliases": [],
+      "baseline_reason": "LEGACY_ANONYMOUS_SERVICE_FIXED_VERSION_AVAILABILITY_UNVERIFIED",
+      "handler": "Legacy",
+      "missing_or_condition": "编码与参考协议一致，显式业务ACK/拒绝/缺ACK/身份/超时取消均有测试；权限、会员和旧服务远端可用性是运行条件，不等于本地合同缺失。未执行真实写测试。",
+      "existing_evidence": "legacy匿名开关编码、数字事件ID与flag区分、ACK缺失/拒绝；HTTP冲突flag",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "legacy::tests::anonymous_exchange_checks_wire_and_keeps_denial_timeout_cancel_without_replay",
+        "legacy::tests::anonymous_identity_aliases_must_agree_and_resolve_to_same_target",
+        "legacy::tests::anonymous_ban_refuses_missing_or_rejected_remote_acknowledgements",
+        "legacy::tests::model_write_uses_owner_desktop_identity_and_checks_remote_result"
+      ],
+      "conclusion": "编码与参考协议一致，显式业务ACK/拒绝/缺ACK/身份/超时取消均有测试；权限、会员和旧服务远端可用性是运行条件，不等于本地合同缺失。未执行真实写测试。",
+      "current_reason": "LEGACY_ANONYMOUS_SERVICE_ACCOUNT_PERMISSION_REQUIRED"
+    },
+    {
+      "action": "set_group_add_request",
+      "aliases": [],
+      "baseline_reason": "PAGED_REQUESTS_WITH_RECEIVED_OWNER_INVITATION_CARDS",
+      "handler": "GroupRequest",
+      "missing_or_condition": "双箱及卡片可完整续取；收到的邀请仍依赖本地观测，审批需当前有效请求/远端权限",
+      "existing_evidence": "requests游标/邀请删除续取测试；single_use取消；runtime durable claims；HTTP空终点 本次继续：共用scan整页校验和限时UID补全；没有调用任何真实审批。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；补齐普通箱/过滤箱/邀请卡片全路径合成SSO正常响应与单次审批状态；读取现有请求只读验证。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "requests::resolution 5 tests: normal candidate, invitation/remote merge, budget/transport/cancel/resume, scope/concurrent leases, both inbox ambiguity/cycles",
+        "single_use::cancelled_and_acknowledged_operations_are_not_replayed",
+        "requests::tests::approval_preserves_request_identity_transaction_and_once_only_outcomes",
+        "requests::resolution tests: dual inbox, merged invitation, ambiguity, lease/cancel/resume"
+      ],
+      "conclusion": "有效合同的支持与失败路径已有实现、合成验收及适用的只读证据；运行条件保留，未执行真实写操作。",
+      "current_reason": "PAGED_REQUESTS_WITH_RECEIVED_OWNER_INVITATION_CARDS"
+    },
+    {
+      "action": "recall_poke",
+      "aliases": [],
+      "baseline_reason": "OBSERVED_OWNER_POKE_GROUP_UID_FALLBACK_OPT_IN",
+      "handler": "Interactions",
+      "missing_or_condition": "必须是当前owner已观测的自己戳一戳；群UID回退需显式选择，不合成撤回身份",
+      "existing_evidence": "interactions召回身份；single_use取消后不重发；runtime claims跨owner；HTTP非法poke_id",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成现有有效合同且保留身份/错误/已完成结果；构造本账号戳一戳事件与私聊/群撤回SSO成功回执，验证单次引用、目标错配、unknown禁止重试；群UID回退只在显式选择时执行。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "interactions::tests::poke_recall_uses_owner_reference_exact_wire_ack_and_never_replays_unknown_result",
+        "reference recall-poke.test.ts: matching envelope with omitted default-zero result"
+      ],
+      "conclusion": "有效合同的支持与失败路径已有实现、合成验收及适用的只读证据；运行条件保留，未执行真实写操作。",
+      "current_reason": "OBSERVED_OWNER_POKE_GROUP_UID_FALLBACK_OPT_IN"
+    },
+    {
+      "action": "get_group_msg_history",
+      "aliases": [],
+      "baseline_reason": "REMOTE_GROUP_HISTORY_CURSOR_12_WINDOWS_PER_CALL",
+      "handler": "GroupHistory",
+      "missing_or_condition": "每调用12窗口/200条，带续游标；保留范围、空洞和消息权限由远端决定",
+      "existing_evidence": "history游标/锚点/页大小；HTTP count=0元数据；core history 本次继续：后续页失败/全动作超时保留排序后的消息和首个未完成窗口游标。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；提取/验证跨窗口成功分页、空洞、结束、游标循环及恢复；修复空群终点元数据。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "history::paging_tests: 5 shared engine tests with real decoders and stable SQLite message IDs",
+        "core history group identities and sequence range"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "REMOTE_GROUP_HISTORY_CURSOR_12_WINDOWS_PER_CALL"
+    },
+    {
+      "action": "get_friend_msg_history",
+      "aliases": [],
+      "baseline_reason": "REMOTE_PRIVATE_HISTORY_CURSOR_12_PAGES_PER_CALL",
+      "handler": "FriendHistory",
+      "missing_or_condition": "每调用12页/200条，漫游/NT窗口可续取；远端历史保留/账号权限不可本地保证",
+      "existing_evidence": "history游标/NT序号；HTTP count=0元数据；core history 本次继续：游标停滞在入索引前拒绝，失败检查点保留已校验页；游标绑定测试。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；验证漫游游标循环、同时间戳分页和已索引结果保留；只读读取本人现有私聊历史。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "history::paging_tests: roaming cycles, overlaps, same timestamp, empty pages, failure/cancellation/resume",
+        "core history end marker 0/1 validation"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "REMOTE_PRIVATE_HISTORY_CURSOR_12_PAGES_PER_CALL"
+    },
+    {
+      "action": "upload_forward_msg",
+      "aliases": [
+        "upload_foward_msg"
+      ],
+      "baseline_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward路由/节点/资源ID冲突；progress上传回执；HTTP5种上传发送名；core media_forward",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "progress::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "source verified: SnowLuma core bridge/apis/forward.ts has one msgContent/FileExtra slot and preflight rejects multiple c2c files; Lagrange FileExtra.File is singular",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache: bus102/bus104/image/voice/video/text order, sender, timestamp and group-bound downloads",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers",
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources"
+      ],
+      "decision_needed": "私聊每节点只有单一FileExtra槽位。需要有效的多文件单节点协议资料，或用户明确允许把该输入节点展开为多个连续节点并保持发送者/时间/输入顺序。未经决定不拆节点、不丢文件。",
+      "accepted_limit": "用户明确决定私聊按参考单节点/单文件结构，不展开多文件节点；超容量明确拒绝。其他能力继续验收。",
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS"
+    },
+    {
+      "action": "fetch_ptt_text",
+      "aliases": [
+        "get_ptt_text",
+        "get_record_text"
+      ],
+      "baseline_reason": "PTT_INLINE_OR_SCOPED_CALLBACK_LIVE_UNVERIFIED",
+      "handler": "Interactions",
+      "missing_or_condition": "同步与回调路径均实现；必须匹配nonce、UUID、参与者和连接代次；省略零ACK仍等待文本，不伪成功。真实账号样本出现拒绝和超时，成功文本仅合成验证。",
+      "existing_evidence": "core/tests/partial_api_boundaries.rs场景/nonce/ACK范围；HTTP三个名称同拒绝；interactions回调匹配",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "interactions::transcription::tests: 3 tests group/private inline, callback nonce/resource/participants, transport/generation/gap/timeout/cancel; no replay",
+        "interactions::transcription::tests::group_and_private_sync_results_do_not_wait_for_an_unneeded_callback",
+        "interactions::transcription::tests::callback_requires_matching_nonce_resource_and_both_participants",
+        "interactions::transcription::tests::transport_generation_gap_timeout_and_outer_cancel_do_not_replay",
+        "interactions::transcription::tests::omitted_zero_ack_waits_for_the_scoped_callback_and_never_returns_empty_success",
+        "core::partial_api_boundaries::transcription_replies_require_scene_nonce_and_bounded_business_code"
+      ],
+      "conclusion": "同步与回调路径均实现；必须匹配nonce、UUID、参与者和连接代次；省略零ACK仍等待文本，不伪成功。真实账号样本出现拒绝和超时，成功文本仅合成验证。",
+      "current_reason": "PTT_INDEXED_SOURCE_SCOPED_CALLBACK_20_SECONDS"
+    },
+    {
+      "action": "get_group_ignored_notifies",
+      "aliases": [],
+      "baseline_reason": "FILTERED_REQUEST_PAGE_100_WITH_CURSOR",
+      "handler": "GroupRequest",
+      "missing_or_condition": "每调用100条，可续取不截断；过滤请求可见性由远端/账号角色决定",
+      "existing_evidence": "requests绑定scope/双终点；HTTP两个名称空页metadata 本次继续：重复/畸形/停滞页不消耗位置；取消补全保留未知身份和已校验页。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；补齐普通箱/过滤箱/邀请卡片全路径合成SSO正常响应与单次审批状态；读取现有请求只读验证。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "requests::tests::nonempty_dual_inboxes_cross_empty_pages_and_resume_without_restarting_finished_box",
+        "requests scan cancellation/invalid pages/scoped cursor"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "FILTERED_REQUEST_PAGE_100_WITH_CURSOR"
+    },
+    {
+      "action": "get_group_ignore_add_request",
+      "aliases": [],
+      "baseline_reason": "FILTERED_REQUEST_PAGE_100_WITH_CURSOR",
+      "handler": "GroupRequest",
+      "missing_or_condition": "每调用100条，可续取不截断；过滤请求可见性由远端/账号角色决定",
+      "existing_evidence": "requests绑定scope/双终点；HTTP两个名称空页metadata 本次继续：共用scan失败续取及取消测试；保持规范名对应返回投影。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；补齐普通箱/过滤箱/邀请卡片全路径合成SSO正常响应与单次审批状态；读取现有请求只读验证。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "requests::tests::nonempty_dual_inboxes_cross_empty_pages_and_resume_without_restarting_finished_box",
+        "same actual shared handler and effective contracts"
+      ],
+      "conclusion": "合同内查询路径、身份检查、分页/资源预算和失败保留语义已有实现及合成证据；登录/可见性/来源身份要求保留为运行条件。",
+      "current_reason": "FILTERED_REQUEST_PAGE_100_WITH_CURSOR"
+    },
+    {
+      "action": "forward_friend_single_msg",
+      "aliases": [],
+      "baseline_reason": "SOURCE_INDEX_AND_MEDIA_CONTEXT_REQUIRED",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward::target_group/资源解析；HTTP两个名称显式路由冲突；共用有序发送",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "file_upload::tests::ordered_mixed_deliveries_keep_each_id_and_stop_at_failure_or_cancellation",
+        "progress::tests::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers",
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources"
+      ],
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "SOURCE_INDEX_AND_MEDIA_CONTEXT_REQUIRED"
+    },
+    {
+      "action": "forward_group_single_msg",
+      "aliases": [],
+      "baseline_reason": "SOURCE_INDEX_AND_MEDIA_CONTEXT_REQUIRED",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward::target_group/资源解析；HTTP两个名称显式路由冲突；共用有序发送",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "file_upload::tests::ordered_mixed_deliveries_keep_each_id_and_stop_at_failure_or_cancellation",
+        "progress::tests::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers",
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources"
+      ],
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "SOURCE_INDEX_AND_MEDIA_CONTEXT_REQUIRED"
+    },
+    {
+      "action": "get_profile_like",
+      "aliases": [],
+      "baseline_reason": "LIKE_UID_PROFILE_LOOKUP_PAGED_MAX_100",
+      "handler": "ProfileLike",
+      "missing_or_condition": "每组100人一页可继续；UID解析受远端隐私和资料服务影响，显式保留未解析状态",
+      "existing_evidence": "profile_like页大小/UID重复/identity；并发补全15秒预算；HTTP start+count边界",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "profile_like::tests::enrichment_retains_both_pages_and_completed_users_on_outer_cancellation",
+        "profile_like::tests::enrichment_budget_keeps_success_and_never_marks_zero_uin_resolved",
+        "profile_like::tests::pages_require_identity_and_preserve_unresolved_users",
+        "profile_like::tests::pagination_does_not_confuse_like_counts_with_user_counts"
+      ],
+      "conclusion": "剩余旧reason属于运行条件或可选可见字段；没有删除合同字段、收窄参数或伪造字段。",
+      "current_reason": "LIKE_UID_PROFILE_LOOKUP_PAGED_MAX_100"
+    },
+    {
+      "action": "get_msg_emoji_likes",
+      "aliases": [],
+      "baseline_reason": "OBSERVED_OR_EXPLICIT_REACTION_CODES_ONLY",
+      "handler": "Interactions",
+      "missing_or_condition": "用户接受已观察+显式代码；完整读取每代码用户，保留completed_reactions和当前代码data/next_cursor，可用get_emoji_likes续取；summary_complete=false继续保留。",
+      "existing_evidence": "interactions::reaction_summary_can_query_explicit_codes_without_inventing_discovery；reactions游标分页 本次继续：回应页原子校验，失败与超时保留用户、当前emoji_id/next_cursor和已完成代码。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "interactions::tests::requested_reaction_summary_preserves_completed_codes_on_failure_and_cancellation",
+        "reactions::tests (paging, cursor, duplicate, stall, budget, identity, failure/cancellation)"
+      ],
+      "accepted_limits": [
+        "用户明确接受已观察代码＋显式 emoji_ids 范围，不承诺自动发现全部历史回应代码；summary_complete=false。"
+      ],
+      "conclusion": "用户接受已观察+显式代码；完整读取每代码用户，保留completed_reactions和当前代码data/next_cursor，可用get_emoji_likes续取；summary_complete=false继续保留。",
+      "current_reason": "OBSERVED_OR_EXPLICIT_REACTION_CODES_ONLY"
+    },
+    {
+      "action": "get_recent_contact",
+      "aliases": [],
+      "baseline_reason": "INFO_SYNC_UNSUPPORTED_SESSION_TYPES",
+      "handler": "Owner",
+      "missing_or_condition": "当前仅InfoSync首屏与本地索引；未知会话类型/缺身份占位计跳过数，不声明全量联系人",
+      "existing_evidence": "owner_actions参数测试；runtime recent_contacts快照/原子性；HTTP零条及local_only",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成现有有效合同且保留身份/错误/已完成结果；区分InfoSync非QQ会话与缺失消息占位；只读恢复现有账号检查QQ群/私聊首屏是否遗漏，并交叉核对本地合并和快照原子性。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "owner_actions::tests::failed_or_cancelled_refresh_retains_the_previous_snapshot_without_claiming_freshness",
+        "runtime recent_contacts: 10 tests incl atomic categories, empty and legacy snapshots, same-second sequence ordering",
+        "live same-generation read: 11 contacts; skipped types are 0 nonQQ sessions,4 unavailable group messages,218-219 notification messages"
+      ],
+      "conclusion": "有效合同的支持与失败路径已有实现、合成验收及适用的只读证据；运行条件保留，未执行真实写操作。",
+      "current_reason": "INFO_SYNC_UNSUPPORTED_SESSION_TYPES"
+    },
+    {
+      "action": "_set_model_show",
+      "aliases": [],
+      "baseline_reason": "LEGACY_VIP_MODEL_DESKTOP_EMPTY_IMEI_UNVERIFIED",
+      "handler": "Legacy",
+      "missing_or_condition": "编码与参考协议一致，显式业务ACK/拒绝/缺ACK/身份/超时取消均有测试；权限、会员和旧服务远端可用性是运行条件，不等于本地合同缺失。未执行真实写测试。",
+      "existing_evidence": "legacy::model_write_uses_owner_desktop_identity_and_checks_remote_result；HTTP空model",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "legacy::tests::anonymous_exchange_checks_wire_and_keeps_denial_timeout_cancel_without_replay",
+        "legacy::tests::anonymous_identity_aliases_must_agree_and_resolve_to_same_target",
+        "legacy::tests::anonymous_ban_refuses_missing_or_rejected_remote_acknowledgements",
+        "legacy::tests::model_write_uses_owner_desktop_identity_and_checks_remote_result"
+      ],
+      "conclusion": "编码与参考协议一致，显式业务ACK/拒绝/缺ACK/身份/超时取消均有测试；权限、会员和旧服务远端可用性是运行条件，不等于本地合同缺失。未执行真实写测试。",
+      "current_reason": "LEGACY_VIP_MODEL_DESKTOP_EMPTY_IMEI"
+    },
+    {
+      "action": "create_collection",
+      "aliases": [],
+      "baseline_reason": "COLLECTION_LINK_LOCATION_OTHER_CONTENT_UNRESTORED",
+      "handler": "Collection",
+      "missing_or_condition": "启动时有效合同已仅包含link/location，未缩小合同；20004/20008真实编码与回执经合成正常/拒绝/错身份/缺回执/传输/取消测试。",
+      "existing_evidence": "collection owner/操作/ACK/uint64回执合成；写入超时unknown；HTTP未知type",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "collection::tests::link_and_location_create_preserve_owner_payload_receipts_and_unknown_outcomes",
+        "collection::tests::response_requires_matching_owner_operation_and_ack",
+        "baseline http-catalog.json create_collection type enum already link/location"
+      ],
+      "conclusion": "启动时有效合同已仅包含link/location，未缩小合同；20004/20008真实编码与回执经合成正常/拒绝/错身份/缺回执/传输/取消测试。",
+      "current_reason": "COLLECTION_LINK_LOCATION_OWNER_ONLY"
+    },
+    {
+      "action": "get_group_info_ex",
+      "aliases": [],
+      "baseline_reason": "GROUP_DETAIL_EXTENSIONS_PARTIAL",
+      "handler": "GroupInfo",
+      "missing_or_condition": "缺失字段保留未知，详情覆盖列表；非成员缺标准字段明确失败，额外资料由远端可见性/协议决定",
+      "existing_evidence": "merge_group_detail合成；core/tests/partial_api_boundaries.rs；HTTP三个规范名 本次继续：与get_group_info同handler，列表拒绝/超时及缺字段合成测试。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "group_info::tests::independent_detail_survives_list_failure_and_timeout",
+        "group_info::tests::complete_detail_is_retained_if_outer_deadline_cancels_supplement",
+        "group_info::tests::matching_detail_is_required_even_when_list_can_fill_standard_fields",
+        "core::contacts group detail identities/business rejection tests",
+        "onebot::tests::group_detail_uses_real_fields_without_overwriting_fresh_values"
+      ],
+      "conclusion": "剩余旧reason属于运行条件或可选可见字段；没有删除合同字段、收窄参数或伪造字段。",
+      "current_reason": "GROUP_DETAIL_VISIBILITY_AND_LIST_ENRICHMENT"
+    },
+    {
+      "action": "get_group_detail_info",
+      "aliases": [],
+      "baseline_reason": "GROUP_DETAIL_EXTENSIONS_PARTIAL",
+      "handler": "GroupInfo",
+      "missing_or_condition": "缺失字段保留未知，详情覆盖列表；非成员缺标准字段明确失败，额外资料由远端可见性/协议决定",
+      "existing_evidence": "merge_group_detail合成；core/tests/partial_api_boundaries.rs；HTTP三个规范名 本次继续：与get_group_info同handler，列表拒绝/超时及缺字段合成测试。",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "group_info::tests::independent_detail_survives_list_failure_and_timeout",
+        "group_info::tests::complete_detail_is_retained_if_outer_deadline_cancels_supplement",
+        "group_info::tests::matching_detail_is_required_even_when_list_can_fill_standard_fields",
+        "core::contacts group detail identities/business rejection tests",
+        "onebot::tests::group_detail_uses_real_fields_without_overwriting_fresh_values"
+      ],
+      "conclusion": "剩余旧reason属于运行条件或可选可见字段；没有删除合同字段、收窄参数或伪造字段。",
+      "current_reason": "GROUP_DETAIL_VISIBILITY_AND_LIST_ENRICHMENT"
+    },
+    {
+      "action": "send_forward_msg",
+      "aliases": [],
+      "baseline_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward路由/节点/资源ID冲突；progress上传回执；HTTP5种上传发送名；core media_forward",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "progress::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "source verified: SnowLuma core bridge/apis/forward.ts has one msgContent/FileExtra slot and preflight rejects multiple c2c files; Lagrange FileExtra.File is singular",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache: bus102/bus104/image/voice/video/text order, sender, timestamp and group-bound downloads",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers",
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources"
+      ],
+      "decision_needed": "私聊每节点只有单一FileExtra槽位。需要有效的多文件单节点协议资料，或用户明确允许把该输入节点展开为多个连续节点并保持发送者/时间/输入顺序。未经决定不拆节点、不丢文件。",
+      "accepted_limit": "用户明确决定私聊按参考单节点/单文件结构，不展开多文件节点；超容量明确拒绝。其他能力继续验收。",
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS"
+    },
+    {
+      "action": "send_group_forward_msg",
+      "aliases": [],
+      "baseline_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward路由/节点/资源ID冲突；progress上传回执；HTTP5种上传发送名；core media_forward",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "progress::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "source verified: SnowLuma core bridge/apis/forward.ts has one msgContent/FileExtra slot and preflight rejects multiple c2c files; Lagrange FileExtra.File is singular",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache: bus102/bus104/image/voice/video/text order, sender, timestamp and group-bound downloads",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers",
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources"
+      ],
+      "accepted_limit": "用户明确决定私聊按参考单节点/单文件结构，不展开多文件节点；超容量明确拒绝。其他能力继续验收。",
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS"
+    },
+    {
+      "action": "send_private_forward_msg",
+      "aliases": [],
+      "baseline_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward路由/节点/资源ID冲突；progress上传回执；HTTP5种上传发送名；core media_forward",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "progress::ordinary_failure_merges_receipts_from_nested_media_and_preserves_stage_semantics",
+        "source verified: SnowLuma core bridge/apis/forward.ts has one msgContent/FileExtra slot and preflight rejects multiple c2c files; Lagrange FileExtra.File is singular",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache: bus102/bus104/image/voice/video/text order, sender, timestamp and group-bound downloads",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers",
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources"
+      ],
+      "decision_needed": "私聊每节点只有单一FileExtra槽位。需要有效的多文件单节点协议资料，或用户明确允许把该输入节点展开为多个连续节点并保持发送者/时间/输入顺序。未经决定不拆节点、不丢文件。",
+      "accepted_limit": "用户明确决定私聊按参考单节点/单文件结构，不展开多文件节点；超容量明确拒绝。其他能力继续验收。",
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS"
+    },
+    {
+      "action": "get_forward_msg",
+      "aliases": [],
+      "baseline_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS",
+      "handler": "Forward",
+      "missing_or_condition": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "existing_evidence": "forward路由/节点/资源ID冲突；progress上传回执；HTTP5种上传发送名；core media_forward",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "resources::refresh::tests::nested_forward_cancellation_preserves_all_nodes_and_completed_resources",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache: bus102/bus104/image/voice/video/text order, sender, timestamp and group-bound downloads",
+        "forward tests: referenced aliases, source identity, quoted preview, nested reupload, cache hashes, graph validation",
+        "forward::read tests: external/shared layers, later failure/cancel/cycles/budget preserve completed tree",
+        "progress::tests::nested_preparation_read_timeout_is_not_a_chat_send_and_keeps_completed_reads",
+        "forward::tests::nested_forward_quotes_preserve_source_chain_and_reject_cycles_before_upload",
+        "core::media_forward::private_forward_single_file_preserves_every_rich_element_and_rejects_a_second_file",
+        "core::media_forward::group_forward_nodes_carry_file_and_all_media_context_without_recipient_cache",
+        "forward::read::tests::later_layer_failure_cancel_and_invalid_graph_preserve_completed_layers"
+      ],
+      "conclusion": "已验证节点与索引ID、别名、嵌套/引用、来源身份、媒体/文件组合、上传和发布分阶段、后层失败/取消保留已完成树。临时普通转发按ICQQ实现；临时文件及私聊每节点单文件按用户接受参考范围，保持明确拒绝。预算和缺来源的真实错误保留。",
+      "current_reason": "FORWARD_200_NODES_DEPTH_8_LEGACY_MEDIA_CONTEXT_LIMITS"
+    },
+    {
+      "action": "send_packet",
+      "aliases": [
+        ".send_packet"
+      ],
+      "baseline_reason": "LIFECYCLE_COMMANDS_REQUIRE_OWNER",
+      "handler": "Packet",
+      "missing_or_condition": "登录/维护/O3/InfoSync归专门生命周期；raw拒绝SSO_LIFECYCLE_COMMAND，两种rsp都等待同次回包",
+      "existing_evidence": "packet_parameters；HTTP send_packet/.send_packet；core sso_channel取消/身份/seq",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "packet::tests::raw_rsp_variants_wait_once_and_preserve_transport_outcomes",
+        "packet::tests::raw_defaults_accept_empty_response_and_preflight_never_dispatches",
+        "runtime::transport cancellation/late response tests",
+        "HTTP canonical/alias equivalence"
+      ],
+      "conclusion": "普通SSO命令通过一次请求；生命周期命令归owner运行时是有效合同边界，rsp=false仍等待失败/成功，禁止重放。",
+      "current_reason": "LIFECYCLE_COMMANDS_REQUIRE_OWNER"
+    },
+    {
+      "action": "send_flash_msg",
+      "aliases": [],
+      "baseline_reason": "FILESET_SHARE_NO_MESSAGE_ID",
+      "handler": "Flash",
+      "missing_or_condition": "远端分享回执没有普通消息ID；0仅哨兵且message_id_available=false，不能伪造",
+      "existing_evidence": "flash::accepted_flash_share_requires_the_exact_destination_and_never_invents_id；HTTP双目标拒绝",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内的成功/失败/超时与身份路径均已实现并有合成证据；保留登录、可见性、预算或明确哨兵的运行条件。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "flash::tests::accepted_flash_share_requires_the_exact_destination_and_never_invents_id",
+        "core OIDB success/rejection envelope checks",
+        "HTTP rejects ambiguous destination"
+      ],
+      "conclusion": "有效合同明确要求无普通消息ID的哨兵和真实接受回执；群/私聊目标均校验，不存在待实现的message_id合同要求。",
+      "current_reason": "FILESET_SHARE_NO_MESSAGE_ID"
+    },
+    {
+      "action": "get_qzone_feeds",
+      "aliases": [],
+      "baseline_reason": "SCOPED_HTML_UNKNOWN_VARIANTS_WITH_CONTINUATION",
+      "handler": "QzoneFeeds",
+      "missing_or_condition": "未知HTML结构保留原始html及null，符合启动有效合同；超量远端页、后缀、重复/重叠、停滞、预算、取消有证据；旧常驻探针count50首/续页只读成功，新分页边界仅合成。",
+      "existing_evidence": "feed_content结构化作用域；qzone_feeds时钟不算游标推进；HTTP count边界",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "qzone_feeds::tests::later_failure_and_cancellation_keep_valid_feed_and_first_unread_cursor",
+        "qzone_feeds::tests::page_budget_stalls_and_invalid_pages_do_not_discard_progress",
+        "qzone_feeds::tests::oversized_server_page_preserves_unread_suffix_and_detects_changed_snapshot",
+        "qzone_feeds::tests::overlapping_feed_pages_deduplicate_across_cursor_calls_and_repeated_pages_stop",
+        "feed_content::tests::scoped_html_excludes_comments_scripts_and_video_covers"
+      ],
+      "conclusion": "未知HTML结构保留原始html及null，符合启动有效合同；超量远端页、后缀、重复/重叠、停滞、预算、取消有证据；旧常驻探针count50首/续页只读成功，新分页边界仅合成。",
+      "current_reason": "SCOPED_HTML_UNKNOWN_VARIANTS_WITH_CONTINUATION"
+    },
+    {
+      "action": "send_qzone_msg",
+      "aliases": [],
+      "baseline_reason": "QZONE_NORMALIZED_IMAGES_OTHER_MEDIA_UNRESTORED",
+      "handler": "Qzone",
+      "missing_or_condition": "图文合同已实现；楼中楼仅文字是固定参考合同，非本地缺口；实际权限和风控以服务结果为准。",
+      "existing_evidence": "qzone图片/权限与评论缺回执测试；HTTP非法图片和回复配对",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成现有有效合同且保留身份/错误/已完成结果；补齐图文多图上传过程中的完成结果保存与发布回执时间缺失错误；按现有content/images合同判断，不能因合同外未声明的视频发布而保留partial。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "qzone::writing::tests::publishing_and_comments_use_real_forms_and_distinct_targets_on_http_peer",
+        "qzone::writing::tests::write_failures_and_cancellation_retain_uploads_without_retry_or_false_success",
+        "qzone::image_batch::tests::multiple_images_keep_order_and_confirmed_receipts_on_later_failure_or_timeout"
+      ],
+      "conclusion": "有效合同成功、失败及取消路径已有合成证据；保留真实运行条件。",
+      "live_validation": "原账号持续隔离会话：已授权仅自己可见图文1条及最多1次同权限更新。一次图片上传返回WEB_RESULT_MISSING，未执行publish，未创建说说；上传结果未知，不自动重试。",
+      "current_reason": "QZONE_NORMALIZED_IMAGES_OTHER_MEDIA_UNRESTORED"
+    },
+    {
+      "action": "set_qzone_msg_right",
+      "aliases": [],
+      "baseline_reason": "QZONE_UPDATE_TEXT_IMAGES_ONLY",
+      "handler": "Qzone",
+      "missing_or_condition": "用户已明确接受仅图文权限修改；内容/图片/bo/权限目标完整保留，读取未写与写后未知区分，矛盾回显保留实际结果。富媒体写前拒绝。真实测试图片上传结果未知、未发布说说，不宣称真实更新成功。",
+      "existing_evidence": "qzone::permission_update_preserves_whitespace_and_rejects_unsupported_media；HTTP目标UIN",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "qzone::rights_update::tests::full_detail_update_preserves_text_images_and_boundaries_on_http_peer",
+        "qzone::rights_update::tests::rejected_read_rich_media_cancel_and_unknown_write_never_retry_or_claim_success"
+      ],
+      "live_validation": "原账号持续隔离会话：已授权仅自己可见图文1条及最多1次同权限更新。一次图片上传返回WEB_RESULT_MISSING，未执行publish，未创建说说；上传结果未知，不自动重试。",
+      "conclusion": "用户已明确接受仅图文权限修改；内容/图片/bo/权限目标完整保留，读取未写与写后未知区分，矛盾回显保留实际结果。富媒体写前拒绝。真实测试图片上传结果未知、未发布说说，不宣称真实更新成功。",
+      "accepted_limits": [
+        "用户明确接受仅图文改权限，富媒体明确拒绝。"
+      ],
+      "current_reason": "QZONE_UPDATE_TEXT_IMAGES_ONLY"
+    },
+    {
+      "action": "comment_qzone",
+      "aliases": [],
+      "baseline_reason": "QZONE_NORMALIZED_IMAGES_OTHER_MEDIA_UNRESTORED",
+      "handler": "Qzone",
+      "missing_or_condition": "图文合同已实现；楼中楼仅文字是固定参考合同，非本地缺口；实际权限和风控以服务结果为准。",
+      "existing_evidence": "qzone图片/权限与评论缺回执测试；HTTP非法图片和回复配对",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "按启动时有效合同验收普通图文评论、楼中楼文字及指定回复对象；基线invariants已明确images are not supported for comment replies。验证真实表单编码、独立目标、缺ACK、拒绝及取消，不扩展为未声明的楼中楼图片。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "qzone::writing::tests::publishing_and_comments_use_real_forms_and_distinct_targets_on_http_peer",
+        "qzone::writing::tests::write_failures_and_cancellation_retain_uploads_without_retry_or_false_success",
+        "startup http-catalog.json: comment_qzone invariants and example already restrict replies to text; no contract narrowing"
+      ],
+      "conclusion": "有效合同成功、失败及取消路径已有合成证据；保留真实运行条件。",
+      "current_reason": "QZONE_NORMALIZED_IMAGES_OTHER_MEDIA_UNRESTORED"
+    },
+    {
+      "action": "download_file_stream",
+      "aliases": [],
+      "baseline_reason": "REMOTE_MEDIA_REFRESH_AND_BOUNDED_STREAM",
+      "handler": "Download",
+      "missing_or_condition": "当前owner句柄/URL/缓存媒体、1.5GiB预算；旧媒体上下文/远端资源可用性仍受限，不开放任意本地路径",
+      "existing_evidence": "HTTP三个流各成功分块与SHA失败；resources前置校验；HTTP强ETag续传",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；核对有效句柄/NT与旧媒体刷新、未知长度、强ETag续传、取消/截断/哈希错误全部路径；只读读取既有媒体。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "resources::http::tests: 4 real local HTTP tests covering chunked unknown lengths, empty bodies, strong validator exact Range/If-Range, changed ETag, truncation, weak validator, cancellation without retries",
+        "isolated OneBot HTTP: all three stream names emit file_info/chunks/completion; SHA256 errors and owner-bound handle checks",
+        "core legacy media/group-private file metadata and download codec tests"
+      ],
+      "conclusion": "有效合同的来源句柄、资源类型、分块、完整性、取消和受限重试已实现；owner隔离、来源上下文、远端可用性和资源预算保留为运行条件。",
+      "current_reason": "REMOTE_MEDIA_REFRESH_AND_BOUNDED_STREAM"
+    },
+    {
+      "action": "download_file_image_stream",
+      "aliases": [],
+      "baseline_reason": "REMOTE_MEDIA_REFRESH_AND_BOUNDED_STREAM",
+      "handler": "Download",
+      "missing_or_condition": "当前owner句柄/URL/缓存媒体、1.5GiB预算；旧媒体上下文/远端资源可用性仍受限，不开放任意本地路径",
+      "existing_evidence": "HTTP三个流各成功分块与SHA失败；resources前置校验；HTTP强ETag续传",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；核对有效句柄/NT与旧媒体刷新、未知长度、强ETag续传、取消/截断/哈希错误全部路径；只读读取既有媒体。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "resources::http::tests: 4 real local HTTP tests covering chunked unknown lengths, empty bodies, strong validator exact Range/If-Range, changed ETag, truncation, weak validator, cancellation without retries",
+        "isolated OneBot HTTP: all three stream names emit file_info/chunks/completion; SHA256 errors and owner-bound handle checks",
+        "core legacy media/group-private file metadata and download codec tests"
+      ],
+      "conclusion": "有效合同的来源句柄、资源类型、分块、完整性、取消和受限重试已实现；owner隔离、来源上下文、远端可用性和资源预算保留为运行条件。",
+      "current_reason": "REMOTE_MEDIA_REFRESH_AND_BOUNDED_STREAM"
+    },
+    {
+      "action": "download_file_record_stream",
+      "aliases": [],
+      "baseline_reason": "REMOTE_MEDIA_REFRESH_AND_BOUNDED_STREAM",
+      "handler": "Download",
+      "missing_or_condition": "当前owner句柄/URL/缓存媒体、1.5GiB预算；旧媒体上下文/远端资源可用性仍受限，不开放任意本地路径",
+      "existing_evidence": "HTTP三个流各成功分块与SHA失败；resources前置校验；HTTP强ETag续传",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "完成该动作现有有效合同；核对有效句柄/NT与旧媒体刷新、未知长度、强ETag续传、取消/截断/哈希错误全部路径；只读读取既有媒体。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "resources::http::tests: 4 real local HTTP tests covering chunked unknown lengths, empty bodies, strong validator exact Range/If-Range, changed ETag, truncation, weak validator, cancellation without retries",
+        "isolated OneBot HTTP: all three stream names emit file_info/chunks/completion; SHA256 errors and owner-bound handle checks",
+        "core legacy media/group-private file metadata and download codec tests"
+      ],
+      "conclusion": "有效合同的来源句柄、资源类型、分块、完整性、取消和受限重试已实现；owner隔离、来源上下文、远端可用性和资源预算保留为运行条件。",
+      "current_reason": "REMOTE_MEDIA_REFRESH_AND_BOUNDED_STREAM"
+    },
+    {
+      "action": ".handle_quick_operation",
+      "aliases": [
+        ".handle_quick_operation_async"
+      ],
+      "baseline_reason": "INDEXED_MESSAGE_AND_TEMP_FILE_REPLY_LIMITATIONS",
+      "handler": "QuickReply",
+      "missing_or_condition": "索引与owner身份验证，reply/delete/kick/ban顺序、临时路由和匿名语义，结果保留及审批续取已验证。复用已验收发送/审批/匿名操作，不伪造事务或自动重试。",
+      "existing_evidence": "quick路由/request预检/结果保存；HTTP两个名称；single_use审批；progress超时",
+      "next_work": "验收已完成，无待实现合同能力；保留运行条件及用户接受的范围。",
+      "acceptance": "有效合同内支持路径及失败、超时、取消与身份边界有测试；用户明确接受的限制保留，合成与真实证据分别记录。",
+      "status": "complete",
+      "complete": true,
+      "new_evidence": [
+        "quick::tests::ordered_actions_preserve_completed_results_and_never_replay_after_failure_or_cancel",
+        "quick::tests::request_continuation_round_trips_only_for_explicit_group_approval",
+        "forward::tests::temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group",
+        "quick::tests::decoded_temporary_message_replies_use_the_original_group_route",
+        "HTTP .handle_quick_operation / .handle_quick_operation_async same registry contract"
+      ],
+      "accepted_limits": [
+        "临时会话文件发布及含文件临时转发仍拒绝（用户已接受）；普通临时合并转发已依据ICQQ新证据实现"
+      ],
+      "conclusion": "索引与owner身份验证，reply/delete/kick/ban顺序、临时路由和匿名语义，结果保留及审批续取已验证。复用已验收发送/审批/匿名操作，不伪造事务或自动重试。",
+      "current_reason": "INDEXED_MESSAGE_AND_TEMP_FILE_REPLY_LIMITATIONS"
+    }
+  ],
+  "current_counts": {
+    "actions": 223,
+    "aliases": 8,
+    "names": 231,
+    "complete": 223,
+    "partial": 0,
+    "partial_names": 0,
+    "partial_reason_codes": 0,
+    "nonempty_reason_codes": 37
+  },
+  "verification": {
+    "server": "cargo test --locked -p tong-server: 156 passed (146 unit + 10 integration), 1 authorized live probe ignored by default, 0 failed",
+    "runtime": "cargo test --locked -p tong-runtime: 44 passed, 0 failed",
+    "core": "cargo test --locked -p tong-core: 93 passed, 0 failed",
+    "react": "npm test --prefix web: 6 test files, 53 passed; coverage/reason/aliases/return description and failure results covered",
+    "frontend_typecheck": "npm run typecheck --prefix web: passed on final code",
+    "frontend_build": "npm run build --prefix web: passed on final code",
+    "workspace_fmt": "cargo fmt --check: exactly the same output as startup fmt-current.txt; existing differences only core/src/sso.rs:43, server/src/lib.rs:505, server/tests/http.rs:131. sso.rs has task changes elsewhere; these formatting lines are unchanged.",
+    "modified_rust_fmt": "rustfmt --check --edition 2024 --config skip_children=true on all 64 task-changed/new Rust files: 63 passed, sso.rs retains only its unchanged baseline line43 formatting difference; no new differences",
+    "catalog": "Isolated authenticated GET /admin/api/catalog export equals compiled registry; 223 complete, 0 partial, 8 aliases, 231 names, 37 distinct nonempty reasons. HTTP onebot integration suite: 5 passed.",
+    "release": "cargo build --locked --release -p tong-server: passed on final code in 3m23s; binary not started",
+    "live_qq": "Authorized original account: own profile, group list, recent contacts, profile likes, group details/members, history/get_msg, existing media metadata, explicit reaction code and model candidates read. Qzone list and feed first/cursor pages succeeded. Transcription: business rejection and callback timeouts, no real successful text. Latest fixes use synthetic tests; current persistent probe predates them. One authorized image upload returned an unparseable receipt: outcome unknown, no replay; publish never invoked, 0 posts and 0 permission updates. No other business writes.",
+    "workspace": "Final baseline hash comparison: all715 baseline files remain; 57 changed existing files are task-scoped, unrelated baseline hashes unchanged. master/HEAD32f88f002047ff7240b759d2b09de9d5b5a99f74 unchanged, index empty, only original worktree. No stage/commit/deployment/production Bot. Tong.sign main152580dcea5482c7f86916b2c6553c29f9401455 clean and unchanged.",
+    "contract_preservation": "All223 canonical names and all8 aliases preserved; no existing parameter removed. Newly introduced referenceContract entries exactly preserve original parameter/return schemas, existing referenceContract values unchanged; pinned onebot-actions.json hash unchanged. Current tables in all3 support documents match actual HTTP catalog; previous stage records retained as history."
+  },
+  "resume": {
+    "baseline_directory": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\tong-onebot-baseline-20261205-132531",
+    "credential_requirement": "Keep current isolated probe session34416 generation1 online; no replacement or additional login. Final status D2_AUTHENTICATED with online=true. Credentials/results remain private or in memory; no values included here.",
+    "next_local": "全部42项及最终回归、release构建、实际目录/文档和工作区保留检查已完成；保留当前隔离QQ登录会话，不自行重启或追加真实写测试。",
+    "restrictions": "master only; no staging, commit, deployment, new branches/worktrees, production Bot, or unauthorized QQ writes"
+  },
+  "user_decisions": [
+    {
+      "topic": "private_forward_multiple_files_in_one_node",
+      "decision": "先按参考的单节点写，不展开多文件节点；保留每节点单文件限制",
+      "scope": "private merged-forward node representation only; no QQ writes authorized"
+    },
+    {
+      "topic": "temporary_session_files_and_merged_forward",
+      "decision": "接受参考限制：临时会话文件和合并转发明确拒绝；保留文本和普通媒体，不自动改走好友路由",
+      "scope": "用户明确接受；不授权真实QQ写操作",
+      "subsequent_evidence": "用户随后提供ICQQ；普通临时会话合并转发已按该协议实现。仍拒绝临时会话文件及含文件转发，不改走好友路由。"
+    },
+    {
+      "topic": "member_unknown_fields",
+      "decision": "card_changeable、unfriendly无真实来源时表示未知，不伪造；找到真实协议字段时按协议返回",
+      "scope": "card_changeable已发现MemberInfo field21；头衔到期field32继续补齐"
+    },
+    {
+      "topic": "qzone_rich_permission",
+      "decision": "接受仅图文改权限，富媒体明确拒绝",
+      "scope": "不扩大任何真实写操作授权"
+    },
+    {
+      "topic": "reaction_discovery_scope",
+      "decision": "接受已观察＋显式代码范围",
+      "scope": "get_msg_emoji_likes retains summary_complete=false; per-code pagination and continuation remain supported"
+    }
+  ],
+  "additional_protocol_evidence": {
+    "icqq_version": "@icqqjs/icqq 1.13.1",
+    "root": "C:\\Users\\Administrator\\Downloads\\icqq-plugin-v0.1.0-unpacked\\ICQQ-Plugin",
+    "license": "MPL-2.0; used protocol facts, no source copied",
+    "synthetic_reference": "Contactable._newUploadMultiMsg + DmProtocol.routing invoked with fake client; no network/QQ writes",
+    "files": {
+      "lib/internal/contactable.js": "b3d7507e9e00e876cc9d119e6a5b605cc22594b0ab21f5893767d18b2232e487",
+      "lib/friend/messaging.js": "11c4abb1313efb2dc1d14e97fbf18c6113c984033c96e00bb55962cf01a27490",
+      "lib/internal/nt-media.js": "ea694889be4cc5acbb5a4709f243e016266220e36d39fbdd662775881ea9ee0d",
+      "lib/internal/internal.js": "f759f50daac91c2c880713913b920029c0e254867c81158e38f6786970669fc9"
+    }
+  },
+  "session_resume_implementation": {
+    "server": "Tong.sign main 152580dcea5482c7f86916b2c6553c29f9401455；已有EasyLogin，无服务端改动",
+    "client": "补充NT密钥交换/加密A1/返回票据校验、Tong easy生命周期、TCP重连保留上下文；原/v1路径保留",
+    "live": "一次EasyLogin密钥交换和签名通过，QQ明确拒绝保存A1；获用户授权同探针扫码成功并保持在线",
+    "tests": [
+      "core::login::easy encrypted protocol",
+      "core::sso_channel easy-login zero-key owner envelope",
+      "runtime::remote::tong::tests::lifecycle order, old-server rejection, cancelled-request no replay"
+    ]
+  },
+  "acceptance_counts": {
+    "initial_partial": 42,
+    "accepted": 42,
+    "pending": 0
+  },
+  "live_test_boundary": {
+    "production_bot_started": false,
+    "persistent_connection_retained": true,
+    "latest_readonly": [
+      "get_qzone_feeds count50 first page succeeded",
+      "get_qzone_feeds count50 cursor page succeeded"
+    ],
+    "writes": [
+      "one synthetic image upload attempted; receipt parsing failed; upload result unknown; no automatic replay"
+    ],
+    "posts_created": 0,
+    "rights_updates": 0,
+    "not_claimed": [
+      "real message send",
+      "real withdrawal/approval/settings/collection writes",
+      "successful real transcription",
+      "real Qzone post or permission update"
+    ]
+  }
+}

@@ -1,39 +1,60 @@
 # 管理和调试接口
 
-内部接口以 `/admin/api` 为前缀，不属于 OneBot。JSON 字段使用 camelCase。管理 Cookie 为 HttpOnly、SameSite=Strict、8 小时绝对期限；生产 HTTPS 强制 Secure。会话不持久化。
+Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API。JSON 字段使用 camelCase。管理 Cookie 为 HttpOnly、SameSite=Strict、8 小时绝对期限；生产 HTTPS 强制 Secure。会话不持久化。
 
-所有写操作要求精确匹配 `TONG_BOT_ADMIN_ORIGIN` 的 Origin 和 `X-Tong-Admin: 1`；除登录外还要求 `X-CSRF-Token`。API、二维码、导出及流响应 `Cache-Control: no-store`。登录全局每分钟最多 5 次、最多 2 个并行密码哈希，活跃会话最多 64 个。
+所有写操作要求同源 Origin 和 `X-Tong-Admin: 1`；若设置 `TONG_BOT_ADMIN_ORIGIN` 则精确匹配该值。未设置时允许 IP/localhost HTTP 或 HTTPS 同源访问。除登录与首次设置外还要求 `X-CSRF-Token`。API、二维码、导出及流响应 `Cache-Control: no-store`。登录全局每分钟最多 5 次、密码哈希串行验证，活跃会话最多 64 个。
 
 | 路由 | 方式与用途 |
 | --- | --- |
 | `/session` | GET 认证状态、初始化状态；已登录返回 csrf、username |
+| `/setup` | POST `{username,password}`，仅首次成功；返回 `{initialized:true,username,csrf}` 并签发管理会话 Cookie，无需再次登录；并发或重复初始化返回 409 |
+| `/auth/password` | POST `{currentPassword,newPassword}`，成功后撤销全部会话 |
+| `/settings/sign` | GET 返回 url/hasToken/configured/revision，仅适配 Tong.sign，不返回密钥；PUT `{url,token?,revision}` 保存并应用 |
+| `/settings/sign/test` | POST 同保存参数，仅测试不保存；密钥省略只允许保留同地址的已存密钥 |
 | `/auth/login` | POST `{username,password}`，返回 csrf、username |
 | `/auth/logout` | POST 撤销当前会话与迁移预览 |
-| `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线实例 |
+| `/sign/status` | GET Tong.sign 配置、健康状态和固定协议路径；后台探测并共享 15 秒缓存，首次立即返回 `state:checking`；`state` 为 `unconfigured/checking/healthy/unhealthy`，`checkedAt` 为最近完成检测的 Unix 毫秒时间或 null；失败不回退本地 |
+| `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线 Linux 实例 |
 | `/instances/{id}` | PATCH `{displayName?,deviceName?}`；绑定后禁止修改设备 |
 | `/instances/{id}/start` | POST 发起真实登录/票据恢复 |
 | `/instances/{id}/stop` | POST 停止连接并保留恢复票据 |
 | `/instances/{id}/logout` | POST 退出本客户端账号并清理票据 |
-| `/instances/{id}/qr` | GET 当前登录尝试二维码，禁止缓存 |
+| `/instances/{id}` | DELETE 停止并删除实例及本机数据、关联 OneBot 连接；无需签名服务可用 |
+| `/instances/{id}/qr` | GET 当前登录尝试二维码：200 PNG；202 正在生成/认证，继续轮询；204 已在线；409 未启动或登录失败（含具体错误码）；禁止缓存 |
+| `/instances/{id}/resume` | POST 在管理员确认后恢复已导出源账号的本机使用权；不会自动启动 |
 | `/catalog` | GET 实际实现的 action、参数、返回结构和示例 |
 | `/debug/call` | POST `{instanceId,action,params,echo?}`；与外部 OneBot 共用分发器 |
+| `/debug/call-stream` | POST 与 `/debug/call` 同格式；使用同一真实分发器，返回 `application/x-ndjson`，逐行呈现流式帧；仍要求管理 Cookie、Origin 和 CSRF |
+| `/debug/activity` | GET SSE；合并所有账号的 OneBot 事件和 API 调用，供开发者工具实时活动使用；与 `/events` 诊断流独立 |
 | `/debug/upload` | POST multipart `file`；最多 512 KiB PNG/JPEG/GIF/WebP，返回标准 image 段可用的 base64 file；上传本身不发送 QQ |
-| `/events?after={seq}` | GET 认证 SSE；支持 Last-Event-ID 续订，断开后重新认证 |
-| `/logs` | GET 最新 QQ 消息与账号事件，独立来源通道 |
-| `/streams/status` | GET 队列、丢失、慢订阅者与保留策略 |
+| `/events?after={seq}&streamId={id}` | GET 认证实时 SSE；可检测续接缺口，不支持历史回放；支持 Last-Event-ID，断开后重新认证 |
+| `/logs` | GET 当前内存 QQ 消息日志快照（最近 128 条保留协议事件中的消息部分） |
+| `/streams/status` | GET 实时流缓冲容量、回放能力和内存快照保留策略 |
 | `/audit` | GET 动作、结果和脱敏账号；不含正文、密码或票据 |
 | `/nodes` | GET 实际 OneBot 节点状态；不含凭据 |
 | `/onebot/connections` | GET 网页连接配置及状态；POST 新增连接并应用 |
 | `/onebot/connections/{id}` | PUT 完整配置加 revision；DELETE `{revision}`，关闭并删除节点 |
-| `/instances/{id}/export` | POST `{password,stopSource}`，加密下载流 |
-| `/migration/preview` | POST multipart `file`、`password`，验证后返回 5 分钟会话绑定 previewId |
-| `/migration/import` | POST `{previewId,overwriteId?}`；明确覆盖且目标必须离线，原子落盘 |
+| `/instances/{id}/export` | POST `{password,stopSource:true}`，停止并挂起源账号，下载 Tong Envelope `.tongaccount` |
+| `/migration/preview` | POST multipart `file`、`password`，验证后返回 10 分钟会话绑定 previewId |
+| `/migration/import` | POST `{previewId}`；只创建新实例，QQ 或设备冲突会拒绝，不覆盖 |
 
-响应失败为 `{error:稳定错误码}`，不回显异常消息、请求正文或 sign 返回秘密。未知 JSON 顶层字段及重复字段被拒绝。上传限制在后端验证，迁移输入上限约 256 KiB；不接收路径，不读取客户端指定主机文件。
+响应失败包含稳定错误码，不回显异常消息、请求正文或签名返回秘密。未知 JSON 顶层字段及重复字段被拒绝。迁移文件最大 2 MiB，账号数据、加密方式与错误码见[登录态迁移](migration.md)。上传不接收路径，不读取客户端指定主机文件。
 
-SSE 内容为 `{sequence,time,kind,instanceId,data}`。`qq_log` 和 `onebot` 为已分类的业务来源，`api_call` 为调用活动，诊断溢出用 `dropped` 和准确计数报告。业务事件慢消费者会被断开，不伪装已送达；日志与诊断历史是有界内存窗口，默认不落盘。管理页访问和静态文件请求不会生成 QQ 日志。
+账号当前固定使用 Linux profile；不接受 macOS profile。自定义设备名为 1–64 个 ASCII 字母、数字、下划线或短横线，首次登录绑定后不可编辑。
 
-登录态预览只保留 8 项，5 分钟失效；管理员退出、完成导入及服务退出清理。导出无需临时明文文件，密码和票据不进入浏览器存储或审计。活跃 QQ 内容仅向认证管理员及配置了独立凭据的 OneBot 应用提供。
+`/debug/activity` 依次发送 `ready` 及 `{kind:"event",uin,event}` / `{kind:"action",uin,action,params,response,ms}`。调用内容沿用 OneBot 现有公开字段和脱敏规则。服务端广播队列最多 128 帧，订阅者落后时发送 `{kind:"dropped",count}`；该接口不回放断线历史。每帧发送前及空闲每 2 秒复核会话，登出或过期会关闭流。前端最多保留 300 行，暂停会断开订阅，继续时只收新活动，导出当前筛选结果。
+
+消息构建器的文件上传通过所选实例的 `upload_file_stream` action 分片完成（256 KiB/片），完成帧确认后才把文件引用填回消息段。上传不会发送消息，失败和取消不自动重试；URL、服务器路径仍由 OneBot 的文件来源规则处理。
+
+下文描述 `/events` 管理诊断流。其 SSE 业务帧为 `{streamId,sequence,time,kind,instanceId,data}`，`id` 为 `{streamId}:{sequence}`。同一服务实例内，所有管理事件共享递增序号；服务重启会生成新的 streamId。非空 `Last-Event-ID` 优先于 URL 游标（浏览器自动重连时 URL 不会更新），非法游标返回 400。
+
+该接口只提供实时流，明确声明 `replay: "none"`，不从内存历史回放事件。首次 `after=0` 且无 streamId 时发送 `stream_ready/STREAM_STARTED`，以原子订阅时的 `baseline` 建立起点，不把连接前历史算作丢失。同实例游标恰好续上时为 `STREAM_RESUMED`；断线期间确有新事件时为 `stream_gap/EVENT_REPLAY_UNAVAILABLE`，给出 `from/to/missed`。旧式纯数字游标不能确定所属实例，仅提示不支持回放、遗漏范围未知。不同实例返回 `stream_reset/EVENT_STREAM_RESTARTED`；同实例超前游标返回 `EVENT_CURSOR_AHEAD`。
+
+每个订阅缓冲 128 条事件；慢客户端溢出时发送 `stream_gap/EVENT_BUFFER_OVERFLOW` 和精确丢失区间。所有控制帧均无 `sequence`、无 SSE `id`，不占用业务序号。前端将握手 `baseline` 与已接收业务游标分开保存，控制帧不参与业务去重；重连使用二者较大值和 streamId。重启时清除旧实例的事件和日志，并使旧快照请求失效。
+
+运行时 `message` 在管理 SSE 中转换为 `qq_log`，与 `/logs` 使用同一转换及 `streamId/eventId` 身份；同内容的两条消息不会被误合并。快照仅补充当前内存日志，不恢复全部历史事件，也不清除丢失提示。`--log-messages false` 的正文隐藏策略继续生效。流连接、会话检查和快照等读取请求不向自身诊断流发布事件，避免重连人为制造缺口；HTTP tracing 仍保留。管理页访问和静态文件请求不会生成 QQ 日志。
+
+登录态预览最多保留 64 项，10 分钟失效；管理员退出或会话过期会清理预览与密码缓冲，成功导入后移除预览。导出无需临时明文文件；密码和票据不写入浏览器存储或审计。活跃 QQ 内容仅向认证管理员及配置了独立凭据的 OneBot 应用提供。
 
 ## 网页 OneBot 配置契约
 

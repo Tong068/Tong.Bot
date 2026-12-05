@@ -1,0 +1,18 @@
+/* Keep upstream utilities authoritative inside the imported workbench. */
+@layer base {
+  .tong-debug :where(button) { display: inline-block; justify-content: normal; align-items: normal; min-block-size: 0; padding: 0; border: 0 solid transparent; border-radius: 0; background: transparent; color: inherit; font-weight: inherit; font-size: inherit; line-height: inherit; gap: 0; }
+  .tong-debug :where(button:hover:not(:disabled)) { background: transparent; border-color: transparent; }
+  .tong-debug input:not([type='checkbox']), .tong-debug textarea { min-block-size: 0; border: 0 solid transparent; background: transparent; padding: 0; border-radius: 0; }
+  .tong-debug :where(code, pre) { font-size: inherit; }
+}
+.tong-debug, .tong-debug [role="tabpanel"], .tong-debug section { min-width: 0; }
+.tong-debug :is(input, textarea) { max-width: 100%; }
+.tong-debug [role="tab"] { flex-shrink: 0; }
+@media (forced-colors: active) {
+  .tong-debug [role="tab"][aria-selected="true"] { border-bottom: 2px solid Highlight; }
+}
+@media (max-width: 640px) {
+  .tong-debug section { padding: 16px; }
+  .tong-debug table { table-layout: fixed; overflow-wrap: anywhere; }
+  .tong-debug code { overflow-wrap: anywhere; }
+}

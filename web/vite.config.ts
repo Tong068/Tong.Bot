@@ -1,14 +1,15 @@
+import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   base: '/admin/',
-  plugins: [react()],
+  plugins: [tailwindcss(), react()],
+  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   build: {
-    outDir: fileURLToPath(new URL('../src/Tong.Bot/wwwroot', import.meta.url)),
-    // This directory is shared with the backend: never recursively erase it.
-    emptyOutDir: false,
+    outDir: 'dist',
+    emptyOutDir: true,
     assetsDir: 'assets',
     sourcemap: false,
   },

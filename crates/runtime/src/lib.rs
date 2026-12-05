@@ -1,0 +1,221 @@
+pub mod account;
+pub mod business;
+pub mod device;
+pub mod event_stream;
+pub mod http_transport;
+pub mod logging;
+pub mod login;
+pub mod manager;
+pub mod messages;
+pub mod remote;
+pub mod roster;
+pub mod store;
+pub mod transfer;
+pub mod transport;
+pub mod web;
+use serde::Serialize;
+pub use tong_core as core;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+/// Bounded fan-out. Slow clients receive a gap and reconnect to a snapshot.
+#[derive(Clone)]
+pub struct Events {
+    protocol: Arc<Feed>,
+    web: Arc<Feed>,
+    diagnostics: Arc<event_stream::DiagnosticFeed>,
+    activity_all: JsonFeed,
+    owners: Arc<Mutex<std::collections::BTreeMap<String, OwnerFeeds>>>,
+    account_id: Option<String>,
+}
+type JsonFeed = broadcast::Sender<Arc<serde_json::Value>>;
+struct OwnerFeeds {
+    activity: JsonFeed,
+    events: JsonFeed,
+}
+impl Default for OwnerFeeds {
+    fn default() -> Self {
+        Self {
+            activity: broadcast::channel(128).0,
+            events: broadcast::channel(128).0,
+        }
+    }
+}
+struct Feed {
+    tx: broadcast::Sender<Event>,
+    recent: Mutex<std::collections::VecDeque<Event>>,
+}
+impl Feed {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tx: broadcast::channel(128).0,
+            recent: Mutex::new(std::collections::VecDeque::with_capacity(128)),
+        })
+    }
+    fn publish(&self, event: Event, retain: bool) {
+        if retain {
+            let mut q = self.recent.lock().unwrap();
+            if q.len() == 128 {
+                q.pop_front();
+            }
+            q.push_back(event.clone());
+        }
+        let _ = self.tx.send(event);
+    }
+    fn history(&self) -> Vec<Event> {
+        self.recent.lock().unwrap().iter().cloned().collect()
+    }
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub id: String,
+    pub at: u64,
+    pub kind: String,
+    pub data: serde_json::Value,
+}
+impl Default for Events {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Events {
+    pub fn new() -> Self {
+        Self {
+            protocol: Feed::new(),
+            web: Feed::new(),
+            diagnostics: Arc::new(event_stream::DiagnosticFeed::new()),
+            activity_all: broadcast::channel(128).0,
+            owners: Default::default(),
+            account_id: None,
+        }
+    }
+    pub fn scoped(&self, id: &str) -> Self {
+        let mut events = self.clone();
+        events.account_id = Some(id.into());
+        events
+    }
+    pub fn activity(&self, uin: &str) -> broadcast::Sender<Arc<serde_json::Value>> {
+        self.owners
+            .lock()
+            .unwrap()
+            .entry(uin.to_owned())
+            .or_default()
+            .activity
+            .clone()
+    }
+    /// Authenticated developer console: bounded live OneBot events and calls.
+    pub fn subscribe_activity(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
+        self.activity_all.subscribe()
+    }
+    pub fn publish_activity(&self, uin: &str, value: serde_json::Value) {
+        let value = Arc::new(value);
+        let _ = self.activity(uin).send(value.clone());
+        let _ = self.activity_all.send(value);
+    }
+    pub fn onebot_events(&self, uin: &str) -> broadcast::Receiver<Arc<serde_json::Value>> {
+        self.owners
+            .lock()
+            .unwrap()
+            .entry(uin.to_owned())
+            .or_default()
+            .events
+            .subscribe()
+    }
+    pub fn publish_onebot(&self, uin: &str, event: serde_json::Value) {
+        self.publish_activity(uin, serde_json::json!({"kind":"event","uin":uin,"event":event}));
+        let mut owners = self.owners.lock().unwrap();
+        let owner = owners.entry(uin.to_owned()).or_default();
+        let _ = owner.events.send(Arc::new(event));
+    }
+    pub fn signature_result(&self, request_id: &str, error: Option<&'static str>) {
+        self.publish(
+            "signing",
+            serde_json::json!({
+                "requestId": request_id,
+                "operation": "sign",
+                "outcome": if error.is_some() { "failed" } else { "ok" },
+                "code": error.unwrap_or("SIGN_OK"),
+            }),
+        );
+    }
+    pub fn publish(&self, kind: &str, mut data: serde_json::Value) {
+        if let Some(id) = &self.account_id
+            && let Some(obj) = data.as_object_mut()
+        {
+            obj.insert("accountId".into(), serde_json::json!(id));
+        }
+        // Events are constructed from public status DTOs, never packet/credential objects.
+        let e = Event {
+            id: uuid::Uuid::new_v4().to_string(),
+            at: core::clock_micros().unwrap_or(0) / 1000,
+            kind: kind.into(),
+            data,
+        };
+        if serde_json::to_vec(&e).is_ok_and(|b| b.len() > 32768) {
+            tracing::warn!(code = "EVENT_TOO_LARGE", operation = "event-drop");
+            return;
+        }
+        self.diagnostics.publish(e, |event| {
+            if kind == "request" {
+                self.web.publish(event, true);
+            } else {
+                let retain = matches!(
+                    kind,
+                    "signing" | "account" | "login" | "message" | "message-status"
+                );
+                self.protocol.publish(event, retain);
+            }
+        });
+    }
+    pub fn stream_id(&self) -> &str {
+        self.diagnostics.id()
+    }
+    pub fn subscribe_diagnostics(&self) -> event_stream::Subscription {
+        self.diagnostics.subscribe()
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.protocol.tx.subscribe()
+    }
+    pub fn subscribe_requests(&self) -> broadcast::Receiver<Event> {
+        self.web.tx.subscribe()
+    }
+    pub fn recent(&self) -> Vec<Event> {
+        self.protocol.history()
+    }
+    pub fn recent_with_requests(&self) -> Vec<Event> {
+        let mut rows = self.recent();
+        rows.extend(self.web.history());
+        rows.sort_by_key(|e| e.at);
+        rows
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn control_updates_reach_subscribers_without_evicting_protocol_history() {
+        let events = Events::new();
+        let account = events.scoped("local-test");
+        let mut live = events.subscribe();
+        account.signature_result("test-request", Some("SIGNATURE_UNSUPPORTED"));
+        assert_eq!(live.try_recv().unwrap().kind, "signing");
+        for kind in ["account-metrics", "accounts-changed", "future-status"]
+            .into_iter()
+            .cycle()
+            .take(135)
+        {
+            account.publish(kind, json!({}));
+            assert_eq!(live.try_recv().unwrap().kind, kind);
+        }
+        let history = events.recent();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].data,
+            json!({"accountId":"local-test","requestId":"test-request","operation":"sign","outcome":"failed","code":"SIGNATURE_UNSUPPORTED"})
+        );
+    }
+}

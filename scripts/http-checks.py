@@ -1,12 +1,12 @@
-"""Run against TWO isolated Tong.Bot deployments with test-only administrator credentials.
-No QQ traffic is initiated. Never use production accounts or a real sign endpoint here.
+"""Exercise the native Rust Tong.Bot admin API on two isolated deployments.
+Uses only a separate synthetic API fixture; no QQ connection or production account.
 """
 import http.cookiejar
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
-import uuid
 
 
 class Client:
@@ -16,35 +16,30 @@ class Client:
         self.cookies = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
 
-    def request(self, path, body=None, method=None, csrf=True, origin=None, content_type='application/json'):
+    def request(self, path, body=None, method=None, csrf=True, origin=None):
         data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
         headers = {'Origin': origin or self.base, 'X-Tong-Admin': '1'}
         if csrf:
             headers['X-CSRF-Token'] = self.csrf
         if data is not None:
-            headers['Content-Type'] = content_type
+            headers['Content-Type'] = 'application/json'
         request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         try:
             response = self.opener.open(request, timeout=30)
-        except urllib.error.HTTPError as e:
-            response = e
+        except urllib.error.HTTPError as error:
+            response = error
         with response:
             payload = response.read()
-            parsed = json.loads(payload) if 'application/json' in response.headers.get('Content-Type', '') else payload
-            return response.status, parsed, response.headers
+            parsed = json.loads(payload) if payload and 'application/json' in response.headers.get('Content-Type', '') else payload
+            return response.status, parsed
 
     def login(self):
-        status, data, _ = self.request('/admin/api/auth/login', {
-            'username': os.environ['TONG_TEST_USERNAME'], 'password': os.environ['TONG_TEST_PASSWORD']})
+        status, data = self.request('/admin/api/auth/login', {
+            'username': os.environ['TONG_TEST_USERNAME'],
+            'password': os.environ['TONG_TEST_PASSWORD'],
+        }, csrf=False)
         assert status == 200, ('login', status, data)
         self.csrf = data['csrf']
-
-    def upload(self, payload, password):
-        boundary = 'tong-' + uuid.uuid4().hex
-        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="password"\r\n\r\n{password}\r\n'
-                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="state.tongstate"\r\n'
-                'Content-Type: application/octet-stream\r\n\r\n').encode() + payload + f'\r\n--{boundary}--\r\n'.encode()
-        return self.request('/admin/api/migration/preview', body, content_type='multipart/form-data; boundary=' + boundary)
 
 
 def main():
@@ -54,48 +49,42 @@ def main():
     assert source.request('/admin/api/instances')[0] == 401
     source.login()
     destination.login()
+    assert source.request('/admin/api/session')[1]['authenticated'] is True
+    for client in (source, destination):
+        status, signing = client.request('/admin/api/sign/status')
+        assert status == 200 and signing['configured'] and signing['healthy'], ('external signing API fixture', signing)
+    assert source.request('/readyz')[0] == 200
     create = {'displayName': 'HTTP isolated test', 'profile': 'linux-x64-3.2.35-54395'}
     assert source.request('/admin/api/instances', create, csrf=False)[0] == 403
     assert source.request('/admin/api/instances', create, origin='https://foreign.example')[0] == 403
-    status, original, _ = source.request('/admin/api/instances', create)
-    assert status == 200, original
+    status, original = source.request('/admin/api/instances', create)
+    assert status == 200, (status, original)
     instance_id = original['id']
-    assert original['device']['name'].startswith('Tong-')
-    assert original['device']['model'] == original['device']['name']
-    status, renamed, _ = source.request('/admin/api/instances/' + instance_id, {'deviceName': 'Tong-custom'}, 'PATCH')
+    assert original['profile'] == create['profile']
+    assert original['transferSuspended'] is False
+    status, renamed = source.request('/admin/api/instances/' + instance_id, {
+        'displayName': 'HTTP renamed test', 'deviceName': 'Tong_test-1'}, 'PATCH')
     assert status == 200, renamed
-    assert renamed['device']['guidHex'] == original['device']['guidHex']
-    assert renamed['device']['name'] == 'Tong-custom'
-    status, response, _ = source.request('/admin/api/debug/call', {
-        'instanceId': instance_id, 'action': 'get_version_info', 'params': {}, 'echo': {'test': [1, False]}})
+    assert renamed['device']['name'] == 'Tong_test-1'
+    assert renamed['device']['signDeviceId'] == original['device']['signDeviceId']
+    status, response = source.request('/admin/api/debug/call', {
+        'instanceId': instance_id, 'action': 'get_version_info', 'params': {},
+        'echo': {'test': [1, False]},
+    })
     assert status == 200 and response['retcode'] == 0 and response['echo'] == {'test': [1, False]}, response
-    status, response, _ = source.request('/admin/api/debug/call', {
-        'instanceId': instance_id, 'action': 'nonstandard_action', 'params': {}})
-    assert status == 200 and response['retcode'] != 0, response
-    password = uuid.uuid4().hex + uuid.uuid4().hex
-    status, encrypted, headers = source.request('/admin/api/instances/' + instance_id + '/export', {'password': password, 'stopSource': True})
-    assert status == 200 and isinstance(encrypted, bytes), encrypted
-    assert headers.get('Cache-Control') == 'no-store'
-    assert b'Tong-custom' not in encrypted
-    assert destination.upload(encrypted, 'wrong-password-123')[0] == 400
-    changed = bytearray(encrypted)
-    changed[-1] ^= 1
-    assert destination.upload(bytes(changed), password)[0] == 400
-    status, preview, _ = destination.upload(encrypted, password)
-    assert status == 200, preview
-    assert preview['deviceName'] == 'Tong-custom'
-    status, imported, _ = destination.request('/admin/api/migration/import', {'previewId': preview['previewId']})
-    assert status == 200, imported
-    assert imported['device'] == renamed['device'], (imported['device'], renamed['device'])
-    assert not imported['online']
-    status, preview, _ = destination.upload(encrypted, password)
-    assert status == 200
-    assert destination.request('/admin/api/migration/import', {'previewId': preview['previewId']})[0] == 409
-    assert destination.request('/admin/api/migration/import', {'previewId': preview['previewId'], 'overwriteId': imported['id']})[0] == 200
-    assert destination.request('/admin/api/auth/logout', {})[0] == 200
-    assert destination.request('/admin/api/instances')[0] == 401
-    print('PASS actual HTTP authentication, CSRF, default/custom device, shared debug dispatcher, encrypted export, wrong password, tampering, separate-deployment import, conflict/overwrite, logout')
-    print('NOT TESTED: QQ login, QQ messaging, sign service authentication, valid-ticket online recovery')
+    print('PASS instance CRUD and shared OneBot dispatcher')
+    status, catalog = source.request('/admin/api/catalog')
+    assert status == 200 and any(action['name'] == 'send_private_msg' for action in catalog), status
+    status, _ = source.request('/admin/api/instances', {
+        'displayName': 'Unsupported profile', 'profile': 'macos-x64-7.0.3-54395'})
+    assert status == 422
+    for path in ('/api', '/api/', '/api/accounts', '/api/admin/session', '/v1/contexts', '/v1/contexts/id/sign', '/v1/contexts/id/security', '/api/sign/sec-sign', '/api/sign/request'):
+        for method in ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'):
+            assert source.request(path, method=method)[0] == 404, (method, path)
+    assert source.request('/admin/api/auth/logout', {}, 'POST')[0] == 200
+    assert source.request('/admin/api/instances')[0] == 401
+    print('PASS Rust API auth, external signing API health, Origin/CSRF, catalog, profile rejection, removed signing and legacy API methods, logout')
+    print('NOT TESTED: QQ network/login, exported migration using real QQ session tickets, live OneBot delivery')
 
 
 if __name__ == '__main__':

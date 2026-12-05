@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../src/api';
-import { ConnectionEditor, Connections, LegacyNodes } from '../src/Connections';
+import { ConnectionEditor, Connections } from '../src/Connections';
 import { connectionAddress, connectionDefaults, createConnectionInput, validConnectionUrl, validListenHost, validateConnection } from '../src/connectionModel';
 import type { ConnectionKind, ConnectionView, InstanceStatus } from '../src/types';
 
@@ -89,11 +89,11 @@ describe('connection editor', () => {
   });
 });
 
-describe('connection list and legacy separation', () => {
+describe('managed connection list', () => {
   it('supports four tabs and filters multiple connections for the same account', async () => {
     const user = userEvent.setup(); vi.spyOn(api, 'connections').mockResolvedValue([view(), view({ id: 'c-two', name: '应用二' }), view({ id: 'other', name: '另一账号', instanceId: 'two' }), view({ id: 'ws', name: 'WS入口', kind: 'forward_ws', port: 3002 })]);
     render(<Connections instances={instances} />); await screen.findByRole('heading', { name: '应用一' });
-    expect(screen.getAllByRole('tab')).toHaveLength(4); await user.selectOptions(screen.getByLabelText('所属账号'), 'one');
+    expect(screen.getAllByRole('tab')).toHaveLength(5); await user.click(screen.getByRole('button', { name: /账号一/ }));
     expect(screen.getByRole('heading', { name: '应用二' })).toBeInTheDocument(); expect(screen.queryByRole('heading', { name: '另一账号' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: /HTTP API/ })); await user.keyboard('{ArrowRight}');
     expect(screen.getByRole('tab', { name: /正向 WS/ })).toHaveAttribute('aria-selected', 'true'); expect(screen.getByRole('heading', { name: 'WS入口' })).toBeInTheDocument();
@@ -104,22 +104,24 @@ describe('connection list and legacy separation', () => {
     render(<Connections instances={instances} />); await user.click(await screen.findByRole('button', { name: '复制地址' }));
     expect(await navigator.clipboard.readText()).toBe('http://[::]:3001/'); expect(screen.getByText(/实际 IP 地址/)).toBeInTheDocument(); expect(screen.getByText(/Docker 部署/)).toBeInTheDocument();
     await user.click(screen.getByLabelText('启用 应用一')); await screen.findByText(/配置已保存，但连接运行异常/);
-    expect(screen.getByText('已启用')).toBeInTheDocument(); expect(screen.getByText('运行异常')).toBeInTheDocument();
+    const row = within(screen.getByRole('heading', { name: '应用一' }).closest('article')!);
+    expect(row.getByText(/已启用/)).toBeInTheDocument(); expect(row.getByText('运行异常')).toBeInTheDocument();
     expect(update.mock.calls[0][1]).toMatchObject({ enabled: true, revision: 1 }); expect(update.mock.calls[0][1]).not.toHaveProperty('accessToken');
   });
   it('deletes only after confirmation and requires reconfirmation after a revision conflict', async () => {
     const user = userEvent.setup(); const list = vi.spyOn(api, 'connections').mockResolvedValue([view()]);
     const remove = vi.spyOn(api, 'deleteConnection').mockRejectedValueOnce(new ApiError(409, 'ONEBOT_REVISION_CONFLICT')).mockResolvedValueOnce(undefined);
-    render(<Connections instances={instances} />); await user.click(await screen.findByRole('button', { name: '删除' }));
+    render(<Connections instances={instances} />); await user.click(await screen.findByRole('button', { name: '删除 应用一' }));
     expect(remove).not.toHaveBeenCalled(); await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消' })); expect(remove).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '删除' })); await user.click(screen.getByRole('button', { name: '确认删除' })); await screen.findByText(/请先读取最新版本/);
+    await user.click(screen.getByRole('button', { name: '删除 应用一' })); await user.click(screen.getByRole('button', { name: '确认删除' })); await screen.findByText(/请先读取最新版本/);
     expect(remove).toHaveBeenCalledExactlyOnceWith('c-one', 1); list.mockResolvedValue([view({ revision: 3 })]);
     await user.click(screen.getByRole('button', { name: '读取最新版本后重新确认' })); expect(remove).toHaveBeenCalledOnce();
     await user.click(screen.getByRole('button', { name: '确认删除' })); await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument()); expect(remove).toHaveBeenLastCalledWith('c-one', 3);
   });
-  it('keeps legacy listeners read-only and excludes managed connection IDs', () => {
-    render(<LegacyNodes instances={instances} error="" nodes={[{ id: 'http_api', transport: 'http_api', instanceId: null, state: 'listening' }, { id: 'managed-id', transport: 'forward_ws', instanceId: 'one', state: 'listening' }]} />);
-    expect(screen.getByText('监听中 · 可用')).toBeInTheDocument(); expect(screen.getByText('全局入口（按实例路由）')).toBeInTheDocument();
-    expect(screen.queryByText('managed-id')).not.toBeInTheDocument(); expect(screen.queryByRole('button')).not.toBeInTheDocument(); expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  it('does not render legacy environment configuration', async () => {
+    vi.spyOn(api, 'connections').mockResolvedValue([]);
+    render(<Connections instances={instances} />);
+    await screen.findByText('尚未配置 OneBot 连接');
+    expect(screen.queryByText(/旧环境变量/)).not.toBeInTheDocument();
   });
 });

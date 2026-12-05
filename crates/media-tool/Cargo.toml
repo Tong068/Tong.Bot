@@ -1,0 +1,9 @@
+[package]
+name = "tong-media-tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+silk-codec = "=0.3.1"

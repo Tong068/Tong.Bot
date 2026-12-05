@@ -1,0 +1,4496 @@
+{
+  "create_collection": {
+    "origin": "SnowLuma.sign local extension; fixed wrapper collector 20004/20008",
+    "replaceParameters": true,
+    "summary": "为当前账号创建链接或位置收藏；返回服务端 cid 和 uint64 sequence。",
+    "params": [
+      {
+        "name": "type",
+        "type": "string",
+        "required": false,
+        "description": "支持 link 或 location",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "link",
+            "location"
+          ]
+        },
+        "default": "link"
+      },
+      {
+        "name": "url",
+        "type": "string",
+        "required": false,
+        "description": "HTTP(S) 链接；type=link 时必填",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "title",
+        "type": "string",
+        "required": false,
+        "description": "非空标题，最多 4096 字节；type=link 时必填",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "brief",
+        "type": "string",
+        "required": false,
+        "description": "摘要",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "publisher",
+        "type": "string",
+        "required": false,
+        "description": "发布者描述",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "custom_group_id",
+        "type": "integer",
+        "required": false,
+        "description": "收藏分组 ID",
+        "schema": {
+          "type": "integer"
+        },
+        "default": 0
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "位置名称；type=location 必填",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "latitude",
+        "type": "number",
+        "required": false,
+        "description": "纬度 -90..90；location 必填",
+        "schema": {
+          "type": "number"
+        }
+      },
+      {
+        "name": "longitude",
+        "type": "number",
+        "required": false,
+        "description": "经度 -180..180；location 必填",
+        "schema": {
+          "type": "number"
+        }
+      },
+      {
+        "name": "altitude",
+        "type": "number",
+        "required": false,
+        "description": "海拔，默认 0",
+        "schema": {
+          "type": "number"
+        }
+      },
+      {
+        "name": "address",
+        "type": "string",
+        "required": false,
+        "description": "位置地址",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "note",
+        "type": "string",
+        "required": false,
+        "description": "位置备注",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "returnsSchema": {
+      "type": "object",
+      "required": [
+        "cid",
+        "sequence",
+        "type"
+      ],
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "errCode": {
+          "type": "integer"
+        },
+        "errMsg": {
+          "type": "string"
+        }
+      }
+    },
+    "returns": "仅type=link/location，已是本任务启动时有效合同（baseline HTTP catalog可核对），没有删除原支持类型。20004/20008返回真实cid和uint64字符串sequence，账号/操作/序号/ACK校验；缺回执、网络中断或取消不重试，结果未知；没有真实收藏写测试。"
+  },
+  "check_url_safely": {
+    "origin": "SnowLuma.sign candidate legacy service contract",
+    "replaceParameters": true,
+    "params": [
+      {
+        "name": "url",
+        "type": "string",
+        "required": true,
+        "description": "要查询的 HTTP(S) URL；等级来自服务响应，未知返回 2",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "summary": "向 URL 检查服务请求真实判定；固定版本服务可用性单独验证。"
+  },
+  ".get_word_slices": {
+    "origin": "SnowLuma.sign candidate legacy service contract",
+    "replaceParameters": true,
+    "params": [
+      {
+        "name": "content",
+        "type": "string",
+        "required": true,
+        "description": "非空 UTF-8 文本，最多 32768 字节",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "returnsSchema": {
+      "type": "object",
+      "properties": {
+        "slices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "slices"
+      ]
+    },
+    "summary": "调用旧版分词服务并校验业务结果与账号/请求标识。"
+  },
+  "get_group_msg_history": {
+    "origin": "SnowLuma.sign pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上一页返回的游标；绑定账号、会话及方向",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "count",
+        "type": "int",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "default": 20,
+        "description": "每次最多 200 条；0 返回空 messages 且不查询远端"
+      }
+    ],
+    "returns": "{ messages, source?, partial?, next_cursor? }；在线按 QQ 序号查询，离线仅返回本账号索引。锚点必须有对应 QQ/NT 序号，不能把本地 message_id 当作 QQ 序号。 count=0 不查询数据库或网络，返回 source=not_queried、partial=false 并保留输入游标。 后续远端页失败或全动作超时仍为failed，data保留已校验消息、source=qq、partial=true和next_cursor，顶层同步next_cursor；游标指向首个未完成窗口。畸形页或停滞游标不进入返回集合，调用方显式续取，不自动重试。 跨页合法重叠按稳定消息身份去重；同序号身份改变、漫游游标循环及非法结束码在索引前拒绝。同时间戳可按 random 继续。单页索引中途失败保留已索引消息，游标停在该页，续取允许重叠且 message_id 稳定；空群终点 next_cursor=null。",
+    "returnsSchema": {
+      "properties": {
+        "messages": {
+          "description": "消息对象数组；去除 post_type/self_id，附带 real_id",
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "font": {
+                "type": "integer"
+              },
+              "group_id": {
+                "description": "群聊消息的群号，私聊可省略",
+                "type": "integer"
+              },
+              "message": {
+                "items": {
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "字段随消息段类型变化，例如 text 段包含 text，reply 段包含 id",
+                      "type": "object"
+                    },
+                    "type": {
+                      "description": "消息段类型，例如 text、image、reply",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "data"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "message_id": {
+                "description": "非零有符号 32 位消息 ID，负值合法；必须原样保留",
+                "maximum": 2147483647,
+                "minimum": -2147483648,
+                "not": {
+                  "const": 0
+                },
+                "type": "integer"
+              },
+              "message_type": {
+                "enum": [
+                  "private",
+                  "group"
+                ],
+                "type": "string"
+              },
+              "raw_message": {
+                "description": "消息的 CQ 码字符串形式",
+                "type": "string"
+              },
+              "real_id": {
+                "description": "原始 message_id；旧历史记录缺失时可为 0",
+                "type": "integer"
+              },
+              "sender": {
+                "additionalProperties": true,
+                "properties": {
+                  "age": {
+                    "type": "integer"
+                  },
+                  "area": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "level": {
+                    "type": "string"
+                  },
+                  "nickname": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "enum": [
+                      "owner",
+                      "admin",
+                      "member"
+                    ],
+                    "type": "string"
+                  },
+                  "sex": {
+                    "enum": [
+                      "male",
+                      "female",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "user_id": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "sub_type": {
+                "description": "消息子类型",
+                "type": "string"
+              },
+              "target_id": {
+                "description": "私聊目标 QQ 号（若有）",
+                "type": "integer"
+              },
+              "time": {
+                "description": "消息时间，Unix 秒",
+                "type": "integer"
+              },
+              "user_id": {
+                "description": "发送者 QQ 号",
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "description": "远端续取游标；null 或缺失表示当前结果无可用续取位置。离线不生成远端游标。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "partial": {
+          "description": "离线本地索引或预算耗尽未满足 count 时为 true；不代表完整历史",
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "qq",
+            "local_index",
+            "not_queried"
+          ]
+        }
+      },
+      "required": [
+        "messages"
+      ],
+      "type": "object"
+    }
+  },
+  "get_friend_msg_history": {
+    "origin": "SnowLuma.sign pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上一页返回的游标；绑定账号、会话及方向",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "count",
+        "type": "int",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "default": 20,
+        "description": "每次最多 200 条；0 返回空 messages 且不查询远端"
+      }
+    ],
+    "returns": "{ messages, source?, partial?, next_cursor? }；在线按 QQ 序号查询，离线仅返回本账号索引。锚点必须有对应 QQ/NT 序号，不能把本地 message_id 当作 QQ 序号。 count=0 不查询数据库或网络，返回 source=not_queried、partial=false 并保留输入游标。 后续远端页失败或全动作超时仍为failed，data保留已校验消息、source=qq、partial=true和next_cursor，顶层同步next_cursor；游标指向首个未完成窗口。畸形页或停滞游标不进入返回集合，调用方显式续取，不自动重试。 跨页合法重叠按稳定消息身份去重；同序号身份改变、漫游游标循环及非法结束码在索引前拒绝。同时间戳可按 random 继续。单页索引中途失败保留已索引消息，游标停在该页，续取允许重叠且 message_id 稳定；空群终点 next_cursor=null。",
+    "returnsSchema": {
+      "properties": {
+        "messages": {
+          "description": "消息对象数组；去除 post_type/self_id，附带 real_id",
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "auto_reply": {
+                "const": true,
+                "description": "仅当 QQ 标记该私聊消息为自动回复时提供"
+              },
+              "font": {
+                "type": "integer"
+              },
+              "group_id": {
+                "description": "群聊消息的群号，私聊可省略",
+                "type": "integer"
+              },
+              "message": {
+                "items": {
+                  "properties": {
+                    "data": {
+                      "additionalProperties": true,
+                      "description": "字段随消息段类型变化，例如 text 段包含 text，reply 段包含 id",
+                      "type": "object"
+                    },
+                    "type": {
+                      "description": "消息段类型，例如 text、image、reply",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "data"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "message_id": {
+                "description": "非零有符号 32 位消息 ID，负值合法；必须原样保留",
+                "maximum": 2147483647,
+                "minimum": -2147483648,
+                "not": {
+                  "const": 0
+                },
+                "type": "integer"
+              },
+              "message_type": {
+                "enum": [
+                  "private",
+                  "group"
+                ],
+                "type": "string"
+              },
+              "raw_message": {
+                "description": "消息的 CQ 码字符串形式",
+                "type": "string"
+              },
+              "real_id": {
+                "description": "原始 message_id；旧历史记录缺失时可为 0",
+                "type": "integer"
+              },
+              "sender": {
+                "additionalProperties": true,
+                "properties": {
+                  "age": {
+                    "type": "integer"
+                  },
+                  "area": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "level": {
+                    "type": "string"
+                  },
+                  "nickname": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "enum": [
+                      "owner",
+                      "admin",
+                      "member"
+                    ],
+                    "type": "string"
+                  },
+                  "sex": {
+                    "enum": [
+                      "male",
+                      "female",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "user_id": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "sub_type": {
+                "description": "消息子类型",
+                "type": "string"
+              },
+              "target_id": {
+                "description": "私聊目标 QQ 号（若有）",
+                "type": "integer"
+              },
+              "time": {
+                "description": "消息时间，Unix 秒",
+                "type": "integer"
+              },
+              "user_id": {
+                "description": "发送者 QQ 号",
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "description": "远端续取游标；null 或缺失表示当前结果无可用续取位置。离线不生成远端游标。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "partial": {
+          "description": "离线本地索引或预算耗尽未满足 count 时为 true；不代表完整历史",
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "qq",
+            "local_index",
+            "not_queried"
+          ]
+        }
+      },
+      "required": [
+        "messages"
+      ],
+      "type": "object"
+    }
+  },
+  "get_group_system_msg": {
+    "origin": "SnowLuma.sign request pagination extension",
+    "summary": "读取普通/过滤群请求及当前账号收到的邀请卡片；支持绑定查询条件的续取游标和可选元数据。",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "object",
+        "required": false,
+        "description": "原样回传 next_cursor；normal/filtered 缺失或 0 表示起点，null 结束。scope 校验当前账号和过滤条件；cards 分页本地邀请卡片。",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "filtered": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "normal": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+            },
+            "cards": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "本地邀请卡片续取位置；null 表示结束"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "with_metadata",
+        "type": "boolean",
+        "required": false,
+        "description": "返回 requests、has_more 和 next_cursor；空页也可读取游标。",
+        "schema": {
+          "type": "boolean"
+        },
+        "default": false
+      }
+    ],
+    "returns": "默认保留请求数组，每行携带相同 next_cursor；with_metadata=true 返回 {requests,next_cursor,has_more}。普通、过滤、邀请卡片分别续取。兼容旧双收件箱游标，新 scope 绑定账号和过滤条件。预算耗尽返回 REQUEST_PAGE_LIMIT，保留已读项及续取位置。 任一后续页传输/解析/重复/游标错误及全动作超时保留data.items、data.partial=true和next_cursor；scope/cards与双收件箱进度保持一致。整页校验后才推进，错误页不消耗游标；UID补全并发4、每页15秒，超时保留unknown身份与REQUEST_UID_RESOLUTION_TIMEOUT。",
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "items": {
+            "properties": {
+              "checked": {
+                "description": "是否已处理",
+                "type": "boolean"
+              },
+              "filtered": {
+                "description": "该请求来自过滤收件箱",
+                "type": "boolean"
+              },
+              "flag": {
+                "description": "处理请求使用的规范 flag",
+                "type": "string"
+              },
+              "group_id": {
+                "description": "群号",
+                "type": "integer"
+              },
+              "group_name": {
+                "description": "群名称",
+                "type": "string"
+              },
+              "invitor_nick": {
+                "description": "邀请人昵称",
+                "type": "string"
+              },
+              "invitor_resolution_error": {
+                "type": "string"
+              },
+              "invitor_status": {
+                "description": "邀请人 QQ 号是否已知；缺失信息为 unknown",
+                "enum": [
+                  "known",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              "invitor_uid": {
+                "description": "服务端原始邀请人 UID",
+                "type": "string"
+              },
+              "invitor_uin": {
+                "description": "邀请人 QQ 号，未知时为 0；不能据此认定没有邀请人",
+                "type": "integer"
+              },
+              "message": {
+                "description": "验证留言",
+                "type": "string"
+              },
+              "next_cursor": {
+                "additionalProperties": false,
+                "properties": {
+                  "filtered": {
+                    "description": "十进制位置；null 表示本收件箱已结束",
+                    "pattern": "^[0-9]+$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "normal": {
+                    "description": "十进制位置；null 表示本收件箱已结束",
+                    "pattern": "^[0-9]+$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                  },
+                  "cards": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "本地邀请卡片续取位置；null 表示结束"
+                  }
+                },
+                "required": [
+                  "normal",
+                  "filtered"
+                ],
+                "type": "object"
+              },
+              "operator_nick": {
+                "description": "处理者昵称",
+                "type": "string"
+              },
+              "operator_resolution_error": {
+                "type": "string"
+              },
+              "operator_status": {
+                "description": "处理者 QQ 号是否已知；已知不代表审批通过",
+                "enum": [
+                  "known",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              "operator_uid": {
+                "description": "服务端原始处理者 UID",
+                "type": "string"
+              },
+              "operator_uin": {
+                "description": "处理该申请的操作者 QQ 号，未知时为 0",
+                "type": "integer"
+              },
+              "request_id": {
+                "description": "大于 JavaScript 安全整数范围时以十进制字符串返回",
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "requester_nick": {
+                "description": "请求发起人昵称",
+                "type": "string"
+              },
+              "requester_uin": {
+                "description": "请求发起人 QQ 号；邀请登录账号入群时表示邀请人",
+                "type": "integer"
+              },
+              "target_nick": {
+                "description": "入群者昵称",
+                "type": "string"
+              },
+              "target_resolution_error": {
+                "type": "string"
+              },
+              "target_status": {
+                "description": "入群者 QQ 号是否已知",
+                "enum": [
+                  "known",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              "target_uid": {
+                "description": "服务端原始 UID，UIN 未知时用于后续解析",
+                "type": "string"
+              },
+              "target_uin": {
+                "description": "申请或被邀请入群者 QQ 号，未知时为 0",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "group_id",
+              "request_id",
+              "requester_uin",
+              "target_uin",
+              "invitor_uin",
+              "checked",
+              "flag"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "requests": {
+              "items": {
+                "properties": {
+                  "checked": {
+                    "description": "是否已处理",
+                    "type": "boolean"
+                  },
+                  "filtered": {
+                    "description": "该请求来自过滤收件箱",
+                    "type": "boolean"
+                  },
+                  "flag": {
+                    "description": "处理请求使用的规范 flag",
+                    "type": "string"
+                  },
+                  "group_id": {
+                    "description": "群号",
+                    "type": "integer"
+                  },
+                  "group_name": {
+                    "description": "群名称",
+                    "type": "string"
+                  },
+                  "invitor_nick": {
+                    "description": "邀请人昵称",
+                    "type": "string"
+                  },
+                  "invitor_resolution_error": {
+                    "type": "string"
+                  },
+                  "invitor_status": {
+                    "description": "邀请人 QQ 号是否已知；缺失信息为 unknown",
+                    "enum": [
+                      "known",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "invitor_uid": {
+                    "description": "服务端原始邀请人 UID",
+                    "type": "string"
+                  },
+                  "invitor_uin": {
+                    "description": "邀请人 QQ 号，未知时为 0；不能据此认定没有邀请人",
+                    "type": "integer"
+                  },
+                  "message": {
+                    "description": "验证留言",
+                    "type": "string"
+                  },
+                  "next_cursor": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "filtered": {
+                        "description": "十进制位置；null 表示本收件箱已结束",
+                        "pattern": "^[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "normal": {
+                        "description": "十进制位置；null 表示本收件箱已结束",
+                        "pattern": "^[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "scope": {
+                        "type": "string",
+                        "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                      },
+                      "cards": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "本地邀请卡片续取位置；null 表示结束"
+                      }
+                    },
+                    "required": [
+                      "normal",
+                      "filtered"
+                    ],
+                    "type": "object"
+                  },
+                  "operator_nick": {
+                    "description": "处理者昵称",
+                    "type": "string"
+                  },
+                  "operator_resolution_error": {
+                    "type": "string"
+                  },
+                  "operator_status": {
+                    "description": "处理者 QQ 号是否已知；已知不代表审批通过",
+                    "enum": [
+                      "known",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "operator_uid": {
+                    "description": "服务端原始处理者 UID",
+                    "type": "string"
+                  },
+                  "operator_uin": {
+                    "description": "处理该申请的操作者 QQ 号，未知时为 0",
+                    "type": "integer"
+                  },
+                  "request_id": {
+                    "description": "大于 JavaScript 安全整数范围时以十进制字符串返回",
+                    "type": [
+                      "integer",
+                      "string"
+                    ]
+                  },
+                  "requester_nick": {
+                    "description": "请求发起人昵称",
+                    "type": "string"
+                  },
+                  "requester_uin": {
+                    "description": "请求发起人 QQ 号；邀请登录账号入群时表示邀请人",
+                    "type": "integer"
+                  },
+                  "target_nick": {
+                    "description": "入群者昵称",
+                    "type": "string"
+                  },
+                  "target_resolution_error": {
+                    "type": "string"
+                  },
+                  "target_status": {
+                    "description": "入群者 QQ 号是否已知",
+                    "enum": [
+                      "known",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "target_uid": {
+                    "description": "服务端原始 UID，UIN 未知时用于后续解析",
+                    "type": "string"
+                  },
+                  "target_uin": {
+                    "description": "申请或被邀请入群者 QQ 号，未知时为 0",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "group_id",
+                  "request_id",
+                  "requester_uin",
+                  "target_uin",
+                  "invitor_uin",
+                  "checked",
+                  "flag"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "next_cursor": {
+              "additionalProperties": false,
+              "properties": {
+                "filtered": {
+                  "description": "十进制位置；null 表示本收件箱已结束",
+                  "pattern": "^[0-9]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "normal": {
+                  "description": "十进制位置；null 表示本收件箱已结束",
+                  "pattern": "^[0-9]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "scope": {
+                  "type": "string",
+                  "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                },
+                "cards": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "本地邀请卡片续取位置；null 表示结束"
+                }
+              },
+              "required": [
+                "normal",
+                "filtered"
+              ],
+              "type": "object"
+            },
+            "has_more": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "requests",
+            "next_cursor",
+            "has_more"
+          ]
+        }
+      ]
+    }
+  },
+  "get_msg": {
+    "origin": "SnowLuma.sign remote lookup extension",
+    "params": [
+      {
+        "name": "message_id",
+        "type": "integer",
+        "required": false,
+        "description": "本账号消息索引 ID；远端查找改用会话标识与 message_seq/nt_sequence",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      {
+        "name": "message_seq",
+        "type": "integer",
+        "required": false,
+        "description": "远端 QQ 消息序号",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      {
+        "name": "nt_sequence",
+        "type": "integer",
+        "required": false,
+        "description": "私聊 NT 消息序号",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      {
+        "name": "group_id",
+        "type": "integer",
+        "required": false,
+        "description": "远端群查找的群号；本地message_id查询提供时也必须匹配索引群，不能同时提供user_id。",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      {
+        "name": "user_id",
+        "type": "integer",
+        "required": false,
+        "description": "远端私聊查找的对方QQ；本地message_id查询提供时必须匹配会话对方（包含自己发送的消息），不能同时提供group_id。",
+        "schema": {
+          "type": "integer"
+        }
+      }
+    ],
+    "returns": "本账号索引消息或精确远端序号消息。本地查询会校验可选会话目标；冲突返回retcode=1400/MESSAGE_TARGET_MISMATCH，不读取或刷新错误会话的媒体。远端查询仍需要peer与真实QQ/NT序号。 图片、语音、视频和文件均刷新；先移除旧 URL，单项失败标记 refresh_error，未完成项标记 refresh_pending=true。刷新期间取消返回 failed，data 保留消息、已完成的新 URL 与未完成标记，partial=true、read_stage=media_refresh。"
+  },
+  "get_collection_list": {
+    "origin": "SnowLuma.sign scoped pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上次返回的 next_cursor；绑定账号与查询对象，不能跨账号/群/相册使用",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ]
+  },
+  "get_essence_msg_list": {
+    "origin": "SnowLuma.sign scoped pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上次返回的 next_cursor；绑定账号与查询对象，不能跨账号/群/相册使用",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "paged",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "返回一页及 next_cursor；默认保持数组合同，达到预算时错误 data 保留已读数据和游标",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    ]
+  },
+  "get_group_album_list": {
+    "origin": "SnowLuma.sign scoped pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上次返回的 next_cursor；绑定账号与查询对象，不能跨账号/群/相册使用",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "paged",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "返回一页及 next_cursor；默认保持数组合同，达到预算时错误 data 保留已读数据和游标",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    ]
+  },
+  "do_group_album_comment": {
+    "origin": "SnowLuma.sign scoped pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上次返回的 next_cursor；绑定账号与查询对象，不能跨账号/群/相册使用",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "summary": "按服务端媒体身份执行操作；解析达到 20 页时返回 ALBUM_RESOLUTION_CONTINUE、not-sent 和 next_cursor，调用方显式继续。"
+  },
+  "del_group_album_media": {
+    "origin": "SnowLuma.sign scoped pagination extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "上次返回的 next_cursor；绑定账号与查询对象，不能跨账号/群/相册使用",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "summary": "按服务端媒体身份执行操作；解析达到 20 页时返回 ALBUM_RESOLUTION_CONTINUE、not-sent 和 next_cursor，调用方显式继续。"
+  },
+  "get_friend_list": {
+    "origin": "SnowLuma.sign bounded profile enrichment extension",
+    "params": [
+      {
+        "name": "paged",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "逐页补查资料；返回friends或categories、total、has_more、next_cursor",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      {
+        "name": "count",
+        "type": "integer",
+        "required": false,
+        "default": 20,
+        "description": "分页大小1..40；资料查询并发4",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40
+        }
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "绑定账号、with_profile与名册内容版本；名册变化返回FRIEND_CURSOR_ROSTER_CHANGED",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "no_cache",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "分页时强制刷新名册，仍核对游标版本",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    ]
+  },
+  "get_friends_with_category": {
+    "origin": "SnowLuma.sign bounded profile enrichment extension",
+    "params": [
+      {
+        "name": "paged",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "逐页补查资料；返回friends或categories、total、has_more、next_cursor",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      {
+        "name": "count",
+        "type": "integer",
+        "required": false,
+        "default": 20,
+        "description": "分页大小1..40；资料查询并发4",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40
+        }
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "绑定账号、with_profile与名册内容版本；名册变化返回FRIEND_CURSOR_ROSTER_CHANGED",
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "name": "no_cache",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "分页时强制刷新名册，仍核对游标版本",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    ]
+  },
+  "_get_group_notice": {
+    "origin": "官方群公告Web bundle 32599227；2026-11-30 静态分页语义核对",
+    "summary": "读取群公告和入群须知；默认收集最多20页，预算耗尽返回NOTICE_LIST_CONTINUE与续取游标。",
+    "params": [
+      {
+        "name": "count",
+        "type": "number",
+        "required": false,
+        "default": 20,
+        "description": "每页1..50条",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        }
+      },
+      {
+        "name": "paged",
+        "type": "boolean",
+        "required": false,
+        "default": false,
+        "description": "只取一页并返回 notices/has_more/next_cursor",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "绑定账号、群号和count；提供后按分页模式返回",
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "notices": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "has_more": {
+              "type": "boolean"
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "set_group_anonymous": {
+    "origin": "Tong.Bot Rust 旧 OIDB 兼容处理器",
+    "replaceParameters": true,
+    "summary": "通过旧OIDB服务设置群匿名开关，明确校验业务回执；需要账号权限和远端仍提供该服务。",
+    "params": [
+      {
+        "name": "group_id",
+        "type": "uint",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      {
+        "name": "enable",
+        "type": "bool",
+        "required": false,
+        "default": true,
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    ],
+    "returns": "成功仅在明确业务ACK后返回null；权限不足或服务拒绝为失败；缺回执、传输中断与发出后超时保留unknown，禁止自动重放。凭据准备阶段超时为not-sent。没有执行真实QQ写测试。"
+  },
+  "set_group_anonymous_ban": {
+    "origin": "Tong.Bot Rust qqweb.qq.com 兼容处理器",
+    "replaceParameters": true,
+    "summary": "使用群号、真实匿名flag和当前账号qqweb会话禁言或解除；需要管理权限和远端服务可用。",
+    "params": [
+      {
+        "name": "group_id",
+        "type": "uint",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      {
+        "name": "duration",
+        "type": "int",
+        "required": false,
+        "default": 1800,
+        "description": "禁言秒数，0..2592000；0 表示解除",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2592000
+        }
+      },
+      {
+        "name": "anonymous",
+        "type": "object",
+        "required": false,
+        "description": "支持OneBot匿名对象；数字id必须另带flag，字符串id可配name使用；所有flag别名必须一致。",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ],
+              "description": "字符串为旧CGI身份；数字为OneBot匿名事件ID，必须同时提供flag，不能当作CGI身份"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "flag": {
+              "type": "string",
+              "description": "id|name"
+            }
+          }
+        }
+      },
+      {
+        "name": "anonymous_flag",
+        "type": "string",
+        "required": false,
+        "description": "匿名身份，格式 id|name",
+        "schema": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 5121
+        }
+      },
+      {
+        "name": "flag",
+        "type": "string",
+        "required": false,
+        "description": "anonymous_flag 的兼容别名，格式 id|name",
+        "schema": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 5121
+        }
+      }
+    ],
+    "returns": "成功仅在明确业务ACK后返回null；权限不足或服务拒绝为失败；缺回执、传输中断与发出后超时保留unknown，禁止自动重放。凭据准备阶段超时为not-sent。没有执行真实QQ写测试。"
+  },
+  "get_recent_contact": {
+    "origin": "Tong.Bot Rust 54395 InfoSync first-view 与 owner 消息索引",
+    "summary": "同步当前账号服务端首屏会话并与本地较新消息合并；可用 with_metadata 读取快照信息，local_only 仅读本地索引。",
+    "returns": "默认返回最近会话数组；with_metadata=true 返回 contacts、scope、snapshot_available 和 sync_unsupported_entries。跳过数保存在账号快照中，空数组也可读取；null 表示未查询或没有快照，不能解释为零。count=0 不访问存储或网络。首屏同步不保证全部聊天类型或全量历史会话。 刷新失败或取消仍返回 failed，data 保留调用前的最近联系人快照与本地消息合并结果，partial=true、stale=true、read_stage=recent_sync。with_metadata=true 时该数据 scope=previous_snapshot_and_local_index；不把旧快照伪装成新同步成功。 sync_skipped 分类为 non_qq_sessions（非QQ会话）、unavailable_group_messages（群消息缺失正文条目）、unsupported_messages（例如撤回/灰条通知消息）；这些合计为 sync_unsupported_entries，不能将消息条目数解释为遗漏会话数。分类随快照原子保存，旧快照无分类时为null。相同秒内优先采用群QQ序号/私聊NT序号；不将私聊client_sequence代替NT序号。",
+    "examples": [
+      {
+        "summary": "同步最近会话并与本地较新消息合并",
+        "params": {
+          "count": 10
+        },
+        "notes": "count 范围为 0 到 1000，默认 10；local_only 与 no_cache 不能同时为 true。"
+      },
+      {
+        "summary": "仅读本地消息索引",
+        "params": {
+          "count": 20,
+          "local_only": true
+        },
+        "notes": "不请求服务端会话同步。"
+      },
+      {
+        "summary": "读取同步元数据（包括空快照）",
+        "params": {
+          "count": 10,
+          "with_metadata": true
+        },
+        "notes": "sync_unsupported_entries 不是全量未支持会话总数；scope 标识本次读取范围。"
+      }
+    ],
+    "params": [
+      {
+        "name": "count",
+        "type": "int",
+        "required": false,
+        "default": 10,
+        "description": "返回条数，范围 0 到 1000；0 返回空数组且不触发同步",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      },
+      {
+        "name": "no_cache",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "忽略本代次已完成的同步并重新请求服务端首屏会话；不能与 local_only=true 同时使用",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      {
+        "name": "local_only",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "只返回本地消息索引中的会话，不访问服务端；不能与 no_cache=true 同时使用",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      {
+        "name": "with_metadata",
+        "type": "bool",
+        "required": false,
+        "default": false,
+        "description": "返回对象形式及同步快照信息；默认仍返回兼容数组。local_only 不读取服务端快照元数据。",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    ],
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "type": "array",
+          "description": "首屏同步会话；不支持类型及不可索引的消息占位条目计入 syncUnsupportedEntries，不是会话总数",
+          "items": {
+            "type": "object",
+            "properties": {
+              "chatType": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2
+                ],
+                "description": "1 私聊，2 群聊"
+              },
+              "peerUin": {
+                "type": "string",
+                "pattern": "^[0-9]+$"
+              },
+              "peerUid": {
+                "type": "string"
+              },
+              "peerName": {
+                "type": "string"
+              },
+              "lastMsgTime": {
+                "type": "integer",
+                "description": "服务端或较新本地消息的实际时间戳（秒）"
+              },
+              "lastestMsg": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "本地索引中可用的最近消息"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "owner_server_sync",
+                  "owner_server_sync_and_local_index",
+                  "owner_local_index"
+                ]
+              },
+              "syncUnsupportedEntries": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "本次首屏同步跳过的不支持类型或缺失完整身份/时间的消息占位条目数，不是会话数"
+              }
+            },
+            "required": [
+              "chatType",
+              "peerUin",
+              "source",
+              "lastMsgTime"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "contacts": {
+              "type": "array",
+              "description": "首屏同步会话；不支持类型及不可索引的消息占位条目计入 syncUnsupportedEntries，不是会话总数",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "chatType": {
+                    "type": "integer",
+                    "enum": [
+                      1,
+                      2
+                    ],
+                    "description": "1 私聊，2 群聊"
+                  },
+                  "peerUin": {
+                    "type": "string",
+                    "pattern": "^[0-9]+$"
+                  },
+                  "peerUid": {
+                    "type": "string"
+                  },
+                  "peerName": {
+                    "type": "string"
+                  },
+                  "lastMsgTime": {
+                    "type": "integer",
+                    "description": "服务端或较新本地消息的实际时间戳（秒）"
+                  },
+                  "lastestMsg": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "本地索引中可用的最近消息"
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "owner_server_sync",
+                      "owner_server_sync_and_local_index",
+                      "owner_local_index"
+                    ]
+                  },
+                  "syncUnsupportedEntries": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "本次首屏同步跳过的不支持类型或缺失完整身份/时间的消息占位条目数，不是会话数"
+                  }
+                },
+                "required": [
+                  "chatType",
+                  "peerUin",
+                  "source",
+                  "lastMsgTime"
+                ]
+              }
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "not_queried",
+                "owner_local_index",
+                "server_first_view_and_local_index",
+                "previous_snapshot_and_local_index"
+              ]
+            },
+            "snapshot_available": {
+              "type": "boolean",
+              "description": "本次读取包含已完成的服务端快照元数据；local_only/count=0 为 false"
+            },
+            "sync_unsupported_entries": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "本次首屏同步跳过的不支持类型或不可索引消息占位条目数；未查询或无快照时为 null"
+            },
+            "sync_skipped": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "与同步快照原子保存的分类；旧快照或未查询为null",
+              "properties": {
+                "non_qq_sessions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unavailable_group_messages": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unsupported_messages": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "non_qq_sessions",
+                "unavailable_group_messages",
+                "unsupported_messages"
+              ]
+            }
+          },
+          "required": [
+            "contacts",
+            "scope",
+            "snapshot_available",
+            "sync_unsupported_entries"
+          ]
+        }
+      ]
+    }
+  },
+  "_set_model_show": {
+    "origin": "Tong.Bot Rust VIP 型号展示写入",
+    "replaceParameters": true,
+    "summary": "设置当前账号的桌面机型展示；model_show 为空时请求恢复默认值，桌面请求使用空 IMEI。",
+    "params": [
+      {
+        "name": "model",
+        "type": "string",
+        "required": true,
+        "description": "设备机型标识",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      {
+        "name": "model_show",
+        "type": "string",
+        "required": false,
+        "default": "",
+        "description": "自定义展示名称；空字符串请求恢复默认",
+        "schema": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    ],
+    "returns": "成功仅在明确业务ACK后返回null；权限不足或服务拒绝为失败；缺回执、传输中断与发出后超时保留unknown，禁止自动重放。凭据准备阶段超时为not-sent。没有执行真实QQ写测试。"
+  },
+  "get_group_ignored_notifies": {
+    "origin": "Tong.Bot Rust 过滤收件箱游标扩展",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "object",
+        "required": false,
+        "description": "原样回传 next_cursor；normal/filtered 缺失或 0 表示起点，null 结束。scope 校验当前账号和过滤条件；cards 分页本地邀请卡片。",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "filtered": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "normal": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+            },
+            "cards": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "本地邀请卡片续取位置；null 表示结束"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "with_metadata",
+        "type": "boolean",
+        "required": false,
+        "description": "返回 requests、has_more 和 next_cursor；空页也可读取游标。",
+        "schema": {
+          "type": "boolean"
+        },
+        "default": false
+      }
+    ],
+    "returns": "默认保留请求数组，每行携带相同 next_cursor；with_metadata=true 返回 {requests,next_cursor,has_more}。普通、过滤、邀请卡片分别续取。兼容旧双收件箱游标，新 scope 绑定账号和过滤条件。预算耗尽返回 REQUEST_PAGE_LIMIT，保留已读项及续取位置。 任一后续页传输/解析/重复/游标错误及全动作超时保留data.items、data.partial=true和next_cursor；scope/cards与双收件箱进度保持一致。整页校验后才推进，错误页不消耗游标；UID补全并发4、每页15秒，超时保留unknown身份与REQUEST_UID_RESOLUTION_TIMEOUT。",
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "items": {
+            "properties": {
+              "actor": {
+                "description": "处理人 QQ 号",
+                "type": "integer"
+              },
+              "checked": {
+                "description": "是否已处理",
+                "type": "boolean"
+              },
+              "filtered": {
+                "type": "boolean"
+              },
+              "flag": {
+                "description": "处理请求使用的规范 flag",
+                "type": "string"
+              },
+              "group_id": {
+                "description": "群号",
+                "type": "integer"
+              },
+              "group_name": {
+                "description": "群名称",
+                "type": "string"
+              },
+              "invitor_nick": {
+                "description": "邀请人昵称",
+                "type": "string"
+              },
+              "invitor_resolution_error": {
+                "type": "string"
+              },
+              "invitor_uid": {
+                "type": "string"
+              },
+              "invitor_uin": {
+                "description": "邀请人 QQ 号",
+                "type": "integer"
+              },
+              "message": {
+                "description": "验证留言",
+                "type": "string"
+              },
+              "next_cursor": {
+                "additionalProperties": false,
+                "properties": {
+                  "filtered": {
+                    "description": "十进制位置；null 表示本收件箱已结束",
+                    "pattern": "^[0-9]+$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "normal": {
+                    "description": "十进制位置；null 表示本收件箱已结束",
+                    "pattern": "^[0-9]+$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                  },
+                  "cards": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "本地邀请卡片续取位置；null 表示结束"
+                  }
+                },
+                "required": [
+                  "normal",
+                  "filtered"
+                ],
+                "type": "object"
+              },
+              "operator_resolution_error": {
+                "type": "string"
+              },
+              "operator_uid": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "requester_nick": {
+                "description": "申请人昵称",
+                "type": "string"
+              },
+              "requester_uin": {
+                "description": "申请人 QQ 号",
+                "type": "integer"
+              },
+              "target_resolution_error": {
+                "type": "string"
+              },
+              "target_uid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "group_id",
+              "group_name",
+              "request_id",
+              "requester_uin",
+              "requester_nick",
+              "message",
+              "checked",
+              "actor",
+              "invitor_uin",
+              "invitor_nick",
+              "flag"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "requests": {
+              "items": {
+                "properties": {
+                  "actor": {
+                    "description": "处理人 QQ 号",
+                    "type": "integer"
+                  },
+                  "checked": {
+                    "description": "是否已处理",
+                    "type": "boolean"
+                  },
+                  "filtered": {
+                    "type": "boolean"
+                  },
+                  "flag": {
+                    "description": "处理请求使用的规范 flag",
+                    "type": "string"
+                  },
+                  "group_id": {
+                    "description": "群号",
+                    "type": "integer"
+                  },
+                  "group_name": {
+                    "description": "群名称",
+                    "type": "string"
+                  },
+                  "invitor_nick": {
+                    "description": "邀请人昵称",
+                    "type": "string"
+                  },
+                  "invitor_resolution_error": {
+                    "type": "string"
+                  },
+                  "invitor_uid": {
+                    "type": "string"
+                  },
+                  "invitor_uin": {
+                    "description": "邀请人 QQ 号",
+                    "type": "integer"
+                  },
+                  "message": {
+                    "description": "验证留言",
+                    "type": "string"
+                  },
+                  "next_cursor": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "filtered": {
+                        "description": "十进制位置；null 表示本收件箱已结束",
+                        "pattern": "^[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "normal": {
+                        "description": "十进制位置；null 表示本收件箱已结束",
+                        "pattern": "^[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "scope": {
+                        "type": "string",
+                        "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                      },
+                      "cards": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "本地邀请卡片续取位置；null 表示结束"
+                      }
+                    },
+                    "required": [
+                      "normal",
+                      "filtered"
+                    ],
+                    "type": "object"
+                  },
+                  "operator_resolution_error": {
+                    "type": "string"
+                  },
+                  "operator_uid": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": [
+                      "integer",
+                      "string"
+                    ]
+                  },
+                  "requester_nick": {
+                    "description": "申请人昵称",
+                    "type": "string"
+                  },
+                  "requester_uin": {
+                    "description": "申请人 QQ 号",
+                    "type": "integer"
+                  },
+                  "target_resolution_error": {
+                    "type": "string"
+                  },
+                  "target_uid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "group_id",
+                  "group_name",
+                  "request_id",
+                  "requester_uin",
+                  "requester_nick",
+                  "message",
+                  "checked",
+                  "actor",
+                  "invitor_uin",
+                  "invitor_nick",
+                  "flag"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "next_cursor": {
+              "additionalProperties": false,
+              "properties": {
+                "filtered": {
+                  "description": "十进制位置；null 表示本收件箱已结束",
+                  "pattern": "^[0-9]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "normal": {
+                  "description": "十进制位置；null 表示本收件箱已结束",
+                  "pattern": "^[0-9]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "scope": {
+                  "type": "string",
+                  "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                },
+                "cards": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "本地邀请卡片续取位置；null 表示结束"
+                }
+              },
+              "required": [
+                "normal",
+                "filtered"
+              ],
+              "type": "object"
+            },
+            "has_more": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "requests",
+            "next_cursor",
+            "has_more"
+          ]
+        }
+      ]
+    },
+    "summary": "读取过滤群请求；支持续取游标与 with_metadata 空页元数据。"
+  },
+  "get_group_ignore_add_request": {
+    "origin": "Tong.Bot Rust filtered request cursor extension",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "object",
+        "required": false,
+        "description": "原样回传 next_cursor；normal/filtered 缺失或 0 表示起点，null 结束。scope 校验当前账号和过滤条件；cards 分页本地邀请卡片。",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "filtered": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "normal": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+            },
+            "cards": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "本地邀请卡片续取位置；null 表示结束"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "with_metadata",
+        "type": "boolean",
+        "required": false,
+        "description": "返回 requests、has_more 和 next_cursor；空页也可读取游标。",
+        "schema": {
+          "type": "boolean"
+        },
+        "default": false
+      }
+    ],
+    "returns": "默认保留请求数组，每行携带相同 next_cursor；with_metadata=true 返回 {requests,next_cursor,has_more}。普通、过滤、邀请卡片分别续取。兼容旧双收件箱游标，新 scope 绑定账号和过滤条件。预算耗尽返回 REQUEST_PAGE_LIMIT，保留已读项及续取位置。 任一后续页传输/解析/重复/游标错误及全动作超时保留data.items、data.partial=true和next_cursor；scope/cards与双收件箱进度保持一致。整页校验后才推进，错误页不消耗游标；UID补全并发4、每页15秒，超时保留unknown身份与REQUEST_UID_RESOLUTION_TIMEOUT。",
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "items": {
+            "properties": {
+              "actor": {
+                "description": "处理人 QQ 号",
+                "type": "integer"
+              },
+              "checked": {
+                "description": "是否已处理",
+                "type": "boolean"
+              },
+              "filtered": {
+                "type": "boolean"
+              },
+              "group_id": {
+                "description": "群号",
+                "type": "integer"
+              },
+              "group_name": {
+                "description": "群名称",
+                "type": "string"
+              },
+              "invitor_nick": {
+                "description": "邀请人昵称",
+                "type": "string"
+              },
+              "invitor_resolution_error": {
+                "type": "string"
+              },
+              "invitor_uid": {
+                "type": "string"
+              },
+              "invitor_uin": {
+                "description": "邀请人 QQ 号",
+                "type": "integer"
+              },
+              "message": {
+                "description": "验证留言",
+                "type": "string"
+              },
+              "next_cursor": {
+                "additionalProperties": false,
+                "properties": {
+                  "filtered": {
+                    "description": "十进制位置；null 表示本收件箱已结束",
+                    "pattern": "^[0-9]+$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "normal": {
+                    "description": "十进制位置；null 表示本收件箱已结束",
+                    "pattern": "^[0-9]+$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                  },
+                  "cards": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "本地邀请卡片续取位置；null 表示结束"
+                  }
+                },
+                "required": [
+                  "normal",
+                  "filtered"
+                ],
+                "type": "object"
+              },
+              "operator_resolution_error": {
+                "type": "string"
+              },
+              "operator_uid": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "requester_nick": {
+                "description": "申请人昵称",
+                "type": "string"
+              },
+              "target_resolution_error": {
+                "type": "string"
+              },
+              "target_uid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "request_id",
+              "invitor_uin",
+              "invitor_nick",
+              "group_id",
+              "message",
+              "group_name",
+              "checked",
+              "actor",
+              "requester_nick"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "requests": {
+              "items": {
+                "properties": {
+                  "actor": {
+                    "description": "处理人 QQ 号",
+                    "type": "integer"
+                  },
+                  "checked": {
+                    "description": "是否已处理",
+                    "type": "boolean"
+                  },
+                  "filtered": {
+                    "type": "boolean"
+                  },
+                  "group_id": {
+                    "description": "群号",
+                    "type": "integer"
+                  },
+                  "group_name": {
+                    "description": "群名称",
+                    "type": "string"
+                  },
+                  "invitor_nick": {
+                    "description": "邀请人昵称",
+                    "type": "string"
+                  },
+                  "invitor_resolution_error": {
+                    "type": "string"
+                  },
+                  "invitor_uid": {
+                    "type": "string"
+                  },
+                  "invitor_uin": {
+                    "description": "邀请人 QQ 号",
+                    "type": "integer"
+                  },
+                  "message": {
+                    "description": "验证留言",
+                    "type": "string"
+                  },
+                  "next_cursor": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "filtered": {
+                        "description": "十进制位置；null 表示本收件箱已结束",
+                        "pattern": "^[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "normal": {
+                        "description": "十进制位置；null 表示本收件箱已结束",
+                        "pattern": "^[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "scope": {
+                        "type": "string",
+                        "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                      },
+                      "cards": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "本地邀请卡片续取位置；null 表示结束"
+                      }
+                    },
+                    "required": [
+                      "normal",
+                      "filtered"
+                    ],
+                    "type": "object"
+                  },
+                  "operator_resolution_error": {
+                    "type": "string"
+                  },
+                  "operator_uid": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": [
+                      "integer",
+                      "string"
+                    ]
+                  },
+                  "requester_nick": {
+                    "description": "申请人昵称",
+                    "type": "string"
+                  },
+                  "target_resolution_error": {
+                    "type": "string"
+                  },
+                  "target_uid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "request_id",
+                  "invitor_uin",
+                  "invitor_nick",
+                  "group_id",
+                  "message",
+                  "group_name",
+                  "checked",
+                  "actor",
+                  "requester_nick"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "next_cursor": {
+              "additionalProperties": false,
+              "properties": {
+                "filtered": {
+                  "description": "十进制位置；null 表示本收件箱已结束",
+                  "pattern": "^[0-9]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "normal": {
+                  "description": "十进制位置；null 表示本收件箱已结束",
+                  "pattern": "^[0-9]+$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "scope": {
+                  "type": "string",
+                  "description": "绑定当前账号、group_id、only_pending 和收件箱；不是授权凭证"
+                },
+                "cards": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "本地邀请卡片续取位置；null 表示结束"
+                }
+              },
+              "required": [
+                "normal",
+                "filtered"
+              ],
+              "type": "object"
+            },
+            "has_more": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "requests",
+            "next_cursor",
+            "has_more"
+          ]
+        }
+      ]
+    },
+    "summary": "读取过滤群请求；支持续取游标与 with_metadata 空页元数据。"
+  },
+  "get_group_member_info": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "returnsSchema": {
+      "properties": {
+        "age": {
+          "description": "年龄",
+          "type": "integer"
+        },
+        "area": {
+          "description": "资料可用时采用服务端 city",
+          "type": "string"
+        },
+        "card": {
+          "description": "群名片",
+          "type": "string"
+        },
+        "card_changeable": {
+          "description": "group_member_card MemberInfo field21存在时返回真实布尔值；缺失时未知并省略，用户已接受，不按角色猜测",
+          "type": "boolean"
+        },
+        "group_id": {
+          "description": "群号",
+          "type": "integer"
+        },
+        "is_robot": {
+          "description": "是否为机器人",
+          "type": "boolean"
+        },
+        "join_time": {
+          "description": "入群时间戳（秒）",
+          "type": "integer"
+        },
+        "last_sent_time": {
+          "description": "最后发言时间戳（秒）",
+          "type": "integer"
+        },
+        "level": {
+          "description": "群等级",
+          "type": "string"
+        },
+        "nickname": {
+          "description": "昵称",
+          "type": "string"
+        },
+        "qage": {
+          "description": "按注册时间计算的完整周年数（UTC），注册时间不可用时省略",
+          "type": "integer"
+        },
+        "qidian_crew_flag": {
+          "description": "企点员工标志，0 或 1；普通账号为 0",
+          "type": "integer"
+        },
+        "qidian_crew_flag_2": {
+          "description": "企点保留标志，0 或 1；普通账号为 0",
+          "type": "integer"
+        },
+        "qidian_master_flag": {
+          "description": "企点主号标志，0 或 1；普通账号为 0",
+          "type": "integer"
+        },
+        "qq_level": {
+          "description": "QQ 等级，仅在账号资料可用时返回",
+          "type": "integer"
+        },
+        "role": {
+          "description": "角色",
+          "enum": [
+            "owner",
+            "admin",
+            "member"
+          ],
+          "type": "string"
+        },
+        "sex": {
+          "description": "性别",
+          "enum": [
+            "male",
+            "female",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "shut_up_timestamp": {
+          "description": "禁言结束时间戳（秒，未禁言时为 0）",
+          "type": "integer"
+        },
+        "title": {
+          "description": "专属头衔",
+          "type": "string"
+        },
+        "title_expire_time": {
+          "description": "优先NT名册field18，缺失时读取旧MemberInfo field32；0xffffffff归一为-1（永久），0及普通时间戳原样返回；均缺失则省略；旧服务头衔必须与NT名册匹配",
+          "type": "integer"
+        },
+        "unfriendly": {
+          "description": "无真实协议来源时未知并省略，用户已接受，不伪造false",
+          "type": "boolean"
+        },
+        "user_id": {
+          "description": "QQ 号",
+          "type": "integer"
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "true表示仅本地消息观测，不证明当前群成员关系"
+        },
+        "source": {
+          "type": "string",
+          "description": "离线观测为local_message"
+        },
+        "member_card_available": {
+          "type": "boolean",
+          "description": "旧成员卡片补充是否可用；NT名册已验证成员而旧接口明确不存在时为false"
+        },
+        "member_card_error": {
+          "type": "string",
+          "description": "旧卡片不可用时的稳定原因码，不含个人数据"
+        }
+      },
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "partial": {
+                "const": true
+              }
+            },
+            "required": [
+              "partial"
+            ]
+          },
+          "then": {
+            "required": [
+              "group_id",
+              "partial",
+              "source"
+            ]
+          },
+          "else": {
+            "required": [
+              "group_id",
+              "user_id",
+              "nickname",
+              "role"
+            ]
+          }
+        }
+      ]
+    },
+    "returns": " no_cache=false且离线时兼容本地观测，source=local_message/partial=true；不要求或伪造仅在线可知的字段。 已验证成员详情在独立资料服务失败或取消时保留data、partial=true/read_stage=member_profile；资料user_id必须匹配，资料不能覆盖群角色和名片。 补充group_member_card读取失败/超时保留已完成名册和资料，read_stage=member_card；身份或头衔冲突明确失败。 NT名册已验证的成员不会被旧卡片MEMBER_CARD_NOT_FOUND误判为不存在：保留真实名册/资料，member_card_available=false、member_card_error，未知扩展省略；其余拒绝、身份冲突和取消保持失败及已完成数据。0xfe7_3角色按0成员/1群主/2管理员解释。"
+  },
+  "download_file_image_stream": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "params": [
+      {
+        "name": "chunk_size",
+        "type": "int",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        },
+        "description": "分块字节数，默认 65536，上限 262144",
+        "default": 65536
+      },
+      {
+        "name": "file",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "role": "file",
+        "description": "当前账号 upload: 句柄、HTTP(S) URL 或已索引媒体 ID；不接受任意本地文件路径"
+      },
+      {
+        "name": "expected_sha256",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]{64}$"
+        },
+        "description": "可选最终内容 SHA-256 校验；不匹配时输出失败帧"
+      }
+    ],
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "data_type": {
+              "const": "file_info"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "file_size": {
+              "type": "integer",
+              "description": "字节数，0 可表示未知"
+            },
+            "chunk_size": {
+              "type": "integer"
+            },
+            "file_size_known": {
+              "type": "boolean",
+              "description": "false 表示流长度尚未知；file_size=0 不等于空文件"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "file_name",
+            "file_size",
+            "chunk_size",
+            "file_size_known"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "data_type": {
+              "const": "file_chunk"
+            },
+            "index": {
+              "type": "integer"
+            },
+            "data": {
+              "type": "string",
+              "description": "该分块的 Base64 数据"
+            },
+            "size": {
+              "type": "integer"
+            },
+            "progress": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "base64_size": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "index",
+            "data",
+            "size",
+            "progress",
+            "base64_size"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "response"
+            },
+            "data_type": {
+              "const": "file_complete"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "total_chunks": {
+              "type": "integer"
+            },
+            "total_bytes": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "file_name",
+            "total_chunks",
+            "total_bytes",
+            "message"
+          ]
+        }
+      ],
+      "description": "每个成功流式帧的 data；失败帧另由 status/retcode/wording 与 type=error 表示，不是 MCP 保存文件后的工具结果"
+    },
+    "summary": "按当前账号媒体上下文或显式 HTTP(S) URL 下载，支持 upload: 句柄；有背压、取消和最终长度/摘要校验。",
+    "returns": "流式帧:file_info → file_chunk* → file_complete file/file_id 同时提供必须相同；expected_sha256 在访问资源前校验。"
+  },
+  "send_group_forward_msg": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "summary": "上传合并转发后发送到指定会话；仅返回真实发送回执。最多 200 节点、8 层嵌套，message/messages 同时提供时必须一致。临时会话普通合并转发保留来源群路由；含文件的临时转发明确拒绝。",
+    "returnsSchema": {
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647,
+          "not": {
+            "const": 0
+          },
+          "description": "已发送聊天消息的本地索引 ID"
+        },
+        "res_id": {
+          "type": "string"
+        },
+        "forward_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "res_id",
+        "forward_id"
+      ]
+    },
+    "returns": " 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 群目的地中已完成上传的文件及媒体，其群来源写入每个转发节点的标准routing.group字段；无本地缓存的读取方也能恢复群号、原发送者昵称和时间，不把群文件当私聊文件。 节点支持id/message_id等价引用，双填必须一致；自定义与引用节点保留发送者、时间、顺序和引用预览。私聊每节点最多1个文件，保持参考单节点结构；多文件节点在上传前报FORWARD_PRIVATE_FILE_LIMIT，用户已决定保留此限制，不展开或丢弃内容。 嵌套reply保留每层seq/qq/time与预览，深度8/256段/128KiB校验；索引引用循环在上传前拒绝。私聊FileExtra按参考实现占独立单文件槽位，普通富文本仍按输入顺序保留。"
+  },
+  "send_packet": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "params": [
+      {
+        "name": "cmd",
+        "type": "string",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9_.:/-]+$"
+        },
+        "description": "普通 SSO 命令；登录/心跳等生命周期命令由账号运行时独占"
+      },
+      {
+        "name": "data",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "maxLength": 2097152,
+          "pattern": "^([0-9A-Fa-f]{2})*$"
+        },
+        "default": "",
+        "description": "最多 1 MiB 的十六进制正文；必须偶数长度"
+      },
+      {
+        "name": "rsp",
+        "type": "bool",
+        "required": false,
+        "schema": {
+          "type": "boolean"
+        },
+        "default": true,
+        "description": "两种取值都等待同一次 SSO 请求；false 只丢弃成功响应正文，超时与远端拒绝仍失败"
+      }
+    ],
+    "returnsSchema": {
+      "anyOf": [
+        {
+          "type": "string",
+          "description": "rsp=true 返回小写 hex（允许空串）"
+        },
+        {
+          "type": "null",
+          "description": "rsp=false 等待成功响应后返回 null"
+        }
+      ]
+    },
+    "returns": "响应 hex 或 null；不重试、不重放；发送后超时或取消的结果未知。"
+  },
+  "get_forward_msg": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "returnsSchema": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "description": "转发消息节点数组；节点标识与本地消息 ID 不是同一契约",
+          "items": {
+            "type": "object",
+            "properties": {
+              "time": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "消息时间，Unix 秒"
+              },
+              "message_type": {
+                "type": "string",
+                "enum": [
+                  "private",
+                  "group"
+                ]
+              },
+              "user_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "发送者 QQ 号"
+              },
+              "group_id": {
+                "type": "integer",
+                "description": "群聊消息的群号，私聊可省略"
+              },
+              "target_id": {
+                "type": "integer",
+                "description": "私聊目标 QQ 号（若有）"
+              },
+              "message": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "description": "消息段类型，例如 text、image、reply"
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "字段随消息段类型变化，例如 text 段包含 text，reply 段包含 id",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "data"
+                  ]
+                }
+              },
+              "raw_message": {
+                "type": "string",
+                "description": "消息的 CQ 码字符串形式"
+              },
+              "sender": {
+                "type": "object",
+                "properties": {
+                  "user_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "nickname": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "sex": {
+                    "type": "string",
+                    "enum": [
+                      "male",
+                      "female",
+                      "unknown"
+                    ]
+                  },
+                  "age": {
+                    "type": "integer"
+                  },
+                  "area": {
+                    "type": "string"
+                  },
+                  "level": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "owner",
+                      "admin",
+                      "member"
+                    ]
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": true
+              },
+              "self_id": {
+                "type": "integer"
+              },
+              "post_type": {
+                "const": "message"
+              },
+              "message_format": {
+                "const": "array"
+              },
+              "message_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "原始转发节点wire标识/QQ序号；不是owner本地消息索引"
+              },
+              "completeText": {
+                "type": "boolean"
+              },
+              "message_id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "原始转发节点wire标识/QQ序号；不是owner本地消息索引"
+              },
+              "real_id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "原始转发节点wire标识/QQ序号；不是owner本地消息索引"
+              },
+              "sub_type": {
+                "type": "string",
+                "enum": [
+                  "normal",
+                  "friend",
+                  "group"
+                ]
+              },
+              "font": {
+                "type": "integer",
+                "const": 14,
+                "description": "参考OneBot转发节点兼容默认值"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "self_id",
+              "user_id",
+              "time",
+              "message_type",
+              "sender",
+              "raw_message",
+              "message",
+              "message_format",
+              "post_type"
+            ]
+          }
+        }
+      },
+      "required": [
+        "messages"
+      ]
+    },
+    "returns": "{ messages }：资源内节点数组。带当前账号 self_id、post_type、message_format 和可用的 message_seq；节点未加入聊天消息索引，不生成虚假的 message_id/real_id。未知发送者或时间为 null。 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 先完整解码节点树，再刷新嵌套媒体。刷新取消时 failed.data.messages 保留全部已解码节点、已完成新 URL 和 refresh_pending 标记，partial=true、read_stage=forward_media_refresh；错误不恢复过期 URL。 返回原始节点wire message_id/real_id/message_seq、sub_type、font=14兼容值；这些ID不是当前owner聊天索引。reply包含seq/qq/time及可用预览。内联和外部嵌套资源按顺序展开，循环/深度8/展开200节点预算检查；后层失败或取消保留已完成节点树、pending_resource/pending_path。媒体逐项刷新，缺来源不借用其他会话；完整不可变元数据匹配后才补缓存。 索引消息含多个不同转发资源时FORWARD_RESOURCE_AMBIGUOUS；同时提供id可选定其中实际存在的资源。",
+    "params": [
+      {
+        "name": "message_id",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": [
+            "integer",
+            "string"
+          ]
+        },
+        "description": "本账号本地转发消息索引 ID（数字或十进制字符串）；其他字符串兼容资源 ID。显式非空 id 优先。"
+      }
+    ]
+  },
+  "send_private_forward_msg": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "summary": "上传合并转发后发送到指定会话；仅返回真实发送回执。最多 200 节点、8 层嵌套，message/messages 同时提供时必须一致。临时会话普通合并转发保留来源群路由；含文件的临时转发明确拒绝。",
+    "returnsSchema": {
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647,
+          "not": {
+            "const": 0
+          },
+          "description": "已发送聊天消息的本地索引 ID"
+        },
+        "res_id": {
+          "type": "string"
+        },
+        "forward_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "res_id",
+        "forward_id"
+      ]
+    },
+    "returns": " 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 群目的地中已完成上传的文件及媒体，其群来源写入每个转发节点的标准routing.group字段；无本地缓存的读取方也能恢复群号、原发送者昵称和时间，不把群文件当私聊文件。 节点支持id/message_id等价引用，双填必须一致；自定义与引用节点保留发送者、时间、顺序和引用预览。私聊每节点最多1个文件，保持参考单节点结构；多文件节点在上传前报FORWARD_PRIVATE_FILE_LIMIT，用户已决定保留此限制，不展开或丢弃内容。  ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。 嵌套reply保留每层seq/qq/time与预览，深度8/256段/128KiB校验；索引引用循环在上传前拒绝。私聊FileExtra按参考实现占独立单文件槽位，普通富文本仍按输入顺序保留。"
+  },
+  "download_file_record_stream": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "params": [
+      {
+        "name": "chunk_size",
+        "type": "int",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        },
+        "description": "分块字节数，默认 65536，上限 262144",
+        "default": 65536
+      },
+      {
+        "name": "file",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "role": "file",
+        "description": "当前账号 upload: 句柄、HTTP(S) URL 或已索引媒体 ID；不接受任意本地文件路径"
+      },
+      {
+        "name": "expected_sha256",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]{64}$"
+        },
+        "description": "可选最终内容 SHA-256 校验；不匹配时输出失败帧"
+      }
+    ],
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "data_type": {
+              "const": "file_info"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "file_size": {
+              "type": "integer",
+              "description": "字节数，0 可表示未知"
+            },
+            "chunk_size": {
+              "type": "integer"
+            },
+            "file_size_known": {
+              "type": "boolean",
+              "description": "false 表示流长度尚未知；file_size=0 不等于空文件"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "file_name",
+            "file_size",
+            "chunk_size",
+            "file_size_known"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "data_type": {
+              "const": "file_chunk"
+            },
+            "index": {
+              "type": "integer"
+            },
+            "data": {
+              "type": "string",
+              "description": "该分块的 Base64 数据"
+            },
+            "size": {
+              "type": "integer"
+            },
+            "progress": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "base64_size": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "index",
+            "data",
+            "size",
+            "progress",
+            "base64_size"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "response"
+            },
+            "data_type": {
+              "const": "file_complete"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "total_chunks": {
+              "type": "integer"
+            },
+            "total_bytes": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "file_name",
+            "total_chunks",
+            "total_bytes",
+            "message"
+          ]
+        }
+      ],
+      "description": "每个成功流式帧的 data；失败帧另由 status/retcode/wording 与 type=error 表示，不是 MCP 保存文件后的工具结果"
+    },
+    "summary": "按当前账号媒体上下文或显式 HTTP(S) URL 下载，支持 upload: 句柄；有背压、取消和最终长度/摘要校验。",
+    "returns": "流式帧:file_info → file_chunk* → file_complete file/file_id 同时提供必须相同；expected_sha256 在访问资源前校验。"
+  },
+  "download_file_stream": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "params": [
+      {
+        "name": "chunk_size",
+        "type": "int",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        },
+        "description": "分块字节数，默认 65536，上限 262144",
+        "default": 65536
+      },
+      {
+        "name": "file",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "role": "file",
+        "description": "当前账号 upload: 句柄、HTTP(S) URL 或已索引媒体 ID；不接受任意本地文件路径"
+      },
+      {
+        "name": "expected_sha256",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]{64}$"
+        },
+        "description": "可选最终内容 SHA-256 校验；不匹配时输出失败帧"
+      }
+    ],
+    "returnsSchema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "data_type": {
+              "const": "file_info"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "file_size": {
+              "type": "integer",
+              "description": "字节数，0 可表示未知"
+            },
+            "chunk_size": {
+              "type": "integer"
+            },
+            "file_size_known": {
+              "type": "boolean",
+              "description": "false 表示流长度尚未知；file_size=0 不等于空文件"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "file_name",
+            "file_size",
+            "chunk_size",
+            "file_size_known"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "data_type": {
+              "const": "file_chunk"
+            },
+            "index": {
+              "type": "integer"
+            },
+            "data": {
+              "type": "string",
+              "description": "该分块的 Base64 数据"
+            },
+            "size": {
+              "type": "integer"
+            },
+            "progress": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "base64_size": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "index",
+            "data",
+            "size",
+            "progress",
+            "base64_size"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "response"
+            },
+            "data_type": {
+              "const": "file_complete"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "total_chunks": {
+              "type": "integer"
+            },
+            "total_bytes": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data_type",
+            "file_name",
+            "total_chunks",
+            "total_bytes",
+            "message"
+          ]
+        }
+      ],
+      "description": "每个成功流式帧的 data；失败帧另由 status/retcode/wording 与 type=error 表示，不是 MCP 保存文件后的工具结果"
+    },
+    "summary": "按当前账号媒体上下文或显式 HTTP(S) URL 下载，支持 upload: 句柄；有背压、取消和最终长度/摘要校验。",
+    "returns": "流式帧:file_info → file_chunk* → file_complete file/file_id 同时提供必须相同；expected_sha256 在访问资源前校验。"
+  },
+  "get_msg_emoji_likes": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "returns": "仅已观测或显式请求代码的汇总数组，summary_complete=false；未观测且未提供 emoji_ids 返回 REACTION_SUMMARY_NOT_OBSERVED。某个表情分页失败保留 completed_reactions、emoji_id 和该表情 next_cursor。 后续代码查询超时也保留completed_reactions；emoji_id与next_cursor指向当前未完成代码，data保留该代码已校验的用户页。 用户已明确接受已观察＋显式emoji_ids范围；每个代码的用户列表完整分页，超预算可用get_emoji_likes的cursor续取，保留已完成代码及当前代码已读用户。",
+    "params": [
+      {
+        "name": "emoji_ids",
+        "type": "array",
+        "required": false,
+        "description": "可选的明确表情代码列表，1–32个唯一数字字符串；不提供时仅查询已观测代码。",
+        "schema": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]{1,64}$"
+          }
+        }
+      }
+    ],
+    "returnsSchema": {
+      "items": {
+        "properties": {
+          "count": {
+            "description": "回应数量",
+            "type": "integer"
+          },
+          "emoji_id": {
+            "description": "表情编号",
+            "type": "string"
+          },
+          "emoji_type": {
+            "description": "表情类型",
+            "type": "integer"
+          },
+          "last_reaction_time": {
+            "type": "integer",
+            "description": "仅已观测推送提供；显式代码查询不伪造观测时间"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "observed_pushes",
+              "requested_codes"
+            ]
+          },
+          "summary_complete": {
+            "type": "boolean",
+            "const": false,
+            "description": "仅查询已观测或显式提供的代码；缺少远端完整代码枚举协议"
+          },
+          "users": {
+            "items": {
+              "properties": {
+                "user_id": {
+                  "description": "用户 QQ 号",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "user_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "emoji_id",
+          "emoji_type",
+          "count",
+          "users"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "send_forward_msg": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "summary": "上传合并转发后发送到指定会话；仅返回真实发送回执。最多 200 节点、8 层嵌套，message/messages 同时提供时必须一致。临时会话普通合并转发保留来源群路由；含文件的临时转发明确拒绝。",
+    "params": [
+      {
+        "name": "message_type",
+        "type": "string",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "group",
+            "private"
+          ]
+        },
+        "description": "显式路由；未提供时有 group_id 走群，否则走好友"
+      }
+    ],
+    "returnsSchema": {
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647,
+          "not": {
+            "const": 0
+          },
+          "description": "已发送聊天消息的本地索引 ID"
+        },
+        "res_id": {
+          "type": "string"
+        },
+        "forward_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "res_id",
+        "forward_id"
+      ]
+    },
+    "returns": " 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 群目的地中已完成上传的文件及媒体，其群来源写入每个转发节点的标准routing.group字段；无本地缓存的读取方也能恢复群号、原发送者昵称和时间，不把群文件当私聊文件。 节点支持id/message_id等价引用，双填必须一致；自定义与引用节点保留发送者、时间、顺序和引用预览。私聊每节点最多1个文件，保持参考单节点结构；多文件节点在上传前报FORWARD_PRIVATE_FILE_LIMIT，用户已决定保留此限制，不展开或丢弃内容。  ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。 嵌套reply保留每层seq/qq/time与预览，深度8/256段/128KiB校验；索引引用循环在上传前拒绝。私聊FileExtra按参考实现占独立单文件槽位，普通富文本仍按输入顺序保留。"
+  },
+  "upload_forward_msg": {
+    "origin": "Tong.Bot Rust implementation contract",
+    "summary": "仅上传合并转发资源，不发送聊天消息；message_id=0 为不可用于撤回的哨兵。最多 200 节点、8 层嵌套，message/messages 同时提供时必须一致。临时会话普通合并转发保留来源群路由；含文件的临时转发明确拒绝。",
+    "returns": " 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 群目的地中已完成上传的文件及媒体，其群来源写入每个转发节点的标准routing.group字段；无本地缓存的读取方也能恢复群号、原发送者昵称和时间，不把群文件当私聊文件。 节点支持id/message_id等价引用，双填必须一致；自定义与引用节点保留发送者、时间、顺序和引用预览。私聊每节点最多1个文件，保持参考单节点结构；多文件节点在上传前报FORWARD_PRIVATE_FILE_LIMIT，用户已决定保留此限制，不展开或丢弃内容。  ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。 嵌套reply保留每层seq/qq/time与预览，深度8/256段/128KiB校验；索引引用循环在上传前拒绝。私聊FileExtra按参考实现占独立单文件槽位，普通富文本仍按输入顺序保留。",
+    "params": [
+      {
+        "name": "user_id",
+        "type": "int",
+        "required": false,
+        "description": "私聊资源目标QQ号；省略时采用当前owner，群上传由group_id决定来源范围",
+        "schema": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "send_msg": {
+    "origin": "Tong.Bot Rust ordered mixed message batches",
+    "returns": "返回最后一个实际消息 ID；混合文件按原始段落顺序分批发送，连续普通段合成一批，每个文件单独发送，message_ids 按发送顺序列出。中途失败保留 completed_message_ids、failed_batch 和 batch_delivery=partially-accepted；结果未知不得盲目重试。临时会话文件仍缺协议；bus102/104 文件均独立发布，可与相邻普通段有序组合。 上传准备失败用 delivery=not-sent、upload_delivery 和 uploaded_resources 区分上传状态；消息阶段超时保留 completed_message_ids。 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 批次失败始终返回从0开始的 failed_batch；每个成功批次必须有非零32位真实 message_id，否则 MESSAGE_RECEIPT_ID_MISSING 且 delivery=server-accepted，不返回含null的伪成功列表。 纯node数组路由到对应合并转发；node与非空普通段混合明确拒绝，message/messages冲突拒绝。reply支持显式seq/qq/time及可选message预览；无seq时仍按当前owner本地id严格核对会话。  ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。 普通批次及每个转发节点共享最多4个image/record/video预算，完整批次参数在上传前校验；video cover/thumb双填须一致。上传中取消为delivery=not-sent、upload_delivery=unknown，保留此前上传回执。群文件发布ACK后等待消息ID超时仍保留published=true和file_id。",
+    "returnsSchemaProperties": {
+      "message_ids": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "description": "混合文件发送的实际消息 ID，按执行顺序；纯普通消息可省略"
+      },
+      "delivery": {
+        "type": "string"
+      }
+    }
+  },
+  "send_group_msg": {
+    "origin": "Tong.Bot Rust ordered mixed message batches",
+    "returns": "返回最后一个实际消息 ID；混合文件按原始段落顺序分批发送，连续普通段合成一批，每个文件单独发送，message_ids 按发送顺序列出。中途失败保留 completed_message_ids、failed_batch 和 batch_delivery=partially-accepted；结果未知不得盲目重试。临时会话文件仍缺协议；bus102/104 文件均独立发布，可与相邻普通段有序组合。 上传准备失败用 delivery=not-sent、upload_delivery 和 uploaded_resources 区分上传状态；消息阶段超时保留 completed_message_ids。 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 批次失败始终返回从0开始的 failed_batch；每个成功批次必须有非零32位真实 message_id，否则 MESSAGE_RECEIPT_ID_MISSING 且 delivery=server-accepted，不返回含null的伪成功列表。 纯node数组路由到对应合并转发；node与非空普通段混合明确拒绝，message/messages冲突拒绝。reply支持显式seq/qq/time及可选message预览；无seq时仍按当前owner本地id严格核对会话。 普通批次及每个转发节点共享最多4个image/record/video预算，完整批次参数在上传前校验；video cover/thumb双填须一致。上传中取消为delivery=not-sent、upload_delivery=unknown，保留此前上传回执。群文件发布ACK后等待消息ID超时仍保留published=true和file_id。",
+    "returnsSchemaProperties": {
+      "message_ids": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "description": "混合文件发送的实际消息 ID，按执行顺序；纯普通消息可省略"
+      },
+      "delivery": {
+        "type": "string"
+      }
+    }
+  },
+  "send_private_msg": {
+    "origin": "Tong.Bot Rust ordered mixed message batches",
+    "returns": "返回最后一个实际消息 ID；混合文件按原始段落顺序分批发送，连续普通段合成一批，每个文件单独发送，message_ids 按发送顺序列出。中途失败保留 completed_message_ids、failed_batch 和 batch_delivery=partially-accepted；结果未知不得盲目重试。临时会话文件仍缺协议；bus102/104 文件均独立发布，可与相邻普通段有序组合。 上传准备失败用 delivery=not-sent、upload_delivery 和 uploaded_resources 区分上传状态；消息阶段超时保留 completed_message_ids。 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 批次失败始终返回从0开始的 failed_batch；每个成功批次必须有非零32位真实 message_id，否则 MESSAGE_RECEIPT_ID_MISSING 且 delivery=server-accepted，不返回含null的伪成功列表。 纯node数组路由到对应合并转发；node与非空普通段混合明确拒绝，message/messages冲突拒绝。reply支持显式seq/qq/time及可选message预览；无seq时仍按当前owner本地id严格核对会话。  ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。 普通批次及每个转发节点共享最多4个image/record/video预算，完整批次参数在上传前校验；video cover/thumb双填须一致。上传中取消为delivery=not-sent、upload_delivery=unknown，保留此前上传回执。群文件发布ACK后等待消息ID超时仍保留published=true和file_id。",
+    "returnsSchemaProperties": {
+      "message_ids": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "description": "混合文件发送的实际消息 ID，按执行顺序；纯普通消息可省略"
+      },
+      "delivery": {
+        "type": "string"
+      }
+    }
+  },
+  "get_group_info": {
+    "origin": "Tong.Bot Rust OIDB 0x88d/0 verified optional fields",
+    "returnsSchema": {
+      "properties": {
+        "add_type": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "answer": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "group_all_shut": {
+          "description": "是否开启全员禁言（-1 开启，0 关闭）",
+          "enum": [
+            -1,
+            0
+          ],
+          "type": "integer"
+        },
+        "group_create_time": {
+          "description": "建群时间戳（秒）",
+          "type": "integer"
+        },
+        "group_description": {
+          "description": "群简介（公告不算；未加入的群为空）",
+          "type": "string"
+        },
+        "group_flag_ext4": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "group_id": {
+          "description": "群号",
+          "type": "integer"
+        },
+        "group_level": {
+          "description": "群等级",
+          "type": "integer"
+        },
+        "group_memo": {
+          "description": "群简介 / 公告预览",
+          "type": "string"
+        },
+        "group_name": {
+          "description": "群名",
+          "type": "string"
+        },
+        "group_remark": {
+          "description": "当前账号设置的群备注",
+          "type": "string"
+        },
+        "last_message_time": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_sequence": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_admin_count": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_member_count": {
+          "description": "成员上限",
+          "type": "integer"
+        },
+        "member_count": {
+          "description": "当前成员数",
+          "type": "integer"
+        },
+        "no_code_finger_open": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "no_finger_open": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_uid": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "privilege_flag": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "shut_up_timestamp": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "true表示仅本地消息观测，不证明当前群成员关系"
+        },
+        "source": {
+          "type": "string",
+          "description": "离线观测为local_message"
+        },
+        "group_list_available": {
+          "type": "boolean",
+          "description": "在线详情响应中标识补充群列表是否可用；false不否定独立取得的详情。"
+        },
+        "group_list_error": {
+          "type": "string",
+          "description": "补充群列表失败的稳定错误码；读取超过10秒为GROUP_LIST_TIMEOUT，缺失字段不填假值。"
+        }
+      },
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "partial": {
+                "const": true
+              }
+            },
+            "required": [
+              "partial"
+            ]
+          },
+          "then": {
+            "required": [
+              "group_id",
+              "partial",
+              "source"
+            ]
+          },
+          "else": {
+            "required": [
+              "group_id",
+              "group_name",
+              "member_count",
+              "max_member_count"
+            ]
+          }
+        }
+      ]
+    },
+    "returns": "群列表基础字段与详情合并；服务端实际返回的详情字段优先。无可靠值的扩展字段省略；非成员缺少群名/人数/上限时返回 GROUP_DETAIL_FIELDS_UNAVAILABLE，不构造空群资料。 no_cache=false且离线时兼容本地观测，source=local_message/partial=true；不要求或伪造仅在线可知的字段。 详情与群列表独立读取；补充列表限时10秒，失败或超时不阻断字段完整的详情。返回group_list_available及可选group_list_error；详情本身失败仍返回错误，字段不全错误的data.detail保留实际字段。 详情的group_id必须匹配目标；等待补充群列表期间外层取消/超时保留已确认data.detail，read_stage=group_list_enrichment。 群详情同时校验外层公开GroupCode及详情字段21内部GroupUin，各自使用正确命名空间；身份缺失或冲突明确失败。"
+  },
+  "get_group_info_ex": {
+    "origin": "Tong.Bot Rust OIDB 0x88d/0 verified optional fields",
+    "returnsSchema": {
+      "properties": {
+        "add_type": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "answer": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "group_all_shut": {
+          "description": "是否开启全员禁言（-1 开启，0 关闭）",
+          "enum": [
+            -1,
+            0
+          ],
+          "type": "integer"
+        },
+        "group_create_time": {
+          "description": "建群时间戳（秒）",
+          "type": "integer"
+        },
+        "group_description": {
+          "description": "群简介（公告不算；未加入的群为空）",
+          "type": "string"
+        },
+        "group_flag_ext4": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "group_id": {
+          "description": "群号",
+          "type": "integer"
+        },
+        "group_level": {
+          "description": "群等级",
+          "type": "integer"
+        },
+        "group_memo": {
+          "description": "群简介 / 公告预览",
+          "type": "string"
+        },
+        "group_name": {
+          "description": "群名",
+          "type": "string"
+        },
+        "group_remark": {
+          "description": "当前账号设置的群备注",
+          "type": "string"
+        },
+        "last_message_time": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_sequence": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_admin_count": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_member_count": {
+          "description": "成员上限",
+          "type": "integer"
+        },
+        "member_count": {
+          "description": "当前成员数",
+          "type": "integer"
+        },
+        "no_code_finger_open": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "no_finger_open": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_uid": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "privilege_flag": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "shut_up_timestamp": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "true表示仅本地消息观测，不证明当前群成员关系"
+        },
+        "source": {
+          "type": "string",
+          "description": "离线观测为local_message"
+        },
+        "group_list_available": {
+          "type": "boolean",
+          "description": "在线详情响应中标识补充群列表是否可用；false不否定独立取得的详情。"
+        },
+        "group_list_error": {
+          "type": "string",
+          "description": "补充群列表失败的稳定错误码；读取超过10秒为GROUP_LIST_TIMEOUT，缺失字段不填假值。"
+        }
+      },
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "partial": {
+                "const": true
+              }
+            },
+            "required": [
+              "partial"
+            ]
+          },
+          "then": {
+            "required": [
+              "group_id",
+              "partial",
+              "source"
+            ]
+          },
+          "else": {
+            "required": [
+              "group_id",
+              "group_name",
+              "member_count",
+              "max_member_count"
+            ]
+          }
+        }
+      ]
+    },
+    "returns": "群列表基础字段与详情合并；服务端实际返回的详情字段优先。无可靠值的扩展字段省略；非成员缺少群名/人数/上限时返回 GROUP_DETAIL_FIELDS_UNAVAILABLE，不构造空群资料。 no_cache=false且离线时兼容本地观测，source=local_message/partial=true；不要求或伪造仅在线可知的字段。 详情与群列表独立读取；补充列表限时10秒，失败或超时不阻断字段完整的详情。返回group_list_available及可选group_list_error；详情本身失败仍返回错误，字段不全错误的data.detail保留实际字段。 详情的group_id必须匹配目标；等待补充群列表期间外层取消/超时保留已确认data.detail，read_stage=group_list_enrichment。 群详情同时校验外层公开GroupCode及详情字段21内部GroupUin，各自使用正确命名空间；身份缺失或冲突明确失败。"
+  },
+  "get_group_detail_info": {
+    "origin": "Tong.Bot Rust OIDB 0x88d/0 verified optional fields",
+    "returnsSchema": {
+      "properties": {
+        "add_type": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "answer": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "group_all_shut": {
+          "description": "是否开启全员禁言（-1 开启，0 关闭）",
+          "enum": [
+            -1,
+            0
+          ],
+          "type": "integer"
+        },
+        "group_create_time": {
+          "description": "建群时间戳（秒）",
+          "type": "integer"
+        },
+        "group_description": {
+          "description": "群简介（公告不算；未加入的群为空）",
+          "type": "string"
+        },
+        "group_flag_ext4": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "group_id": {
+          "description": "群号",
+          "type": "integer"
+        },
+        "group_level": {
+          "description": "群等级",
+          "type": "integer"
+        },
+        "group_memo": {
+          "description": "群简介 / 公告预览",
+          "type": "string"
+        },
+        "group_name": {
+          "description": "群名",
+          "type": "string"
+        },
+        "group_remark": {
+          "description": "当前账号设置的群备注",
+          "type": "string"
+        },
+        "last_message_time": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_sequence": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_admin_count": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_member_count": {
+          "description": "成员上限",
+          "type": "integer"
+        },
+        "member_count": {
+          "description": "当前成员数",
+          "type": "integer"
+        },
+        "no_code_finger_open": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "no_finger_open": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_uid": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "privilege_flag": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "description": "服务端提供时返回",
+          "type": "string"
+        },
+        "shut_up_timestamp": {
+          "description": "服务端提供时返回的原始协议值，不推测缺失权限",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "true表示仅本地消息观测，不证明当前群成员关系"
+        },
+        "source": {
+          "type": "string",
+          "description": "离线观测为local_message"
+        },
+        "group_list_available": {
+          "type": "boolean",
+          "description": "在线详情响应中标识补充群列表是否可用；false不否定独立取得的详情。"
+        },
+        "group_list_error": {
+          "type": "string",
+          "description": "补充群列表失败的稳定错误码；读取超过10秒为GROUP_LIST_TIMEOUT，缺失字段不填假值。"
+        }
+      },
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "partial": {
+                "const": true
+              }
+            },
+            "required": [
+              "partial"
+            ]
+          },
+          "then": {
+            "required": [
+              "group_id",
+              "partial",
+              "source"
+            ]
+          },
+          "else": {
+            "required": [
+              "group_id",
+              "group_name",
+              "member_count",
+              "max_member_count"
+            ]
+          }
+        }
+      ]
+    },
+    "returns": "群列表基础字段与详情合并；服务端实际返回的详情字段优先。无可靠值的扩展字段省略；非成员缺少群名/人数/上限时返回 GROUP_DETAIL_FIELDS_UNAVAILABLE，不构造空群资料。 no_cache=false且离线时兼容本地观测，source=local_message/partial=true；不要求或伪造仅在线可知的字段。 详情与群列表独立读取；补充列表限时10秒，失败或超时不阻断字段完整的详情。返回group_list_available及可选group_list_error；详情本身失败仍返回错误，字段不全错误的data.detail保留实际字段。 详情的group_id必须匹配目标；等待补充群列表期间外层取消/超时保留已确认data.detail，read_stage=group_list_enrichment。 群详情同时校验外层公开GroupCode及详情字段21内部GroupUin，各自使用正确命名空间；身份缺失或冲突明确失败。"
+  },
+  "get_profile_like": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "returnsSchema": {
+      "properties": {
+        "favoriteInfo": {
+          "description": "收藏统计",
+          "properties": {
+            "last_time": {
+              "description": "最近收藏时间戳",
+              "type": "integer"
+            },
+            "today_count": {
+              "description": "今日收藏数",
+              "type": "integer"
+            },
+            "total_count": {
+              "description": "收藏总数",
+              "type": "integer"
+            },
+            "userInfos": {
+              "description": "收藏用户列表",
+              "items": {
+                "properties": {
+                  "age": {
+                    "description": "年龄",
+                    "type": "integer"
+                  },
+                  "bAvailableCnt": {
+                    "description": "可用次数",
+                    "type": "integer"
+                  },
+                  "bTodayVotedCnt": {
+                    "description": "今日已点赞次数",
+                    "type": "integer"
+                  },
+                  "count": {
+                    "description": "互动次数",
+                    "type": "integer"
+                  },
+                  "customId": {
+                    "description": "自定义标识",
+                    "type": "integer"
+                  },
+                  "gender": {
+                    "description": "性别",
+                    "type": "integer"
+                  },
+                  "giftCount": {
+                    "description": "礼物数量",
+                    "type": "integer"
+                  },
+                  "isFriend": {
+                    "description": "是否为好友",
+                    "type": "boolean"
+                  },
+                  "isSvip": {
+                    "description": "是否为超级会员",
+                    "type": "boolean"
+                  },
+                  "isvip": {
+                    "description": "是否为会员",
+                    "type": "boolean"
+                  },
+                  "lastCharged": {
+                    "description": "最近充能时间",
+                    "type": "integer"
+                  },
+                  "latestTime": {
+                    "description": "最近互动时间戳",
+                    "type": "integer"
+                  },
+                  "nick": {
+                    "description": "昵称",
+                    "type": "string"
+                  },
+                  "src": {
+                    "description": "来源类型",
+                    "type": "integer"
+                  },
+                  "uid": {
+                    "type": "string"
+                  },
+                  "uin": {
+                    "description": "用户 QQ 号；资料中没有有效号码时为 0",
+                    "type": "integer"
+                  },
+                  "uin_resolved": {
+                    "type": "boolean"
+                  },
+                  "uin_resolution_error": {
+                    "type": "string",
+                    "description": "UID解析失败或15秒补全预算耗尽的稳定错误码"
+                  }
+                },
+                "required": [
+                  "uid",
+                  "uin",
+                  "uin_resolved",
+                  "nick"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "available": {
+              "type": "boolean",
+              "description": "远端是否实际提供该分组"
+            },
+            "start": {
+              "type": "integer"
+            },
+            "requested_count": {
+              "type": "integer"
+            },
+            "has_more": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "非零查询的短页为 false；满页、未查询或未提供分组为 null，不从点赞总次数推断人数"
+            },
+            "next_start": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "满页可用下一起点；需调用方显式查询确认"
+            }
+          },
+          "type": "object",
+          "required": [
+            "available",
+            "userInfos",
+            "start",
+            "requested_count",
+            "has_more",
+            "next_start"
+          ]
+        },
+        "time": {
+          "description": "最近点赞时间戳",
+          "type": "integer"
+        },
+        "uid": {
+          "description": "用户 uid",
+          "type": "string"
+        },
+        "voteInfo": {
+          "description": "点赞统计",
+          "properties": {
+            "last_visit_time": {
+              "description": "最近访问时间戳",
+              "type": "integer"
+            },
+            "new_count": {
+              "description": "新增点赞数",
+              "type": "integer"
+            },
+            "new_nearby_count": {
+              "description": "附近的人新增点赞数",
+              "type": "integer"
+            },
+            "total_count": {
+              "description": "点赞总数",
+              "type": "integer"
+            },
+            "userInfos": {
+              "description": "点赞用户列表",
+              "items": {
+                "properties": {
+                  "age": {
+                    "description": "年龄",
+                    "type": "integer"
+                  },
+                  "bAvailableCnt": {
+                    "description": "可用次数",
+                    "type": "integer"
+                  },
+                  "bTodayVotedCnt": {
+                    "description": "今日已点赞次数",
+                    "type": "integer"
+                  },
+                  "count": {
+                    "description": "互动次数",
+                    "type": "integer"
+                  },
+                  "customId": {
+                    "description": "自定义标识",
+                    "type": "integer"
+                  },
+                  "gender": {
+                    "description": "性别",
+                    "type": "integer"
+                  },
+                  "giftCount": {
+                    "description": "礼物数量",
+                    "type": "integer"
+                  },
+                  "isFriend": {
+                    "description": "是否为好友",
+                    "type": "boolean"
+                  },
+                  "isSvip": {
+                    "description": "是否为超级会员",
+                    "type": "boolean"
+                  },
+                  "isvip": {
+                    "description": "是否为会员",
+                    "type": "boolean"
+                  },
+                  "lastCharged": {
+                    "description": "最近充能时间",
+                    "type": "integer"
+                  },
+                  "latestTime": {
+                    "description": "最近互动时间戳",
+                    "type": "integer"
+                  },
+                  "nick": {
+                    "description": "昵称",
+                    "type": "string"
+                  },
+                  "src": {
+                    "description": "来源类型",
+                    "type": "integer"
+                  },
+                  "uid": {
+                    "type": "string"
+                  },
+                  "uin": {
+                    "description": "用户 QQ 号；资料中没有有效号码时为 0",
+                    "type": "integer"
+                  },
+                  "uin_resolved": {
+                    "type": "boolean"
+                  },
+                  "uin_resolution_error": {
+                    "type": "string",
+                    "description": "UID解析失败或15秒补全预算耗尽的稳定错误码"
+                  }
+                },
+                "required": [
+                  "uid",
+                  "uin",
+                  "uin_resolved",
+                  "nick"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "available": {
+              "type": "boolean",
+              "description": "远端是否实际提供该分组"
+            },
+            "start": {
+              "type": "integer"
+            },
+            "requested_count": {
+              "type": "integer"
+            },
+            "has_more": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "description": "非零查询的短页为 false；满页、未查询或未提供分组为 null，不从点赞总次数推断人数"
+            },
+            "next_start": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "满页可用下一起点；需调用方显式查询确认"
+            }
+          },
+          "type": "object",
+          "required": [
+            "available",
+            "userInfos",
+            "start",
+            "requested_count",
+            "has_more",
+            "next_start"
+          ]
+        }
+      },
+      "required": [
+        "uid",
+        "time",
+        "favoriteInfo",
+        "voteInfo"
+      ],
+      "type": "object"
+    },
+    "returns": "favoriteInfo 为远端收藏用户快照，按 start/count 本地切片；voteInfo 先读取头页及字段101终点，完整头页本地切片，否则请求目标页并核对重叠、游标及首屏重置。字段101=-1为终点，不把点赞总数当用户总数。每组 count≤100、start+count≤uint32；count=0返回空用户列表而不接受远端默认10条。available/next_start/has_more区分不可用、可继续与终点。UID按唯一值并发4补全，总预算15秒；未解析保留uid、uin=0、uin_resolved=false及错误。后页失败/取消保留收藏页与目标续取起点；UID补全失败/取消保留两个已校验分组及完成身份，partial=true。",
+    "params": [
+      {
+        "name": "start",
+        "type": "integer",
+        "required": false,
+        "description": "起点；start+count 不超过 uint32",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "default": 0
+      },
+      {
+        "name": "count",
+        "type": "integer",
+        "required": false,
+        "description": "每个分组最多100人，0仅读统计",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "default": 10
+      }
+    ]
+  },
+  "fetch_emoji_like": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "params": [
+      {
+        "name": "cookie",
+        "type": "string",
+        "required": false,
+        "description": "原样回传服务端续取位置；绑定账号、群、消息序号和表情代码。兼容旧0–1000数字偏移。",
+        "schema": {
+          "type": "string"
+        },
+        "default": ""
+      }
+    ],
+    "returnsSchema": {
+      "properties": {
+        "cookie": {
+          "description": "下一页游标（末页为空串）",
+          "type": "string"
+        },
+        "emojiLikesList": {
+          "description": "回应用户列表",
+          "items": {
+            "properties": {
+              "headUrl": {
+                "description": "服务端实际返回的头像URL；未提供时为空串",
+                "type": "string"
+              },
+              "nickName": {
+                "description": "服务端实际返回的昵称；未提供时为空串",
+                "type": "string"
+              },
+              "tinyId": {
+                "description": "用户 QQ 号（字符串）",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tinyId",
+              "nickName",
+              "headUrl"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "errMsg": {
+          "description": "错误信息（恒空串）",
+          "type": "string"
+        },
+        "isFirstPage": {
+          "description": "是否首页",
+          "type": "boolean"
+        },
+        "isLastPage": {
+          "description": "是否末页",
+          "type": "boolean"
+        },
+        "result": {
+          "description": "结果码（恒 0）",
+          "type": "integer"
+        },
+        "queried": {
+          "type": "boolean",
+          "description": "count=0 时 false，不访问网络；isLastPage=false 不表示已确认有下一页"
+        }
+      },
+      "required": [
+        "result",
+        "errMsg",
+        "emojiLikesList",
+        "cookie",
+        "isLastPage",
+        "isFirstPage"
+      ],
+      "type": "object"
+    },
+    "returns": "每次最多1000人、20个远端页；直接使用服务端游标续取，整个列表不再受1000人上限限制。fetch_emoji_like 返回一页；get_emoji_likes 达到预算时返回 REACTION_PAGE_LIMIT，data 保留用户与 next_cursor。重复用户、循环游标、超量页和非法结束标记明确失败。 后续页传输、解析、重复用户、停滞游标或全动作超时同样保留已校验用户及首个未完成页的next_cursor，顶层emoji_id标识代码；首请求失败仍返回可回传的起点/旧数字偏移。错误页不返回部分行、不推进游标、不自动重试。"
+  },
+  "get_emoji_likes": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "params": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "原样回传服务端续取位置；绑定账号、群、消息序号和表情代码。兼容旧0–1000数字偏移。",
+        "schema": {
+          "type": "string"
+        },
+        "default": ""
+      }
+    ],
+    "returnsSchema": {
+      "properties": {
+        "emoji_like_list": {
+          "description": "回应用户列表",
+          "items": {
+            "properties": {
+              "nick_name": {
+                "description": "昵称（当前实现恒为空串）",
+                "type": "string"
+              },
+              "user_id": {
+                "description": "用户 QQ 号（字符串）",
+                "type": "string"
+              }
+            },
+            "required": [
+              "user_id",
+              "nick_name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": "string"
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "emoji_like_list"
+      ],
+      "type": "object"
+    },
+    "returns": "每次最多1000人、20个远端页；直接使用服务端游标续取，整个列表不再受1000人上限限制。fetch_emoji_like 返回一页；get_emoji_likes 达到预算时返回 REACTION_PAGE_LIMIT，data 保留用户与 next_cursor。重复用户、循环游标、超量页和非法结束标记明确失败。 后续页传输、解析、重复用户、停滞游标或全动作超时同样保留已校验用户及首个未完成页的next_cursor，顶层emoji_id标识代码；首请求失败仍返回可回传的起点/旧数字偏移。错误页不返回部分行、不推进游标、不自动重试。"
+  },
+  "set_group_add_request": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "returns": "服务端确认后返回 null；按规范请求身份保存一次性操作状态。未知结果或取消后返回 OPERATION_RESULT_UNKNOWN，已接受返回 OPERATION_ALREADY_ACCEPTED；当前调用 delivery=not-sent，previous_delivery 表示前次状态。只有明确 not-sent/server-rejected 会释放记录，进程重启不重放。 审批前完整核对普通/过滤收件箱及本账号邀请卡片；同一身份的卡片与远端记录合并，其他匹配产生 GROUP_REQUEST_AMBIGUOUS，不发送审批。每次查找最多100页/60秒；未完成时 delivery=not-sent、read_stage=approval_lookup、resolution_cursor 可续取，已验证候选在服务端内存保留。并发续取返回 REQUEST_RESOLUTION_BUSY；scope 不符拒绝；最多128个待续查找，每个最多10000个游标。超时只读查找可显式续取，真正审批结果未知仍禁止自动重放。 合成实际写入路径覆盖成功、拒绝、错误命令、传输失败和取消；OIDB允许省略默认零结果字段，非零明确拒绝。写入入口清除只读续取状态，写后超时为unknown；本次未执行真实QQ写操作。",
+    "params": [
+      {
+        "name": "resolution_cursor",
+        "type": "string",
+        "required": false,
+        "description": "审批查找遇到预算、失败或取消后原样回传的服务端续取凭据；绑定账号、连接代次、flag、sub_type、approve、reason。5分钟未续取失效，进程退出失效；不接受客户端提供交易数据或跳页位置。",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    ]
+  },
+  "recall_poke": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "returns": "服务端确认后返回 null；按当前owner戳一戳身份保存一次性操作状态。未知结果或取消后返回 OPERATION_RESULT_UNKNOWN，已接受返回 OPERATION_ALREADY_ACCEPTED；当前调用 delivery=not-sent，previous_delivery 表示前次状态。只有明确 not-sent/server-rejected 会释放记录，进程重启不重放。 合成实际写入路径覆盖成功、拒绝、错误命令、传输失败和取消；OIDB允许省略默认零结果字段，非零明确拒绝。写入入口清除只读续取状态，写后超时为unknown；本次未执行真实QQ写操作。"
+  },
+  ".handle_quick_operation": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "returns": "成功返回 null。未知选项、无 approve 的非空备注/原因、错误请求类型和匿名踢人明确失败；匿名回复不@数字身份，匿名禁言使用索引中的flag预检后路由到set_group_anonymous_ban。部分成功保留 completed_operations 与 completed_results（含真实消息回执）；280秒预算超时不重放，保留已完成结果。 全动作外层超时保留本次调用已确认的 uploaded_resources/completed_message_ids/completed_results；未知进行中阶段不重放。 群请求 operation 可携带 resolution_cursor 续取审批查找；需要同一 context、approve/reason，与规范审批合同一致。消息批量操作严格按 reply/delete/kick/ban 顺序执行，失败保留 completed_operations、completed_results、failed_action；查找阶段超时为 not-sent，真实操作超时为 unknown，后续操作不执行。  ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。"
+  },
+  "comment_qzone": {
+    "origin": "Tong.Bot Rust local implementation contract",
+    "returnsSchemaProperties": {
+      "comment_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "远端确认的新评论/回复ID；缺失则结果未知，不返回空成功"
+      }
+    },
+    "returns": " 多图上传保序；后图失败/取消保留已完成上传回执，评论尚未开始时 delivery=not-sent，upload_delivery 单独报告上传结果；楼中楼图片仍待协议补齐。 按参考有效合同支持图文；楼中楼回复为文字。真实权限拒绝/传输失败/取消均传播，上传完成结果保留；写入结果未知不重试。合成本地HTTP覆盖实际表单和真实回执，不等于真实QQ写测试。"
+  },
+  "get_login_info": {
+    "origin": "Tong.Bot Rust authenticated owner/profile fallback",
+    "returns": "在线账号优先采用登录票据昵称；票据没有昵称时强制刷新本人资料并核对 user_id。离线为 ACCOUNT_OFFLINE，身份不符为 PROFILE_OWNER_MISMATCH，缺昵称为 LOGIN_NICKNAME_UNAVAILABLE。没有生成昵称或空成功。"
+  },
+  "get_stranger_info": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": "用户资料，含账号标识、等级别名和可用的注册时间、生日、会员、标签与登录天数。资料字段由 QQ 按隐私和服务状态返回；登录天数通过单独服务读取，离线时省略，未返回目标账号记录时明确失败。 收到身份匹配的资料后，独立登录天数服务失败或取消时返回 failed，data 保留已取得资料，partial=true、read_stage=login_days；没有凭空填入 login_days=0。真实零天与不可用相区分。"
+  },
+  "upload_group_file": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": "{ file_id: string } 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。"
+  },
+  "upload_private_file": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": "{ file_id: string } 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。"
+  },
+  "forward_friend_single_msg": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": " 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 跨会话引用保留源QQ序号、发送者、时间和预览，不将源本地id当目标会话id。合并卡片读取完整树并为目的地递归重上传；准备中失败/取消delivery=not-sent且保留已完成资源，真正消息发送开始后结果未知不自动重试。 ICQQ 1.13.1新证据：临时会话合并转发按收件人UID上传，卡片发送保持来源group_id；递归节点的普通媒体保留临时上传上下文。临时文件发布及含文件节点的临时转发仍明确拒绝，不改走好友路由。 原消息媒体刷新属于发送前准备，取消不会误报聊天写入结果未知；嵌套引用完整保留并检测循环。"
+  },
+  "forward_group_single_msg": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": " 普通失败与全动作超时均合并已确认上传回执；uploaded_resource_stages=[{id,stage}] 记录 bytes（文件字节）、main（视频主体）或 complete（资源完成）。uploaded_resources 只含已完成资源；上传成功不代表消息已发送，upload_batch_delivery 与 batch_delivery 分别描述。 跨会话引用保留源QQ序号、发送者、时间和预览，不将源本地id当目标会话id。合并卡片读取完整树并为目的地递归重上传；准备中失败/取消delivery=not-sent且保留已完成资源，真正消息发送开始后结果未知不自动重试。 原消息媒体刷新属于发送前准备，取消不会误报聊天写入结果未知；嵌套引用完整保留并检测循环。"
+  },
+  "send_qzone_msg": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": " 图文发布成功返回 {tid,time}，time 必须来自服务端非零时间。已确认 tid 而缺时间时返回 QZONE_PUBLISH_TIME_MISSING、delivery=server-accepted，data.tid 保留，不填0、不重发。多图上传保序；后图失败/取消保留 uploaded_resources 和 uploaded_resource_stages，发布尚未开始时 delivery=not-sent，上传阶段单独报告 upload_delivery。 按参考有效合同支持图文；楼中楼回复为文字。真实权限拒绝/传输失败/取消均传播，上传完成结果保留；写入结果未知不重试。合成本地HTTP覆盖实际表单和真实回执，不等于真实QQ写测试。"
+  },
+  "get_qzone_feeds": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": "好友动态、可提取的正文与图片、统计值及下一页游标；未知内容或统计为 null，HTML 保留。 跳页期间的后续请求失败/取消/非法页面保留最后一个完整已读页面和首个未完成位置：data.feeds、data.page_num、data.target_page、data.partial=true、next_cursor、read_stage=feed_pagination。首个请求失败也有第1页续取游标；12页预算用 QZONE_FEED_CONTINUE 返回相同结构。无效游标、超量页面或HTML解析失败不消耗页位置。 跳页失败还通过 data.completed_pages=[{page_num,feeds}] 保存本次全部完整已读页；data.feeds 保持最后完整页兼容形式。 远端忽略count而返回大页时，使用页指纹和偏移续取未消费后缀，最多1000条远端页面；页内容变化报QZONE_FEED_PAGE_CHANGED，保留原游标。跨相邻远端页重叠去重；页内重复或整页重复且未终止明确失败，不静默丢失未消费项。游标内附加状态不发给QQ。"
+  },
+  "fetch_ptt_text": {
+    "origin": "Tong.Bot Rust runtime completion contract",
+    "returns": "{ text }：语音识别出的文本。 同步完整结果在收到后直接返回，不因随后断线丢失；异步回调必须同时匹配本次随机nonce、原始资源UUID、发送者和接收者。回调缺口/连接切换/20秒无结果明确失败；请求只发送一次，超时及取消不自动重发。 protobuf省略errCode按零处理，但必须有匹配场景结果信封；无文本仍等待匹配回调，绝不返回空成功。"
+  },
+  "set_qzone_msg_right": {
+    "origin": "用户明确接受仅图文权限修改；其余富媒体写入前拒绝",
+    "summary": "修改本人图文说说的查看权限，完整保留原文和图片；其他富媒体明确拒绝。",
+    "returns": "{ugc_right}：通过明确成功回执返回已请求的权限；服务端提供回显时必须一致。准备读取失败/取消为delivery=not-sent；写入后超时或缺回执为unknown，不自动重试；矛盾回显为QZONE_RIGHT_MISMATCH并保留实际值和server-accepted。图文外richtype在写入前报QZONE_UPDATE_RICHTYPE_UNSUPPORTED（用户已接受）。"
+  }
+}

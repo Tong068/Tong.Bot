@@ -1,55 +1,67 @@
-# Linux x64 与 Docker
+# Linux 与 Docker 部署
 
-生产网页由 ASP.NET Core 提供；部署时不启动 Vite 或前端 Node 服务。构建需要联网获取 NuGet/NPM 依赖，运行仅需要 ASP.NET Core 10 与独立 Tong.sign。
+生产路径使用 Rust `tong-server`、独立外部签名 API和 React 静态页面。Node.js 只参与网页构建。容器构建过程分为 React、Rust 和精简 Debian runtime 三个阶段。Cargo workspace 位于仓库根目录，后端源码位于 `crates/`；下述命令均在仓库根目录执行。
 
 ## Docker Compose
 
-将 `.env.example` 复制为私有 `.env`，填写独立管理员、sign 和 OneBot 凭据；不要提交。首次管理员密码至少 12 个字符，OneBot token 至少 16 字符。先部署支持目标 profile 的 Tong.sign，客户端 sign URL 以 `/api/` 结尾。
+直接启动 Compose，打开 `/admin/` 完成管理员创建和签名 API 配置，不需要 `.env`。使用 HTTPS 反向代理时，可通过 `.env` 设置固定 `TONG_BOT_ADMIN_ORIGIN`。首次密码至少 12 个字符，管理员哈希与签名配置写入数据卷。
 
 ```sh
-chmod 600 .env
 docker compose build
 docker compose up -d
 ```
 
-Compose 仅绑定宿主 loopback。远程访问使用自有 HTTPS 反向代理，将 `TONG_BOT_ADMIN_ORIGIN` 设置为完整公网 Origin，不带路径和末尾斜杠。代理支持 WebSocket 升级及 SSE 禁缓存；不要记录 Cookie、Authorization、查询 access_token 或请求正文。不信任未经明确配置的转发头。
+Compose 将管理页绑定到宿主 loopback，并预映射 OneBot HTTP/正向 WS 的 3001/3002 端口。远程访问使用自有 HTTPS 反向代理，将 `TONG_BOT_ADMIN_ORIGIN` 设置为浏览器访问的完整公网 Origin，不带路径和末尾斜杠。代理需支持 WebSocket 升级及 SSE 禁缓存；不要记录 Cookie、Authorization、查询令牌或请求正文。
 
-OneBot 新连接在网页配置，无需设置全局 `TONG_BOT_ONEBOT_TOKEN`。Compose 另预映射 3001/3002；容器内新增监听节点应使用 `0.0.0.0` 及对应端口。其他端口须显式增加宿主映射，反向 WS / HTTP 上报不需要入站映射。详见 [网页配置说明](onebot-web-config.md)。
+OneBot 连接通过管理页面创建和维护。容器内监听地址应设为 `0.0.0.0`，且宿主端口需在 Compose 中显式映射。反向 WS 和 HTTP 上报为出站连接，无需额外入站映射。详见[网页连接配置](onebot-web-config.md)。
 
-镜像以非 root .NET app 用户运行，只读根文件系统；实例、管理员哈希在 `/data` 持久卷。确保卷归属于容器 app 用户（.NET 镜像 `APP_UID`），必要时由管理员在首次启动前设定卷权限。不要将真实参考项目配置、账号或 session 挂进容器。
+镜像以 UID 10001 的非 root 用户运行，只读根文件系统；账号、管理员哈希与连接配置写入 `/data` 持久卷。新卷由镜像预设为该用户可写的 0700 目录。备份卷前停止服务并使用加密备份工具；QQ 登录票据属于敏感数据。
 
-Dockerfile 使用已核对存在的 `sdk:10.0-noble` 和 `aspnet:10.0-noble`，预建归属 app 用户的 0700 `/data`，让新命名卷继承可写权限；既有卷仍由管理员确认归属。.NET 10 的 Linux 基础发行版标签见 [官方选择指南](https://github.com/dotnet/dotnet-docker/blob/main/samples/selecting-tags.md)。本机没有 Docker 引擎，镜像构建/Compose 运行尚未实测。
+在网页“系统设置 → 签名服务”填写 Tong.sign API 地址及密钥。URL 使用服务根地址，旧式 `/api/` 后缀会归一化。签名暂不可用不会阻止管理台启动；容器内的 loopback 指向容器自身，请使用容器可访问的签名地址。保存前可以独立测试，测试不会落盘。修改配置要求所有账号停止。
 
-## 直接发布
+## 直接构建和运行
 
 ```sh
 npm ci --prefix web --ignore-scripts
 npm run build --prefix web
-dotnet publish src/Tong.Bot/Tong.Bot.csproj -c Release -r linux-x64 --self-contained false -p:IsAotCompatible=false -o artifacts/linux-x64
+cargo build --locked --release -p tong-server
 ```
 
-在发布目录设置私有环境后运行 `dotnet Tong.Bot.dll`。默认管理 Origin 为 `http://127.0.0.1:8080`，监听由 `ASPNETCORE_URLS` 控制。默认数据目录是当前工作目录下的 `data`；生产建议设置 `TONG_BOT_DATA` 为专用绝对目录。
+Linux 发布二进制位于 `target/release/tong-server`。将 `web/dist` 与二进制一起部署，并设置 `TONG_BOT_WEB_DIR` 指向静态目录。运行时至少需要 Linux、glibc 和可验证 TLS 证书的 CA bundle。
 
-也可将 `--self-contained false` 改为 `--self-contained true`，在 Linux 运行 `./Tong.Bot`；这种包自带 .NET 运行时，仍要求系统的 glibc、OpenSSL、ICU 等原生依赖。本次已生成 `artifacts/linux-x64` 自包含包并在 Debian WSL 启动，验证静态网页、鉴权和 0700/0600 权限。WSL 的缺失 ICU 通过校验 SHA-256 的 Debian 包在忽略的私有目录隔离提供，没有改动参考仓库。
-
-Linux 启动检查：`sh scripts/linux-startup-check.sh artifacts/linux-x64`。有 Python 3 的 Linux 主机还可运行 `python3 scripts/linux-smoke.py artifacts/linux-x64` 做两独立进程的 HTTP 迁移检查；本次 WSL 缺 Python，完整跨目录 HTTP 检查实际在 Windows 的两独立部署执行。
-
-## 配置与备份
+常用环境变量：
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `TONG_BOT_DATA` | 私有实例与管理员目录 |
-| `TONG_BOT_ADMIN_USERNAME` / `TONG_BOT_ADMIN_PASSWORD` | 仅首次初始化，随后可从启动环境移除 |
-| `TONG_BOT_ADMIN_ORIGIN` | CSRF 精确 Origin；非 loopback 必须 HTTPS |
-| `TONG_BOT_SIGN_URL` | sign API 根地址 |
-| `TONG_BOT_SIGN_TOKEN` 或 `TONG_BOT_SIGN_TOKEN_FILE` | 固定 sign Bearer，仅后端读取 |
-| `TONG_BOT_ONEBOT_TOKEN` | 独立 OneBot 接口 token |
-| `TONG_BOT_ONEBOT_INSTANCE` | 根 OneBot 节点绑定账号实例 ID |
-| `TONG_BOT_REVERSE_WS_URL` | 可选反向 WebSocket 节点 |
-| `TONG_BOT_HTTP_EVENT_URL` / `TONG_BOT_HTTP_EVENT_SECRET` | 可选事件上报及 HMAC secret |
+| `TONG_BOT_HOST` / `TONG_BOT_PORT` | HTTP 监听地址与端口；容器默认 `0.0.0.0:8080`，本机默认 `127.0.0.1:8080` |
+| `TONG_BOT_DATA` | 私有账号、管理凭据与连接配置的根目录 |
+| `TONG_BOT_WEB_DIR` | React 构建产物目录，默认 `web/dist` |
+| `TONG_BOT_ADMIN_USERNAME` / `TONG_BOT_ADMIN_PASSWORD` | 旧部署兼容：仅无管理员时导入 |
+| `TONG_BOT_ADMIN_ORIGIN` | 可选固定 CSRF Origin；未设置时允许同源 IP/localhost HTTP 或同源 HTTPS |
+| `TONG_BOT_SIGN_TOKEN_FILE` | 直接启动时可用私有 token 文件替代 token 环境变量 |
+| `TONG_BOT_DEVICE_OS_VERSION` | Tong.sign 不返回设备模板；可指定新账号 Linux 协议设备版本，默认本机 Linux 内核或 `6.8.0` |
+| `TONG_BOT_SIGN_URL` / `TONG_BOT_SIGN_TOKEN` | 旧部署兼容：仅无 sign.json 时导入；可在网页设置 |
 
-备份前停止客户端实例/进程，备份私有数据目录，使用操作系统加密备份工具。目录中的 QQ 票据是敏感材料，Unix 目录 0700、文件 0600；Windows 使用当前运行用户 ACL。管理会话不备份。跨机器迁移优先使用管理台的密码加密导出/预览/导入，保留设备身份；不要编辑 JSON 拼接账号。
+应用只接受精确 Origin 和同源管理会话。反向代理应保留原始 Host 与浏览器 Origin，不要依赖未配置的转发头。管理 API、二维码、导出和事件流均禁止缓存。
 
-Mac sign 侧设备 GUID 和安全缓存属于 sign 服务，其备份遵循 Tong.sign 自身说明；客户端导出不含 sign 安全 token。更换 sign 部署前必须确认设备存储兼容，不能声称只导入客户端票据就能迁走 sign 安全身份。
+## 数据备份与迁移
 
-QQ 日志默认仅保留有限内存窗口，不无限归档。服务诊断写标准错误，只含固定码、异常类型和关联编号；进程管理工具如需保留，应配置大小与期限轮转。
+备份前停止 Rust 服务和账号实例。私有目录使用 Unix 0700，敏感文件使用 0600；不要把真实登录态、管理员密码或 OneBot 凭据打入镜像。
+
+跨机器迁移使用管理页导出 `.tongaccount` 文件、预览并导入。导出会停止并暂停源实例，导入会创建未启动的新实例；确认目标可用后，源端可由管理员显式点击“恢复本机”。同一 QQ 账号不可在源端和目标端同时运行。迁移文件使用 Tong 的固定成本口令派生与 AES-256-GCM 格式；Tong.Bot 旧 `.tongstate` 文件不属于该格式，不能直接导入。
+
+当前工作环境没有 Docker Engine，因此 Docker 镜像构建和 Compose 启动仍需在有 Docker 的 Linux 主机验证。Rust 服务、前端单元测试和生产静态资源构建会在本地分别验证。
+
+`start-live.ps1` 可直接启动首次设置；旧私有 settings 中的 Tong.sign `url`、`tokenFile` 继续支持一次性导入；不再配置协议选项。旧 `signProtocol` 若不是 `tong-v1` 则拒绝启动，需清除旧协议、地址和密钥项，再通过网页配置 Tong.sign。已保存的 Tong.sign `sign.json` 继续有效；旧签名配置停用并保留原文件，直到管理员显式保存新配置。`/healthz` 只检查进程；`/readyz` 会查询外部 API 能力，不可用时返回 503。
+
+辅助 `tong-client` 同样只连接 Tong.sign，连接配置改存 `tong-connection.json`。旧 `connection.json` 属于已移除的签名服务，保留原文件但不加载；需重新填写 Tong.sign 地址与密钥。
+
+## Tong.sign 单次签名接口迁移（2026-12-05）
+
+现行 Linux 适配要求 Tong.sign 提供 `POST /api/sign/request` 及 `actions next`。更新服务后停止旧账号尝试，再由现有网页配置启动新尝试；已有 `sign.json` 地址和密钥继续使用，无需新增协议选择或签名环境变量。只读能力/健康测试继续调用 `/api/tong/v1/capabilities`，不登记实例、不发实例 heartbeat、不查询上下文明细；健康成功不等于实际 QQ 登录或安全 token 认证。
+
+每 owner 的空闲任务拉取从 10 秒逐步退避到最多 60 秒，取到任务后至少间隔 5 秒再拉取。按账号数量和运行时间规划 Tong.sign 请求台账；429 明确停止推进，保留 close。HTTP 结果未知最多原键对账 3 次、45 秒，仍未知则保留内存记录并阻止同设备自动重建。需要运维排查或有计划地停止客户端和签名服务；重启不导入旧 pending/token，不宣称恢复未知结果。
+
+签名服务管理台的请求活跃账号数量仅表示活动窗口，不是 Bot 的 QQ 在线状态。Bot 在线证据继续来自本账号注册、经过验证的 D2 心跳和当前真实连接。
+
+本次只完成 Linux 客户端适配和本地合成回归，不包含生产部署、Docker 验证、真实 QQ 登录或收发验证。详细回执、错误与未知结果规则见 [协议说明](protocol.md)。

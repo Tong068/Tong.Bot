@@ -7,7 +7,7 @@ export function nodeAvailable(node: NodeStatus) {
   return node.state === 'connected' || (isForwardListener(node) && node.state === 'listening');
 }
 export function instanceOneBotStatus(instanceId: string, nodes: NodeStatus[]) {
-  const related = nodes.filter(node => node.instanceId === instanceId || (!node.instanceId && isForwardListener(node)));
+  const related = nodes.filter(node => node.instanceId === instanceId);
   const connected = related.filter(node => node.state === 'connected');
   const httpAvailable = related.some(node => node.transport === 'http_api' && node.state === 'listening');
   const wsAvailable = related.some(node => node.transport === 'forward_ws' && node.state === 'listening');

@@ -1,0 +1,450 @@
+use crate::{
+    account::{Session, Status},
+    core::{self, security as crypto, sso},
+    remote::Context,
+    transport::{Connection, Delivery, RequestError},
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::CancellationToken;
+pub type Outcome = Result<core::message::SendResult, RequestError>;
+pub struct Job {
+    pub target: core::message::Target,
+    pub segments: Vec<core::message::OutgoingSegment>,
+    pub request_id: String,
+    pub reply: oneshot::Sender<Outcome>,
+    pub cancel: CancellationToken,
+}
+/// Shared per-connection metadata. Completion of a slow security request cannot
+/// overwrite the session/policy from a newer response received by a heartbeat.
+pub struct Metadata {
+    sid: Vec<u8>,
+    mode: u8,
+    sid_order: u64,
+    policy_order: u64,
+}
+impl Metadata {
+    pub fn new(mode: u8) -> Self {
+        Self {
+            sid: vec![],
+            mode,
+            sid_order: 0,
+            policy_order: 0,
+        }
+    }
+    pub fn snapshot(&self) -> (Vec<u8>, u8) {
+        (self.sid.clone(), self.mode)
+    }
+    pub fn observe(&mut self, response: &sso::Response, session: bool) -> core::Result<()> {
+        // The caller must establish the D2/account binding before applying this.
+        if response.received_order > self.policy_order {
+            if let Err(e) = sso::observe_policy(&mut self.mode, &response.reserve) {
+                self.mode = u8::MAX;
+                self.policy_order = response.received_order;
+                return Err(e);
+            }
+            // An absent policy does not erase an earlier explicit policy update.
+            if core::codec::scalar(&core::codec::decode(&response.reserve, 1000)?, 25)?.is_some() {
+                self.policy_order = response.received_order;
+            }
+        }
+        if session && response.received_order > self.sid_order {
+            self.sid = response.session_id.clone();
+            self.sid_order = response.received_order;
+        }
+        Ok(())
+    }
+}
+pub struct Channel<'a> {
+    pub cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub signer: Arc<Mutex<Option<Context>>>,
+    pub conn: &'a Connection,
+    pub session: &'a Session,
+    pub key: &'a [u8; 16],
+    pub d2: &'a [u8],
+    pub tgt: &'a [u8],
+    pub uid: &'a str,
+    pub metadata: Arc<std::sync::Mutex<Metadata>>,
+    pub started: u64,
+    pub family: u8,
+
+    pub status: Arc<Mutex<Status>>,
+    pub stop: &'a CancellationToken,
+    pub endpoint: Option<&'a crate::remote::Endpoint>,
+    pub device: &'a crate::device::Device,
+}
+fn failure(e: core::Error) -> RequestError {
+    RequestError {
+        code: e.code,
+        delivery: Delivery::NotSent,
+    }
+}
+impl Channel<'_> {
+    async fn authenticated(&self) -> core::Result<()> {
+        let s = self.status.lock().await;
+        core::check(
+            s.registered
+                && s.running
+                && s.generation == self.conn.generation()
+                && s.verified_at.is_some_and(|t| {
+                    core::clock_micros().is_ok_and(|now| {
+                        now / 1000 - t.min(now / 1000) <= (s.heartbeat_interval_seconds + 15) * 1000
+                    })
+                })
+                && !self.conn.cancelled().is_cancelled(),
+            "ONLINE_STATE",
+        )
+    }
+    async fn request_at(
+        &self,
+        seq: u32,
+        command: &str,
+        body: &[u8],
+        signature: Option<&core::signing::Signature>,
+        cancel: &CancellationToken,
+    ) -> Result<sso::Response, RequestError> {
+        self.request_tracked(seq, command, body, signature, cancel, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn request_tracked(
+        &self,
+        seq: u32,
+        command: &str,
+        body: &[u8],
+        signature: Option<&core::signing::Signature>,
+        cancel: &CancellationToken,
+        task: Option<(&mut Context, &crate::remote::Packet)>,
+    ) -> Result<sso::Response, RequestError> {
+        self.authenticated().await.map_err(failure)?;
+        let is_task = task.is_some();
+        let reserve = sso::reserve(&self.session.device_id, self.started, Some(self.uid), true)
+            .map_err(failure)?;
+        let (sid, mode) = self.metadata.lock().unwrap().snapshot();
+        let wire = sso::encode_authenticated(
+            &sso::Request {
+                command,
+                sequence: seq,
+                body,
+                app_id: self.session.sso_app_id,
+                device: &self.session.device_id,
+                reserve: &reserve,
+                family: self.family,
+            },
+            &sso::Tickets {
+                uin: &self.session.uin,
+                key: self.key,
+                d2: self.d2,
+                tgt: self.tgt,
+                session_id: &sid,
+            },
+            mode,
+            signature,
+        )
+        .map_err(failure)?;
+        let r = match task {
+            Some((owner, packet)) => {
+                owner
+                    .exchange_signed(
+                        self.conn,
+                        Some(packet),
+                        seq,
+                        command,
+                        wire,
+                        Duration::from_secs(15),
+                        cancel,
+                    )
+                    .await?
+            }
+            None => {
+                self.conn
+                    .exchange(seq, command, wire, Duration::from_secs(15), cancel)
+                    .await?
+            }
+        };
+        let unknown = |e: core::Error| RequestError {
+            code: e.code,
+            delivery: Delivery::Unknown,
+        };
+        core::check(
+            r.uin == self.session.uin
+                && r.sequence == seq
+                && r.command == command
+                && r.protocol == 12,
+            "SSO_AUTHENTICATION_MISMATCH",
+        )
+        .map_err(unknown)?;
+        if r.encryption == 1 {
+            self.metadata
+                .lock()
+                .unwrap()
+                .observe(&r, true)
+                .map_err(unknown)?;
+        } else {
+            core::check(
+                r.encryption == 2
+                    && (command == crypto::ESTABLISH
+                        || command == crypto::ACCESS
+                        || (command == crypto::REPORT
+                            && (r.body.is_empty() || r.return_code != 0))),
+                "SSO_AUTHENTICATION_MISMATCH",
+            )
+            .map_err(unknown)?;
+        }
+        if !is_task
+            && (r.return_code != 0 || !r.error_message.is_empty() || !r.error_trailer.is_empty())
+        {
+            return Err(RequestError {
+                code: "SSO_REJECTED",
+                delivery: Delivery::ServerRejected,
+            });
+        }
+        Ok(r)
+    }
+    async fn pump_once(
+        &self,
+        owner: &mut Context,
+        cancel: &CancellationToken,
+    ) -> Result<(), RequestError> {
+        if !owner.task_ready() {
+            return Ok(());
+        }
+        let seq = self.conn.sequence()?;
+        let Some(p) = crate::remote::cancellable(cancel, owner.next(seq))
+            .await
+            .map_err(failure)?
+        else {
+            return Ok(()); // Idle is not authentication evidence.
+        };
+        let result = async {
+            let response = self
+                .request_tracked(
+                    seq,
+                    &p.command,
+                    &p.body,
+                    Some(&p.signature),
+                    cancel,
+                    Some((owner, &p)),
+                )
+                .await?;
+            owner.submit(&p, &response).await.map_err(failure)
+        }
+        .await;
+        if result.is_err() {
+            // Includes encoding/authentication failures and cancellation before the first write.
+            if let Err(e) = owner.unresolved().await {
+                owner.fail();
+                return Err(failure(e));
+            }
+            if p.kind == crate::remote::TaskKind::Security {
+                owner.fail();
+            }
+        }
+        result
+    }
+    async fn prepare(
+        &self,
+        owner: &mut Option<Context>,
+        cancel: &CancellationToken,
+        _id: &str,
+    ) -> Result<(), RequestError> {
+        let owner = owner.as_mut().ok_or(failure(core::Error {
+            code: "TONG_SIGN_FRESH_QR_REQUIRED",
+        }))?;
+        self.pump_once(owner, cancel)
+            .await
+            .map_err(|e| RequestError {
+                code: e.code,
+                delivery: Delivery::NotSent,
+            })
+    }
+    /// The only ordinary SSO dispatch path. Sequence allocation precedes signing,
+    /// and a request is written at most once, with no retry across generations.
+    pub async fn dispatch(
+        &self,
+        command: &str,
+        body: &[u8],
+        cancel: &CancellationToken,
+        id: &str,
+    ) -> Result<sso::Response, RequestError> {
+        sso::ordinary_command(command).map_err(failure)?;
+        self.dispatch_inner(command, body, cancel, id).await
+    }
+    async fn dispatch_inner(
+        &self,
+        command: &str,
+        body: &[u8],
+        cancel: &CancellationToken,
+        id: &str,
+    ) -> Result<sso::Response, RequestError> {
+        core::check(body.len() <= 1024 * 1024, "SSO_BODY_LIMIT").map_err(failure)?;
+        core::check(!cancel.is_cancelled(), "ABORTED").map_err(failure)?;
+        self.authenticated().await.map_err(failure)?;
+        let needs = sso::needs_signature(self.metadata.lock().unwrap().snapshot().1, command)
+            .map_err(failure)?;
+        let (seq, sig) = if needs {
+            let mut owner = tokio::select! {biased; _=cancel.cancelled()=>return Err(failure(core::Error {code:"ABORTED"})), o=self.signer.lock()=>o};
+            self.prepare(&mut owner, cancel, id).await?;
+            let seq = self.conn.sequence()?;
+            let sig = crate::remote::cancellable(
+                cancel,
+                owner.as_mut().unwrap().sign(command, body, seq, id),
+            )
+            .await
+            .map_err(failure)?;
+            (seq, Some(sig))
+        } else {
+            (self.conn.sequence()?, None)
+        };
+        self.request_at(seq, command, body, sig.as_ref(), cancel)
+            .await
+    }
+    pub(crate) async fn read_roster(
+        &self,
+        command: &'static str,
+        body: Vec<u8>,
+    ) -> core::Result<sso::Response> {
+        self.dispatch(command, &body, self.stop, &uuid::Uuid::new_v4().to_string())
+            .await
+            .map_err(|e| core::Error { code: e.code })
+    }
+    pub async fn execute(&self, job: Option<&Job>) -> Outcome {
+        if let Some(job) = job {
+            let nonzero = || -> core::Result<u32> {
+                loop {
+                    let v = u32::from_le_bytes(core::random()?);
+                    if v != 0 {
+                        return Ok(v);
+                    }
+                }
+            };
+            let client_sequence = nonzero().map_err(failure)?;
+            let random = nonzero().map_err(failure)?;
+            let body =
+                core::message::encode_message(&job.target, &job.segments, client_sequence, random)
+                    .map_err(failure)?;
+            let r = self
+                .dispatch(sso::SEND, &body, &job.cancel, &job.request_id)
+                .await?;
+            let mut result = core::message::send_result_for(
+                &r,
+                &self.session.uin,
+                r.sequence,
+                !matches!(job.target, core::message::Target::Group { .. }),
+            )
+            .map_err(|e| RequestError {
+                code: e.code,
+                delivery: Delivery::Unknown,
+            })?;
+            result.client_sequence = Some(client_sequence);
+            result.random = Some(random);
+            Ok(result)
+        } else {
+            let mut owner = self.signer.lock().await;
+            let owner = owner.as_mut().ok_or(failure(core::Error {
+                code: "REPORT_NOT_DUE",
+            }))?;
+            self.pump_once(owner, self.stop).await?;
+            Ok(core::message::SendResult {
+                delivery: "unknown",
+                reason: "sign-task-pump",
+                business_code: None,
+                message_sequence: None,
+                time_seconds: None,
+                client_sequence: None,
+                random: None,
+            })
+        }
+    }
+}
+pub type Completion = (Option<oneshot::Sender<Outcome>>, Outcome);
+pub async fn work(channel: Channel<'_>, job: Option<Job>) -> Completion {
+    let result = channel.execute(job.as_ref()).await;
+    if let Some(j) = &job {
+        match &result {
+            Ok(r) => tracing::info!(
+                operation = "message-send",
+                request_id = j.request_id,
+                delivery = r.delivery,
+                code = r.reason
+            ),
+            Err(e) => {
+                tracing::warn!(operation="message-send",request_id=j.request_id,delivery=?e.delivery,code=e.code)
+            }
+        }
+    }
+    (job.map(|j| j.reply), result)
+}
+pub struct RawJob {
+    pub command: String,
+    pub body: Vec<u8>,
+    pub cancel: CancellationToken,
+    pub reply: oneshot::Sender<Result<sso::Response, RequestError>>,
+    pub(crate) owner_sync: bool,
+}
+pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Receiver<RawJob>) {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    let mut pending = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            Some(job)=jobs.recv(), if pending.len()<16 => {
+                let c=&channel;
+                pending.push(async move {
+                    let id=uuid::Uuid::new_v4().to_string();
+                    let result=if job.owner_sync && job.command==sso::sync::REQUEST {
+                        c.dispatch_inner(&job.command,&job.body,&job.cancel,&id).await
+                    } else {c.dispatch(&job.command, &job.body, &job.cancel, &id).await};
+                    c.cache_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _=job.reply.send(result);
+                });
+            }
+            Some(())=pending.next(), if !pending.is_empty()=>{},
+            _=channel.stop.cancelled()=>return,
+            else=>return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn response(order: u64, mode: Option<u64>) -> sso::Response {
+        sso::Response {
+            received_order: order,
+            protocol: 12,
+            encryption: 1,
+            packet_type: 0,
+            sequence: 1,
+            command: sso::D2_HEARTBEAT.into(),
+            return_code: 0,
+            uin: "12345678".into(),
+            error_message: vec![],
+            session_id: vec![order as u8],
+            reserve: mode.map_or_else(Vec::new, |m| core::codec::uint(25, m)),
+            body: vec![],
+            error_trailer: vec![],
+        }
+    }
+    #[test]
+    fn delayed_completion_cannot_erase_newer_metadata() {
+        let mut m = Metadata::new(2);
+        m.observe(&response(10, Some(1)), true).unwrap();
+        m.observe(&response(5, Some(0)), true).unwrap();
+        assert_eq!(m.snapshot(), (vec![10], 1));
+        m.observe(&response(12, None), true).unwrap();
+        m.observe(&response(11, Some(2)), true).unwrap();
+        assert_eq!(m.snapshot(), (vec![12], 2));
+        m.observe(&response(15, Some(0)), false).unwrap();
+        assert_eq!(m.snapshot(), (vec![12], 0));
+    }
+    #[test]
+    fn invalid_policy_blocks_new_commands_until_a_later_authenticated_update() {
+        let mut m = Metadata::new(2);
+        assert!(m.observe(&response(12, Some(3)), true).is_err());
+        m.observe(&response(11, Some(2)), true).unwrap();
+        m.observe(&response(13, None), true).unwrap();
+        assert_ne!(m.snapshot().1, 2);
+        m.observe(&response(14, Some(2)), true).unwrap();
+        assert_eq!(m.snapshot().1, 2);
+    }
+}

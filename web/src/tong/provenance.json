@@ -1,0 +1,155 @@
+{
+  "source": "SnowLuma-dev/packages/webui/src",
+  "copyright": "Copyright (C) 2026 SnowLumaDevs",
+  "license": "SnowLuma Source-Available Non-Commercial License v1.0",
+  "files": [
+    {
+      "path": "components/ui/button.tsx",
+      "sha256": "a80fde15ee2a1e9b56e7dec16de23dd8626c1eee1e0d1f18c025169af232898d"
+    },
+    {
+      "path": "components/ui/input.tsx",
+      "sha256": "0ec5badeabad5a268a7636269d16ea606774ece6ecf022f285a7fb622b167e5c"
+    },
+    {
+      "path": "components/ui/card.tsx",
+      "sha256": "677a060b0ed7893763eeca0d232a5affbb74c4a3444c4da5decd02530ab8a98b"
+    },
+    {
+      "path": "components/ui/password-visibility-icon.tsx",
+      "sha256": "bd4c6a63d4cd266f8fc7d5bbfb4068aa61f2616aac6cf801f06bc3d3d27414e7"
+    },
+    {
+      "path": "components/login-waves.tsx",
+      "sha256": "5e29949b647541bced5e1ac8d08e45f5e3a16298266bd8d84aed44e7990fab0e"
+    },
+    {
+      "path": "lib/utils.ts",
+      "sha256": "908633443336e1f46d134bf88eb974e75d84a9e8bab701536637c57efa122eae"
+    },
+    {
+      "path": "index.css",
+      "sha256": "39cee1d4062185f3cbf38ed48406f3830a6ab52d26de6e1aa8c6bead82e8b406"
+    },
+    {
+      "path": "components/layout/main-layout.tsx",
+      "sha256": "0c90712cf7e1a79e904b531e18dacbba5192724d3fd80b18f202755a87cdeb5a"
+    },
+    {
+      "path": "components/layout/sidebar.tsx",
+      "sha256": "cd0da146470002f9b28a1f23644c01739098ed539d168ee46c6d152c4dadfb54"
+    },
+    {
+      "path": "components/debug/action-tester.tsx",
+      "sha256": "fa2793115b06dd3874f3f623fce4608c7d7dd52d61af63aa6ad1d91378972cd4"
+    },
+    {
+      "path": "components/debug/api-browser.tsx",
+      "sha256": "9ff7c0f673eadc100e683c04c53287f8bac526367880ab2b8f892751a4a5aad0"
+    },
+    {
+      "path": "components/debug/file-source.tsx",
+      "sha256": "69af42803576cd8ac6c6ae8906755fd4095f31913b10e428ec81242e77d0e9bb"
+    },
+    {
+      "path": "components/debug/live-activity.tsx",
+      "sha256": "2ba51c096474d9e8bffc4eae505a337e4032064e4407d9b6ccda14ae89b78a18"
+    },
+    {
+      "path": "components/debug/message-builder.tsx",
+      "sha256": "7d927ad0e04ba905cb3407499e503cfe9243a7d590df1ee8cb7ec1c98be1ad27"
+    },
+    {
+      "path": "components/debug/message-composer.tsx",
+      "sha256": "e902a312c7508d63e27f2e3504ac2eb3a1bf1aa9af2157d2b9ca3b1a92e1ff61"
+    },
+    {
+      "path": "components/debug/param-field.tsx",
+      "sha256": "1f6bf05b8066f05c5570d6ae6796b523b2920b8d356881cdfd9d9f82b47c2ab7"
+    },
+    {
+      "path": "components/debug/segmented.tsx",
+      "sha256": "f0a9de797ef92c63095ed583bb0bc36903dc66cba1e6827e4159306021fb9605"
+    },
+    {
+      "path": "components/debug/task-badge.tsx",
+      "sha256": "dfa0c683fc3e6790cf701e9a3dc0cb34124c0b3669fa119b8bda7409ee85f080"
+    },
+    {
+      "path": "components/ui/textarea.tsx",
+      "sha256": "5db0944389bbafe3df073666930312c203242fc1373c490f81ac54f6397300ff"
+    },
+    {
+      "path": "components/ui/picker.tsx",
+      "sha256": "8131df7613245615e6c709734b813befbc701062e358ec85e298727067440e4c"
+    },
+    {
+      "path": "components/ui/json-tree.tsx",
+      "sha256": "62fbd4a855bd40b2e5450e0b8ed0f1bd358bc724a9ba3c3a023fae5230893a76"
+    },
+    {
+      "path": "components/ui/face-grid.tsx",
+      "sha256": "aaf32409ee1ba7fe58a58ce4b394eccbc793fee75b4e533f673e8594ab0aae89"
+    },
+    {
+      "path": "components/ui/toggle-switch.tsx",
+      "sha256": "87f358b034e258e461a1d82782a012eb0d72a091c214b223afec743d85850bdb"
+    },
+    {
+      "path": "components/ui/tabs.tsx",
+      "sha256": "05e314e1af877d317a70a530a41db6e1c775d003517cb788afd586fd619ce3da"
+    },
+    {
+      "path": "components/interior/dropdown.tsx",
+      "sha256": "670dcf9d670435a51ccb0b8e5c1a655fe5e994098c288abf1c0a53c47a4c0548"
+    },
+    {
+      "path": "components/interior/skeleton-swap.tsx",
+      "sha256": "6ce0664b7b063b3aab0d3206fa0b23428caad5ec62e4e61467a24c0f5e7c9696"
+    },
+    {
+      "path": "hooks/use-debug-contacts.ts",
+      "sha256": "f5c720e288158c82a0109a3b53c6309be146418b27764f5c3c026d9a17dcbddd"
+    },
+    {
+      "path": "lib/action-params.ts",
+      "sha256": "77d766e6f321b4283c35ec28dd45d27ecc147cc6d4d7db3ee62be20fd9401507"
+    },
+    {
+      "path": "lib/debug-history.ts",
+      "sha256": "76a14b09889654b870e64b722128c9c43b21ced83fb7164e643bda57b4dcd8d4"
+    },
+    {
+      "path": "lib/debug-contacts.ts",
+      "sha256": "2604e62c24223e263f33dd7cc0d679db98a95298dcd2c5038742a9d25e350952"
+    },
+    {
+      "path": "lib/debug-tasks.ts",
+      "sha256": "f91cd91308e7931b297c3d2f805e00f6d65c1721d183bdd076b38ffef96529a1"
+    },
+    {
+      "path": "contexts/DebugTaskContext.tsx",
+      "sha256": "9a26c4d0fd279ce908a0e19258ed79a36a0371d448f3f7855efcbb57765fccbe"
+    },
+    {
+      "path": "components/layout/top-bar.tsx",
+      "sha256": "4c847d01f29de22fb0997cf2aec7e3da5cf6146cb294b6b8cfd15d4b6e6727b9"
+    },
+    {
+      "path": "components/theme-toggle.tsx",
+      "sha256": "a2c7b059841f2874fe23249da46c45646a7554a17cc273a2951c1e61b6c52179"
+    },
+    {
+      "path": "contexts/ThemeContext.tsx",
+      "sha256": "bf48d796a38a571bb8ec869094ebb6081007a88e1c498290ca17a692409223b4"
+    },
+    {
+      "path": "contexts/LayoutContext.tsx",
+      "sha256": "3134ca09f35560332c6f71774a0bd0c33985558cc416b8a7cde24448c179bf64"
+    },
+    {
+      "path": "hooks/use-media-query.ts",
+      "sha256": "b60462e8d561e12aa8a97b74d4500b25f208857ae25702bb1b07f01c5327d460"
+    }
+  ]
+}

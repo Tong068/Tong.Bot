@@ -5,18 +5,24 @@ RUN npm ci --ignore-scripts
 COPY web/ ./
 RUN npm run build
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
+FROM rust:1.97.1-bookworm AS backend
 WORKDIR /source
-COPY src/ src/
-COPY third_party/ third_party/
-COPY --from=web /source/src/Tong.Bot/wwwroot/ src/Tong.Bot/wwwroot/
-RUN dotnet publish src/Tong.Bot/Tong.Bot.csproj -c Release -o /app --self-contained false -p:IsAotCompatible=false
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY docs/onebot-actions.json docs/onebot-local-extensions.json ./docs/
+RUN cargo build --locked --release -p tong-server
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data /app/wwwroot \
+    && chown 10001:65534 /data \
+    && chmod 0700 /data
 WORKDIR /app
-COPY --from=build /app/ ./
-ENV ASPNETCORE_URLS=http://0.0.0.0:8080 TONG_BOT_DATA=/data
-RUN mkdir /data && chown "$APP_UID:$APP_UID" /data && chmod 700 /data
-USER $APP_UID
-EXPOSE 8080
-ENTRYPOINT ["dotnet", "Tong.Bot.dll"]
+COPY --from=backend /source/target/release/tong-server /app/tong-server
+COPY --from=web /source/web/dist/ /app/wwwroot/
+ENV TONG_BOT_HOST=0.0.0.0 TONG_BOT_PORT=8080 TONG_BOT_DATA=/data TONG_BOT_WEB_DIR=/app/wwwroot
+USER 10001:65534
+EXPOSE 8080 3001 3002
+ENTRYPOINT ["/app/tong-server"]

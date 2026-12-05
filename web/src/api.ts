@@ -1,6 +1,9 @@
-import type { ActionDescriptor, ConnectionInput, ConnectionView, InstanceStatus, MigrationPreview, NodeStatus, OneBotResponse, QqLog, Session, SignStatus } from './types';
+import type { ActionDescriptor, ConnectionInput, ConnectionView, InstanceStatus, MigrationPreview, NodeStatus, OneBotCatalogAction, OneBotResponse, QqLog, Session, SignStatus } from './types';
 
 export const API_ROOT = '/admin/api';
+export interface SignSettings { url: string; hasToken: boolean; configured: boolean; revision: number }
+export interface SignInput { url: string; token?: string; revision: number }
+export interface AuthSession { csrf: string; username: string }
 let csrf: string | undefined;
 export function setCsrf(value?: string) { csrf = value; }
 export class ApiError extends Error {
@@ -9,11 +12,12 @@ export class ApiError extends Error {
 function messageOf(body: unknown, status: number): string {
   if (body && typeof body === 'object') {
     const o = body as Record<string, unknown>;
+    if (o.error && typeof o.error === 'object') return messageOf(o.error, status);
     for (const key of ['message', 'detail', 'error', 'code', 'title']) if (typeof o[key] === 'string') return o[key] as string;
   }
   return status === 401 ? '管理会话已失效，请重新登录。' : `请求失败（HTTP ${status}）`;
 }
-export async function request<T>(path: string, options: RequestInit = {}, blob = false): Promise<T> {
+export async function requestResponse(path: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<Response> {
   const headers = new Headers(options.headers);
   const method = (options.method ?? 'GET').toUpperCase();
   if (!['GET', 'HEAD'].includes(method)) {
@@ -21,9 +25,11 @@ export async function request<T>(path: string, options: RequestInit = {}, blob =
     if (csrf) headers.set('X-CSRF-Token', csrf);
   }
   if (typeof options.body === 'string') headers.set('Content-Type', 'application/json');
+  const { timeoutMs = 45_000, ...init } = options;
+  const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetch(`${API_ROOT}${path}`, {
-    ...options, method, headers, credentials: 'same-origin', cache: 'no-store',
-    signal: options.signal ?? AbortSignal.timeout(45_000),
+    ...init, method, headers, credentials: 'same-origin', cache: 'no-store',
+    signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
   });
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
@@ -31,9 +37,14 @@ export async function request<T>(path: string, options: RequestInit = {}, blob =
       setCsrf(); window.dispatchEvent(new Event('tong:unauthorized'));
     }
     const message = messageOf(body, response.status);
-    const code = body && typeof body === 'object' && 'code' in body && typeof body.code === 'string' ? body.code : message;
+    const detail = isObject(body) && isObject(body.error) ? body.error : body;
+    const code = isObject(detail) && typeof detail.code === 'string' ? detail.code : message;
     throw new ApiError(response.status, message, code);
   }
+  return response;
+}
+export async function request<T>(path: string, options: RequestInit & { timeoutMs?: number } = {}, blob = false): Promise<T> {
+  const response = await requestResponse(path, options);
   if (blob) return await response.blob() as T;
   if (response.status === 204 || response.headers.get('content-length') === '0') return undefined as T;
   const text = await response.text();
@@ -41,16 +52,55 @@ export async function request<T>(path: string, options: RequestInit = {}, blob =
 }
 const post = <T>(path: string, value?: unknown, blob = false) => request<T>(path, { method: 'POST', body: value === undefined ? undefined : JSON.stringify(value) }, blob);
 const instancePath = (id: string) => `/instances/${encodeURIComponent(id)}`;
+function isObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+export function catalogDescriptor(action: OneBotCatalogAction): ActionDescriptor {
+  const parameters = Object.fromEntries((action.params ?? []).map(param => [param.name, {
+    type: param.type,
+    required: param.required ?? false,
+    ...(Object.hasOwn(param, 'default') ? { default: param.default } : {}),
+    ...((param.desc ?? param.description) ? { description: param.desc ?? param.description } : {}),
+    ...(param.role ? { role: param.role } : {}),
+    ...(param.values ? { values: param.values } : {}),
+    ...(param.schema ? { schema: param.schema } : {}),
+  }]));
+  const sample = (action.examples ?? []).find(example => isObject(example.params));
+  return {
+    action: action.name,
+    category: action.category, readOnly: action.readOnly, stream: action.stream,
+    invariants: action.invariants, examples: action.examples,
+    description: action.summary ?? action.returns ?? action.name,
+    parameters,
+    example: { action: action.name, params: sample?.params ?? {} },
+    returns: action.returnsSchema ?? action.returns ?? null,
+    ...(action.returnsSchema && action.returns ? { returnsDescription: action.returns } : {}),
+    ...(action.aliases?.length ? { aliases: action.aliases } : {}),
+    ...(action.coverage ? { coverage: action.coverage } : {}),
+    ...(action.reason ? { reason: action.reason } : {}),
+  };
+}
 export const api = {
   session: () => request<Session>('/session'),
   login: (username: string, password: string) => post<{ csrf: string; username: string }>('/auth/login', { username, password }),
+  setup: (username: string, password: string) => post<AuthSession & { initialized: boolean }>('/setup', { username, password }),
+  changePassword: (currentPassword: string, newPassword: string) => post<void>('/auth/password', { currentPassword, newPassword }),
+  signSettings: () => request<SignSettings>('/settings/sign'),
+  saveSignSettings: (value: SignInput) => request<SignSettings>('/settings/sign', { method: 'PUT', body: JSON.stringify(value) }),
+  testSignSettings: (value: SignInput, signal?: AbortSignal) => request<{ healthy: boolean; profile: string }>('/settings/sign/test', { method: 'POST', body: JSON.stringify(value), signal, timeoutMs: 12_000 }),
   logout: () => post<void>('/auth/logout'),
   instances: () => request<InstanceStatus[]>('/instances'),
   create: (displayName: string, profile: string, deviceName?: string) => post<InstanceStatus>('/instances', { displayName, profile, deviceName: deviceName || undefined }),
   update: (id: string, value: { displayName: string; deviceName?: string }) => request<InstanceStatus>(instancePath(id), { method: 'PATCH', body: JSON.stringify(value) }),
+  deleteInstance: (id: string) => request<void>(instancePath(id), { method: 'DELETE' }),
   command: (id: string, command: 'start' | 'stop' | 'logout') => post<void>(`${instancePath(id)}/${command}`),
-  qr: (id: string, signal?: AbortSignal) => request<Blob>(`${instancePath(id)}/qr`, { signal }, true),
-  catalog: () => request<ActionDescriptor[]>('/catalog'),
+  qr: async (id: string, signal?: AbortSignal): Promise<Blob | null> => {
+    const response = await requestResponse(`${instancePath(id)}/qr`, { signal });
+    if (response.status === 202 || response.status === 204) return null;
+    if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'image/png') throw new ApiError(response.status, 'QR_RESPONSE_INVALID', 'QR_RESPONSE_INVALID');
+    return response.blob();
+  },
+  catalog: async () => (await request<OneBotCatalogAction[]>('/catalog')).map(catalogDescriptor),
   call: (instanceId: string, action: string, params: Record<string, unknown>) => post<OneBotResponse>('/debug/call', { instanceId, action, params }),
   upload: (file: File) => { const body = new FormData(); body.append('file', file); return request<{ file: string; size: number; mediaType: string }>('/debug/upload', { method: 'POST', body }); },
   logs: () => request<QqLog[]>('/logs'),
@@ -60,14 +110,32 @@ export const api = {
   updateConnection: (id: string, value: ConnectionInput & { revision: number }) => request<ConnectionView>(`/onebot/connections/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(value) }),
   deleteConnection: (id: string, revision: number) => request<void>(`/onebot/connections/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify({ revision }) }),
   signStatus: () => request<SignStatus>('/sign/status'),
-  export: (id: string, password: string, stopSource: boolean) => post<Blob>(`${instancePath(id)}/export`, { password, stopSource }, true),
+  export: (id: string, password: string) => post<Blob>(`${instancePath(id)}/export`, { password, stopSource: true }, true),
+  resume: (id: string) => post<void>(`${instancePath(id)}/resume`),
   preview: (file: File, password: string) => {
     const body = new FormData(); body.append('file', file); body.append('password', password);
     return request<MigrationPreview>('/migration/preview', { method: 'POST', body });
   },
-  import: (previewId: string, overwriteId?: string) => post<InstanceStatus>('/migration/import', { previewId, overwriteId: overwriteId || undefined }),
+  import: (previewId: string) => post<InstanceStatus>('/migration/import', { previewId }),
 };
 const statusErrors: Record<string, string> = {
+  admin_initialization_invalid: '账号只能包含字母、数字、下划线、点和短横线；密码至少 12 个字符，最多 256 字节。',
+  admin_already_initialized: '管理员已创建，请返回登录。',
+  admin_login_failed: '账号或密码不正确。',
+  admin_session_required: '管理会话已失效，请重新登录。',
+  admin_csrf_rejected: '页面会话已更新，请刷新后重试。',
+  admin_login_rate_limit: '尝试次数过多，请一分钟后重试。',
+  admin_origin_rejected: '访问地址与管理台配置不一致，请使用部署时配置的地址。',
+  sign_url_invalid: '请填写签名服务的 HTTP(S) 根地址，不要包含账号、查询参数或接口路径。',
+  connection_url_invalid: '签名服务地址无效，请填写 HTTP(S) 根地址。',
+  credential_invalid: 'Tong.sign 密钥需要 4–256 位可见 ASCII 字符。',
+  sign_protocol_removed: '旧签名协议已移除，请重新配置 Tong.sign 地址和密钥。',
+  sign_token_required: '请填写签名密钥；更换地址时需要重新填写。',
+  sign_revision_conflict: '签名配置已被其他页面更新，请重新读取后保存。',
+  stop_accounts_before_connection_change: '请先停止所有正在运行的账号，再修改签名服务。',
+  signing_server_disconnected: '无法连接签名服务，请检查地址和服务状态。',
+  signing_server_timeout: '签名服务连接超时，请检查网络后重试。',
+  signing_unauthorized: '签名服务拒绝认证，请检查密钥。',
   onebot_revision_conflict: '配置版本已变更，请读取最新版本后重试',
   onebot_name_conflict: '同一账号已有此名称，请更换连接名称',
   onebot_port_conflict: '端口已被其他已启用连接占用，请更换端口或停用该连接',
@@ -96,6 +164,11 @@ const statusErrors: Record<string, string> = {
   reconnect_limit_reached: '重连次数已达上限', operation_timeout: '操作超时',
   protocol_operation_unsupported: '当前协议不支持此操作', protocol_operation_failed: '协议操作失败',
   runtime_not_started: '实例尚未启动', already_online: '账号已在线',
+  connection_not_configured: '请先在系统设置中配置签名服务',
+  account_not_found: '实例已不存在，请刷新列表', session_store_busy: '实例数据正被其他进程使用，请停止该进程后重试',
+  qr_expired: '二维码已过期，请重新获取二维码', qr_cancelled: '手机已取消登录，请重新获取二维码',
+  qr_response_invalid: '二维码响应格式无效，请检查服务地址',
+  login_sso_rejected: 'QQ 拒绝了登录请求，请重新尝试', login_account_mismatch: '扫码账号与此实例绑定的 QQ 不一致',
   qr_unavailable: '二维码不可用', qr_not_ready: '二维码尚未就绪', qr_codeexpired: '二维码已过期',
   qr_canceled: '已取消扫码登录', qr_invalid: '二维码已失效',
   device_utf8_limit: '设备名称或型号超过 UTF-8 字节限制',
@@ -107,8 +180,14 @@ function statusErrorLabel(code: string) {
 }
 export function statusError(code: string) { return `${statusErrorLabel(code) ?? '运行状态异常'}（${code}）`; }
 export function errorText(error: unknown) {
+  if (error && typeof error === 'object' && 'name' in error) {
+    if (error.name === 'TimeoutError') return '请求超时，请检查网络后重试。';
+    if (error.name === 'AbortError') return '已取消等待。';
+  }
   if (!(error instanceof Error)) return '操作失败，请重试。';
+  if (error instanceof TypeError) return '网络连接失败，请检查服务和网络后重试。';
   if (error instanceof ApiError && error.code && statusErrorLabel(error.code)) return statusError(error.code);
+  if (error instanceof ApiError && error.status === 401) return '管理会话已失效，请重新登录。';
   return statusErrorLabel(error.message) ? statusError(error.message) : error.message;
 }
 export function download(blob: Blob, name: string) {

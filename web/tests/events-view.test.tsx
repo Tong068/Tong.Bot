@@ -77,9 +77,10 @@ describe('localized logs and listener availability', () => {
     await user.selectOptions(screen.getByLabelText('类型'), 'lifecycle');
     expect(screen.getByText('0 / 3 条')).toBeInTheDocument();
   });
-  it('treats a global HTTP listener as usable without pretending it has a connected peer', () => {
-    const http = { id: 'http_api', transport: 'http_api', instanceId: null, state: 'listening' };
+  it('only attributes persisted listeners to their owning account', () => {
+    const http = { id: 'http_api', transport: 'http_api', instanceId: 'one', state: 'listening' };
     expect(nodeAvailable(http)).toBe(true);
+    expect(instanceOneBotStatus('one', [{ ...http, instanceId: null }])).toEqual({ available: false, state: '未配置节点' });
     expect(instanceOneBotStatus('one', [http])).toEqual({ available: true, state: 'HTTP 接口可用' });
     expect(instanceOneBotStatus('one', [{ ...http, state: 'disabled' }])).toEqual({ available: false, state: '未启用' });
     expect(instanceOneBotStatus('one', [{ ...http, instanceId: 'another' }])).toEqual({ available: false, state: '未配置节点' });

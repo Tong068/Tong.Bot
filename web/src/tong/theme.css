@@ -1,0 +1,240 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ──────────────────────────────────────────────
+   Theme tokens (mascot lavender accent)
+   ────────────────────────────────────────────── */
+:root {
+  --radius: 0.75rem;
+
+  /* Neutral surfaces carry a small amount of the active accent. Keep text
+     neutral and use sidebar-primary separately to respect sidebar-only scope.
+     Named palettes and host overlays still replace these semantic tokens. */
+  --background: color-mix(in oklab, var(--primary) 3%, oklch(100% 0 0));
+  --foreground: oklch(20% 0 0);
+
+  --card: color-mix(in oklab, var(--primary) 1%, oklch(100% 0 0));
+  --card-foreground: oklch(20% 0 0);
+
+  --popover: color-mix(in oklab, var(--primary) 1%, oklch(100% 0 0));
+  --popover-foreground: oklch(20% 0 0);
+
+  /* A deeper lavender keeps light-mode button labels readable. */
+  --primary: oklch(57% 0.14 300);
+  --primary-foreground: oklch(99% 0 0);
+
+  --secondary: color-mix(in oklab, var(--primary) 4%, oklch(97% 0 0));
+  --secondary-foreground: oklch(25% 0 0);
+
+  --muted: color-mix(in oklab, var(--primary) 4%, oklch(97% 0 0));
+  --muted-foreground: oklch(50% 0 0);
+
+  --accent: oklch(94% 0.03 300);
+  --accent-foreground: oklch(35% 0.07 300);
+
+  --destructive: oklch(60% 0.22 27);
+  --destructive-foreground: oklch(99% 0.005 240);
+
+  --success: oklch(70% 0.15 160);
+  --warning: oklch(78% 0.16 80);
+
+  /* Log-level TEXT colors. The accent tokens above are tuned as fills (white
+     text on them passes AA); as small text on the light canvas they fail WCAG
+     AA (info 2.6:1, success 2.4:1, warn 2.0:1, error 4.3:1). These darker
+     variants restore >=4.5:1 for the log viewer without darkening the app-wide
+     accent. Dark theme keeps the bright values (they already pass on dark). */
+  --log-info: oklch(50% 0.155 230);
+  --log-success: oklch(50% 0.15 160);
+  --log-warn: oklch(52% 0.16 80);
+  --log-error: oklch(55% 0.22 27);
+
+  --border: color-mix(in oklab, var(--primary) 5%, oklch(94% 0 0));
+  --input: color-mix(in oklab, var(--primary) 4%, oklch(96% 0 0));
+  --ring: oklch(57% 0.14 300);
+
+  --sidebar: color-mix(in oklab, var(--sidebar-primary) 5%, oklch(96% 0 0));
+  --sidebar-foreground: oklch(25% 0 0);
+  --sidebar-primary: oklch(57% 0.14 300);
+  --sidebar-primary-foreground: oklch(99% 0 0);
+  --sidebar-accent: oklch(90% 0.025 300);
+  --sidebar-accent-foreground: oklch(35% 0.08 300);
+  --sidebar-border: color-mix(in oklab, var(--sidebar-primary) 5%, oklch(94% 0 0));
+  --sidebar-ring: oklch(57% 0.14 300);
+  --media-outline: oklch(0% 0 0 / 0.1);
+
+  /* Cards need depth without turning every surface into a hard outlined box.
+     The short shadow separates the edge; the long, faint shadow establishes
+     elevation without looking like a floating modal. */
+  --shadow-card:
+    0 1px 2px oklch(20% 0 0 / 0.05),
+    0 12px 32px -22px oklch(20% 0 0 / 0.28);
+}
+
+.dark {
+  --background: color-mix(in oklab, var(--primary) 7%, oklch(16% 0 0));
+  --foreground: oklch(96% 0 0);
+
+  --card: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
+  --card-foreground: oklch(96% 0 0);
+
+  --popover: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
+  --popover-foreground: oklch(96% 0 0);
+
+  --primary: oklch(78% 0.115 300);
+  --primary-foreground: oklch(15% 0 0);
+
+  --secondary: color-mix(in oklab, var(--primary) 7%, oklch(25% 0 0));
+  --secondary-foreground: oklch(96% 0 0);
+
+  --muted: color-mix(in oklab, var(--primary) 7%, oklch(24% 0 0));
+  --muted-foreground: oklch(68% 0 0);
+
+  --accent: oklch(28% 0.05 300);
+  --accent-foreground: oklch(85% 0.1 300);
+
+  --destructive: oklch(62% 0.2 27);
+  --destructive-foreground: oklch(98% 0.005 240);
+
+  --success: oklch(72% 0.15 160);
+  --warning: oklch(80% 0.16 80);
+
+  /* On the dark canvas the bright accents already clear AA as text, so the
+     log-level text tokens mirror them (see the :root note above). */
+  --log-info: oklch(75% 0.14 230);
+  --log-success: oklch(72% 0.15 160);
+  --log-warn: oklch(80% 0.16 80);
+  --log-error: oklch(62% 0.2 27);
+
+  --border: color-mix(in oklab, var(--primary) 8%, oklch(28% 0 0));
+  --input: color-mix(in oklab, var(--primary) 7%, oklch(26% 0 0));
+  --ring: oklch(78% 0.115 300);
+
+  --sidebar: color-mix(in oklab, var(--sidebar-primary) 6%, oklch(12% 0 0));
+  --sidebar-foreground: oklch(92% 0 0);
+  --sidebar-primary: oklch(78% 0.115 300);
+  --sidebar-primary-foreground: oklch(15% 0 0);
+  --sidebar-accent: oklch(28% 0.05 300);
+  --sidebar-accent-foreground: oklch(85% 0.1 300);
+  --sidebar-border: color-mix(in oklab, var(--sidebar-primary) 7%, oklch(26% 0 0));
+  --sidebar-ring: oklch(78% 0.115 300);
+  --media-outline: oklch(100% 0 0 / 0.12);
+
+  --shadow-card:
+    0 1px 2px oklch(0% 0 0 / 0.36),
+    0 16px 38px -24px oklch(0% 0 0 / 0.72),
+    inset 0 1px oklch(100% 0 0 / 0.025);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-log-info: var(--log-info);
+  --color-log-success: var(--log-success);
+  --color-log-warn: var(--log-warn);
+  --color-log-error: var(--log-error);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+
+  /* Dense metadata is the only content allowed below Tailwind's 12px text-xs
+     floor. Named tokens make that exception explicit at each call site. */
+  --text-meta: 0.6875rem;
+  --text-meta--line-height: 1rem;
+  --text-micro: 0.625rem;
+  --text-micro--line-height: 0.875rem;
+}
+
+
+@layer components { .ui-card { box-shadow: var(--shadow-card); } }
+
+/* System fallback also works before the bootstrap script runs. */
+@media (prefers-color-scheme: dark) {
+:root:not([data-theme="light"]):not([data-theme="dark"]) {
+  --background: color-mix(in oklab, var(--primary) 7%, oklch(16% 0 0));
+  --foreground: oklch(96% 0 0);
+
+  --card: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
+  --card-foreground: oklch(96% 0 0);
+
+  --popover: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
+  --popover-foreground: oklch(96% 0 0);
+
+  --primary: oklch(78% 0.115 300);
+  --primary-foreground: oklch(15% 0 0);
+
+  --secondary: color-mix(in oklab, var(--primary) 7%, oklch(25% 0 0));
+  --secondary-foreground: oklch(96% 0 0);
+
+  --muted: color-mix(in oklab, var(--primary) 7%, oklch(24% 0 0));
+  --muted-foreground: oklch(68% 0 0);
+
+  --accent: oklch(28% 0.05 300);
+  --accent-foreground: oklch(85% 0.1 300);
+
+  --destructive: oklch(62% 0.2 27);
+  --destructive-foreground: oklch(98% 0.005 240);
+
+  --success: oklch(72% 0.15 160);
+  --warning: oklch(80% 0.16 80);
+
+  /* On the dark canvas the bright accents already clear AA as text, so the
+     log-level text tokens mirror them (see the :root note above). */
+  --log-info: oklch(75% 0.14 230);
+  --log-success: oklch(72% 0.15 160);
+  --log-warn: oklch(80% 0.16 80);
+  --log-error: oklch(62% 0.2 27);
+
+  --border: color-mix(in oklab, var(--primary) 8%, oklch(28% 0 0));
+  --input: color-mix(in oklab, var(--primary) 7%, oklch(26% 0 0));
+  --ring: oklch(78% 0.115 300);
+
+  --sidebar: color-mix(in oklab, var(--sidebar-primary) 6%, oklch(12% 0 0));
+  --sidebar-foreground: oklch(92% 0 0);
+  --sidebar-primary: oklch(78% 0.115 300);
+  --sidebar-primary-foreground: oklch(15% 0 0);
+  --sidebar-accent: oklch(28% 0.05 300);
+  --sidebar-accent-foreground: oklch(85% 0.1 300);
+  --sidebar-border: color-mix(in oklab, var(--sidebar-primary) 7%, oklch(26% 0 0));
+  --sidebar-ring: oklch(78% 0.115 300);
+  --media-outline: oklch(100% 0 0 / 0.12);
+
+  --shadow-card:
+    0 1px 2px oklch(0% 0 0 / 0.36),
+    0 16px 38px -24px oklch(0% 0 0 / 0.72),
+    inset 0 1px oklch(100% 0 0 / 0.025);
+}
+}

@@ -1,0 +1,612 @@
+use crate::core::{self, Error, sso::Response};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{Mutex, Semaphore, mpsc, oneshot},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tokio_util::sync::CancellationToken;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Delivery {
+    NotSent,
+    Unknown,
+    ServerAccepted,
+    ServerRejected,
+}
+#[derive(Debug, Clone)]
+pub struct RequestError {
+    pub code: &'static str,
+    pub delivery: Delivery,
+}
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code)
+    }
+}
+impl std::error::Error for RequestError {}
+type Reply = std::result::Result<Response, RequestError>;
+type Observer = Box<dyn Fn(&Response) + Send + Sync>;
+/// Retained by the signing owner even if the exchange future is dropped.
+#[derive(Clone, Default)]
+pub(crate) struct WriteState {
+    started: Arc<AtomicBool>,
+    bytes: Arc<AtomicU64>,
+    notify: Arc<tokio::sync::Notify>,
+}
+impl WriteState {
+    pub(crate) fn written(&self) -> bool {
+        self.bytes.load(Ordering::SeqCst) > 0
+    }
+    fn record(&self, n: usize) {
+        self.bytes.fetch_add(n as u64, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    pub(crate) async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.written() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+#[derive(Default)]
+pub struct Traffic {
+    generation: u64,
+    stop: CancellationToken,
+    last_response: std::sync::Mutex<Option<Instant>>,
+    sent: AtomicU64,
+    received: AtomicU64,
+    sent_bytes: AtomicU64,
+    received_bytes: AtomicU64,
+}
+impl Traffic {
+    /// A complete decoded response, not a partial TCP prefix, proves that the
+    /// reader is progressing. The owner sends Alive after 10 seconds of idle
+    /// time, on a 5 second tick, with a 3 second reply deadline.
+    pub fn receive_healthy(&self, generation: u64) -> bool {
+        self.generation == generation
+            && !self.stop.is_cancelled()
+            && self
+                .last_response
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(20))
+    }
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({"available":true,"generation":self.generation,"sent_packets":self.sent.load(Ordering::Relaxed),"received_packets":self.received.load(Ordering::Relaxed),"sent_bytes":self.sent_bytes.load(Ordering::Relaxed),"received_bytes":self.received_bytes.load(Ordering::Relaxed)})
+    }
+}
+struct Pending {
+    command: String,
+    reply: oneshot::Sender<Reply>,
+    written: Arc<AtomicBool>,
+}
+struct Inner {
+    traffic: Arc<Traffic>,
+    observer: std::sync::Mutex<Option<Observer>>,
+    pending: std::sync::Mutex<HashMap<u32, Pending>>,
+    stop: CancellationToken,
+    last_rx: Mutex<Instant>,
+    next: AtomicU32,
+    slots: Arc<Semaphore>,
+    generation: u64,
+    write_bytes: Arc<Semaphore>,
+    final_sequence: AtomicU32,
+}
+pub struct Connection {
+    identity: uuid::Uuid,
+    inner: Arc<Inner>,
+    writer: Mutex<tokio::net::tcp::OwnedWriteHalf>,
+    reader: Option<JoinHandle<()>>,
+    pushes: Mutex<mpsc::Receiver<Response>>,
+}
+impl Connection {
+    pub async fn connect(
+        address: &str,
+        generation: u64,
+        key: Option<[u8; 16]>,
+        cancel: &CancellationToken,
+    ) -> Result<Self, RequestError> {
+        #[cfg(feature = "synthetic-peer")]
+        if !address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|peer| peer.ip().is_loopback())
+        {
+            return Err(RequestError {
+                code: "SYNTHETIC_LOOPBACK_REQUIRED",
+                delivery: Delivery::NotSent,
+            });
+        }
+        let stream = tokio::select! {_ = cancel.cancelled()=>return Err(RequestError{code:"ABORTED",delivery:Delivery::NotSent}),r=timeout(Duration::from_secs(10),TcpStream::connect(address))=>r.map_err(|_|RequestError{code:"CONNECT_TIMEOUT",delivery:Delivery::NotSent})?.map_err(|_|RequestError{code:"CONNECT_FAILED",delivery:Delivery::NotSent})?};
+        stream.set_nodelay(true).map_err(|_| RequestError {
+            code: "CONNECT_FAILED",
+            delivery: Delivery::NotSent,
+        })?;
+        let (mut read, write) = stream.into_split();
+        let (tx, pushes) = mpsc::channel(32);
+        let stop = cancel.child_token();
+        let inner = Arc::new(Inner {
+            traffic: Arc::new(Traffic {
+                generation,
+                stop: stop.clone(),
+                ..Default::default()
+            }),
+            observer: std::sync::Mutex::new(None),
+            pending: std::sync::Mutex::new(HashMap::new()),
+            stop,
+            last_rx: Mutex::new(Instant::now()),
+            next: AtomicU32::new(1),
+            slots: Arc::new(Semaphore::new(64)),
+            write_bytes: Arc::new(Semaphore::new(8 * 1024 * 1024)),
+            generation,
+            final_sequence: AtomicU32::new(0),
+        });
+        let task_inner = inner.clone();
+        let reader = tokio::spawn(async move {
+            let mut received_order = 0u64;
+            let result:core::Result<()> = async {loop {
+            let mut len=[0;4];tokio::select!{_=task_inner.stop.cancelled()=>break,r=read.read_exact(&mut len)=>{r.map_err(|_|Error{code:"CONNECTION_CLOSED"})?;}}
+            *task_inner.last_rx.lock().await=Instant::now();let size=u32::from_be_bytes(len) as usize;
+            core::check((14..=16*1024*1024).contains(&size),"FRAME_SIZE_LIMIT")?;let mut frame=vec![0;size];frame[..4].copy_from_slice(&len);
+            // Frame completion has a deadline; no unbounded half-frame allocation lifetime.
+            tokio::select!{_=task_inner.stop.cancelled()=>break,r=timeout(Duration::from_secs(15),read.read_exact(&mut frame[4..]))=>{r.map_err(|_|Error{code:"FRAME_TIMEOUT"})?.map_err(|_|Error{code:"CONNECTION_CLOSED"})?;}}
+            task_inner.traffic.received.fetch_add(1,Ordering::Relaxed);task_inner.traffic.received_bytes.fetch_add(frame.len() as u64,Ordering::Relaxed);
+            *task_inner.last_rx.lock().await=Instant::now();let mut response=core::sso::decode(&frame,key.as_ref())?;received_order+=1;response.received_order=received_order;
+            *task_inner.traffic.last_response.lock().unwrap()=Some(Instant::now());
+            if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
+            let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
+            if is_push {tx.try_send(response).map_err(|_|Error{code:"PUSH_BACKPRESSURE"})?;continue}
+            let mut pending=task_inner.pending.lock().unwrap();
+            if pending.get(&response.sequence).is_some_and(|p|p.command==response.command && p.written.load(Ordering::SeqCst)) {
+                let final_reply=task_inner.final_sequence.load(Ordering::SeqCst)==response.sequence;
+                if let Some(p)=pending.remove(&response.sequence){let _=p.reply.send(Ok(response));}
+                if final_reply{break}
+            } else {tracing::debug!(operation="response-unmatched",code="RESPONSE_UNMATCHED",generation=task_inner.generation);}
+        }Ok(())}.await;
+            let code = result.err().map_or("ABORTED", |e| e.code);
+            task_inner.stop.cancel();
+            for (_, p) in task_inner.pending.lock().unwrap().drain() {
+                let delivery = if p.written.load(Ordering::SeqCst) {
+                    Delivery::Unknown
+                } else {
+                    Delivery::NotSent
+                };
+                let _ = p.reply.send(Err(RequestError { code, delivery }));
+            }
+            tracing::info!(
+                operation = "connection-close",
+                code,
+                generation = task_inner.generation
+            );
+        });
+        Ok(Self {
+            identity: uuid::Uuid::new_v4(),
+            inner,
+            writer: Mutex::new(write),
+            reader: Some(reader),
+            pushes: Mutex::new(pushes),
+        })
+    }
+    pub fn sequence(&self) -> Result<u32, RequestError> {
+        let v = self.inner.next.fetch_add(1, Ordering::SeqCst);
+        if v == 0 || v > 0x7fff_fffe {
+            self.inner.stop.cancel();
+            return Err(RequestError {
+                code: "SEQUENCE_EXHAUSTED",
+                delivery: Delivery::NotSent,
+            });
+        }
+        Ok(v)
+    }
+    pub fn traffic(&self) -> Arc<Traffic> {
+        self.inner.traffic.clone()
+    }
+    pub fn observe(&self, callback: impl Fn(&Response) + Send + Sync + 'static) {
+        *self.inner.observer.lock().unwrap() = Some(Box::new(callback));
+    }
+    pub fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+    pub(crate) fn identity(&self) -> uuid::Uuid {
+        self.identity
+    }
+    /// A1 ends this cold connection. Stop parsing before a coalesced D2-encrypted push.
+    pub fn finish_after(&self, sequence: u32) {
+        self.inner.final_sequence.store(sequence, Ordering::SeqCst);
+    }
+    pub fn cancelled(&self) -> CancellationToken {
+        self.inner.stop.clone()
+    }
+    pub async fn idle(&self) -> Duration {
+        self.inner.last_rx.lock().await.elapsed()
+    }
+    pub async fn next_push(&self) -> Option<Response> {
+        self.pushes.lock().await.recv().await
+    }
+    pub async fn exchange(
+        &self,
+        seq: u32,
+        command: &str,
+        frame: Vec<u8>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> Reply {
+        self.exchange_tracked(
+            seq,
+            command,
+            frame,
+            deadline,
+            cancel,
+            &WriteState::default(),
+        )
+        .await
+    }
+    pub(crate) async fn exchange_tracked(
+        &self,
+        seq: u32,
+        command: &str,
+        frame: Vec<u8>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+        delivery: &WriteState,
+    ) -> Reply {
+        let _slot = self
+            .inner
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RequestError {
+                code: "REQUEST_QUEUE_FULL",
+                delivery: Delivery::NotSent,
+            })?;
+        if self.inner.stop.is_cancelled() || cancel.is_cancelled() {
+            return Err(RequestError {
+                code: "ABORTED",
+                delivery: Delivery::NotSent,
+            });
+        }
+        if frame.len() > 8 * 1024 * 1024 {
+            return Err(RequestError {
+                code: "WRITE_QUEUE_FULL",
+                delivery: Delivery::NotSent,
+            });
+        }
+        let bytes_permit = self
+            .inner
+            .write_bytes
+            .clone()
+            .try_acquire_many_owned(frame.len() as u32)
+            .map_err(|_| RequestError {
+                code: "WRITE_QUEUE_FULL",
+                delivery: Delivery::NotSent,
+            })?;
+        let (tx, rx) = oneshot::channel();
+        if delivery.started.swap(true, Ordering::SeqCst) {
+            return Err(RequestError {
+                code: "SEQUENCE_REUSED",
+                delivery: Delivery::NotSent,
+            });
+        }
+        let written = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = self.inner.pending.lock().unwrap();
+            if map.contains_key(&seq) {
+                return Err(RequestError {
+                    code: "SEQUENCE_REUSED",
+                    delivery: Delivery::NotSent,
+                });
+            }
+            map.insert(
+                seq,
+                Pending {
+                    command: command.into(),
+                    reply: tx,
+                    written: written.clone(),
+                },
+            );
+        }
+        let complete = Arc::new(AtomicBool::new(false));
+        let _pending_guard = PendingGuard {
+            inner: self.inner.clone(),
+            seq,
+            written: written.clone(),
+            complete: complete.clone(),
+        };
+        let operation = async {
+            let mut writer = self.writer.lock().await;
+            if cancel.is_cancelled() || self.inner.stop.is_cancelled() {
+                return Err(RequestError {
+                    code: "ABORTED",
+                    delivery: Delivery::NotSent,
+                });
+            }
+            let mut offset = 0;
+            while offset < frame.len() {
+                let n = writer
+                    .write(&frame[offset..])
+                    .await
+                    .map_err(|_| RequestError {
+                        code: "WRITE_FAILED",
+                        delivery: if written.load(Ordering::SeqCst) {
+                            Delivery::Unknown
+                        } else {
+                            Delivery::NotSent
+                        },
+                    })?;
+                if n == 0 {
+                    return Err(RequestError {
+                        code: "WRITE_FAILED",
+                        delivery: if written.load(Ordering::SeqCst) {
+                            Delivery::Unknown
+                        } else {
+                            Delivery::NotSent
+                        },
+                    });
+                }
+                // Tokio write is cancellation safe. These bytes definitely left the write API.
+                written.store(true, Ordering::SeqCst);
+                delivery.record(n);
+                offset += n;
+            }
+            self.inner.traffic.sent.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .traffic
+                .sent_bytes
+                .fetch_add(frame.len() as u64, Ordering::Relaxed);
+            complete.store(true, Ordering::SeqCst);
+            drop(bytes_permit);
+            drop(writer);
+            rx.await.map_err(|_| RequestError {
+                code: "CONNECTION_CLOSED",
+                delivery: Delivery::Unknown,
+            })?
+        };
+        let result = tokio::select! {_=cancel.cancelled()=>Err(RequestError{code:"ABORTED",delivery:if written.load(Ordering::SeqCst){Delivery::Unknown}else{Delivery::NotSent}}),
+        r=timeout(deadline,operation)=>r.unwrap_or_else(|_|Err(RequestError{code:"REQUEST_TIMEOUT",delivery:if written.load(Ordering::SeqCst){Delivery::Unknown}else{Delivery::NotSent}}))};
+        self.inner.pending.lock().unwrap().remove(&seq);
+        // Cancellation/timeout after a partial write cannot leave a possibly corrupt stream alive.
+        // Complete writes awaiting an ACK use the special unconfirmed rule below.
+        if result
+            .as_ref()
+            .is_err_and(|e| matches!(e.code, "WRITE_FAILED"))
+        {
+            self.inner.stop.cancel();
+        }
+        result
+    }
+    pub async fn close(mut self) {
+        self.inner.stop.cancel();
+        let _ = self.writer.lock().await.shutdown().await;
+        if let Some(task) = self.reader.take() {
+            let _ = task.await;
+        }
+    }
+}
+struct PendingGuard {
+    inner: Arc<Inner>,
+    seq: u32,
+    written: Arc<AtomicBool>,
+    complete: Arc<AtomicBool>,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.inner.pending.lock().unwrap().remove(&self.seq);
+        if self.written.load(Ordering::SeqCst) && !self.complete.load(Ordering::SeqCst) {
+            self.inner.stop.cancel();
+        }
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.inner.stop.cancel();
+        if let Some(t) = self.reader.take() {
+            t.abort();
+        }
+    }
+}
+pub fn ack_unconfirmed(error: &RequestError) -> bool {
+    error.code == "REQUEST_TIMEOUT" && error.delivery == Delivery::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{codec::sized32, sso};
+    fn reply(seq: u32, command: &str) -> Vec<u8> {
+        let head = [
+            seq.to_be_bytes().to_vec(),
+            vec![0; 4],
+            sized32([]),
+            sized32(command),
+            sized32([]),
+            vec![0; 4],
+            sized32([]),
+        ]
+        .concat();
+        sized32(
+            [
+                13u32.to_be_bytes().to_vec(),
+                vec![0, 0],
+                sized32([]),
+                sized32(head),
+                sized32(4u32.to_be_bytes()),
+            ]
+            .concat(),
+        )
+    }
+    async fn pair() -> (Connection, TcpStream, CancellationToken) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        let addr = l.local_addr().unwrap().to_string();
+        let (c, s) = tokio::join!(Connection::connect(&addr, 1, None, &cancel), l.accept());
+        (c.unwrap(), s.unwrap().0, cancel)
+    }
+    #[tokio::test]
+    async fn receive_health_requires_complete_current_generation_frames() {
+        let (c, mut peer, cancel) = pair().await;
+        let traffic = c.traffic();
+        assert!(!traffic.receive_healthy(1));
+        let response = reply(1, sso::ALIVE);
+        peer.write_all(&response[..4]).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!traffic.receive_healthy(1));
+        let send = async {
+            let mut request = [0; 8];
+            peer.read_exact(&mut request).await.unwrap();
+            peer.write_all(&response[4..]).await.unwrap();
+        };
+        let receive = c.exchange(1, sso::ALIVE, vec![0; 8], Duration::from_secs(2), &cancel);
+        let (_, result) = tokio::join!(send, receive);
+        sso::check_alive(&result.unwrap()).unwrap();
+        assert!(traffic.receive_healthy(1));
+        assert!(!traffic.receive_healthy(2));
+        *traffic.last_response.lock().unwrap() = Some(Instant::now() - Duration::from_secs(21));
+        assert!(!traffic.receive_healthy(1));
+        // A fresh response can restore a silent reader; an old generation and
+        // a closed connection can never inherit this evidence.
+        *traffic.last_response.lock().unwrap() = Some(Instant::now());
+        assert!(traffic.receive_healthy(1));
+        cancel.cancel();
+        assert!(!traffic.receive_healthy(1));
+        c.close().await;
+    }
+    #[tokio::test]
+    async fn sequence_exhaustion_stops_before_signed_int_wrap() {
+        let (c, _peer, _cancel) = pair().await;
+        c.inner.next.store(0x7fff_fffe, Ordering::SeqCst);
+        assert_eq!(c.sequence().unwrap(), 0x7fff_fffe);
+        assert_eq!(c.sequence().unwrap_err().code, "SEQUENCE_EXHAUSTED");
+        assert!(c.cancelled().is_cancelled());
+        c.close().await;
+    }
+    #[tokio::test]
+    async fn ack_unknown_keeps_connection_and_late_reply_is_not_replayed() {
+        let (c, mut peer, cancel) = pair().await;
+        let task = tokio::spawn(async move {
+            let mut b = [0; 8];
+            peer.read_exact(&mut b).await.unwrap();
+            peer.read_exact(&mut b).await.unwrap();
+            peer.write_all(&reply(1, sso::ACK)).await.unwrap();
+            peer.write_all(&reply(2, "Wrong.Command")).await.unwrap();
+            for byte in reply(2, sso::ALIVE) {
+                peer.write_all(&[byte]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let e = c
+            .exchange(1, sso::ACK, vec![0; 8], Duration::from_millis(20), &cancel)
+            .await
+            .err()
+            .unwrap();
+        assert!(ack_unconfirmed(&e));
+        assert_eq!(e.delivery, Delivery::Unknown);
+        assert!(!c.cancelled().is_cancelled());
+        assert!(c.inner.pending.lock().unwrap().is_empty());
+        let r = c
+            .exchange(2, sso::ALIVE, vec![0; 8], Duration::from_secs(2), &cancel)
+            .await
+            .unwrap();
+        sso::check_alive(&r).unwrap();
+        assert!(!c.cancelled().is_cancelled());
+        c.close().await;
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn dropped_future_releases_slot_without_replay() {
+        let (c, mut peer, cancel) = pair().await;
+        let mut future =
+            Box::pin(c.exchange(1, sso::ACK, vec![0; 8], Duration::from_secs(30), &cancel));
+        let mut b = [0; 8];
+        tokio::select! {_=peer.read_exact(&mut b)=>{},r=&mut future=>panic!("unexpected response {}",r.is_ok())};
+        drop(future);
+        assert!(c.inner.pending.lock().unwrap().is_empty());
+        assert_eq!(c.inner.slots.available_permits(), 64);
+        assert_eq!(c.inner.write_bytes.available_permits(), 8 * 1024 * 1024);
+        assert!(!c.cancelled().is_cancelled());
+        c.close().await;
+    }
+    #[tokio::test]
+    async fn cancelled_before_write_is_not_sent() {
+        let (c, mut peer, cancel) = pair().await;
+        let request = CancellationToken::new();
+        request.cancel();
+        let e = c
+            .exchange(1, sso::ACK, vec![0; 8], Duration::from_secs(1), &request)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.delivery, Delivery::NotSent);
+        let mut b = [0; 8];
+        assert!(
+            timeout(Duration::from_millis(20), peer.read_exact(&mut b))
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        c.close().await;
+    }
+    #[tokio::test]
+    async fn cancellation_after_write_is_unknown_and_never_replays() {
+        let (c, mut peer, _) = pair().await;
+        let request = CancellationToken::new();
+        let mut future =
+            Box::pin(c.exchange(1, sso::SEND, vec![0; 8], Duration::from_secs(2), &request));
+        let mut bytes = [0; 8];
+        tokio::select! {
+            _ = peer.read_exact(&mut bytes) => {},
+            result = &mut future => panic!("unexpected early response: {}", result.is_ok()),
+        }
+        request.cancel();
+        let error = future.await.err().unwrap();
+        assert_eq!(error.delivery, Delivery::Unknown);
+        assert!(c.inner.pending.lock().unwrap().is_empty());
+        peer.write_all(&reply(1, sso::SEND)).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(30), peer.read_exact(&mut bytes))
+                .await
+                .is_err()
+        );
+        assert!(!c.cancelled().is_cancelled());
+        assert_eq!(c.inner.slots.available_permits(), 64);
+        c.close().await;
+    }
+    #[tokio::test]
+    async fn a1_final_reply_ends_reader_before_coalesced_unknown_key_frame() {
+        let (c, mut peer, cancel) = pair().await;
+        c.finish_after(1);
+        let task = tokio::spawn(async move {
+            let mut b = [0; 8];
+            peer.read_exact(&mut b).await.unwrap();
+            let frames = [reply(1, "wtlogin.login"), sized32(vec![0; 20])].concat();
+            peer.write_all(&frames).await.unwrap();
+        });
+        assert!(
+            c.exchange(
+                1,
+                "wtlogin.login",
+                vec![0; 8],
+                Duration::from_secs(2),
+                &cancel
+            )
+            .await
+            .is_ok()
+        );
+        c.close().await;
+        task.await.unwrap();
+    }
+}

@@ -1,32 +1,54 @@
 # Tong.Bot
 
-独立 QQ 协议客户端。ASP.NET Core 承载账号实例、管理 API、OneBot v11 和 React/Vite 生产静态资源。客户端不需要官方 QQ 进程、注入、Hook 或 `wrapper.node`。Tong.sign 是独立部署的签名服务，不包含在本项目中。
+独立 QQ 协议客户端。生产后端使用从 SnowLuma.sign 迁移并适配的 Rust 协议与 OneBot 实现，提供 Tong.Bot 管理 API，并由 Rust 服务托管 React/Vite 静态页面。客户端不需要官方 QQ 进程、注入、Hook 或 `wrapper.node`。签名只调用外部 API，仅使用 Tong.sign；仓库不包含内置 sign 算法或签名服务。
+
+## 项目结构
+
+仓库根目录是 Rust Cargo workspace，后端统一位于 `crates/`，前端位于 `web/`。下述命令都在仓库根目录执行。
+
+```text
+Cargo.toml / Cargo.lock / rust-toolchain.toml
+crates/
+  core/          QQ 协议编码、登录/传输加密和外部签名响应类型
+  runtime/       账号、登录、网络、存储与签名服务连接
+  server/        Tong.Bot 服务入口、管理 API、OneBot 与静态页面
+  client/        辅助 Rust 客户端
+  media-tool/    音频转换辅助工具
+web/             React 管理台，构建输出 web/dist/
+docs/            接口合同、部署说明与验证记录
+scripts/         启动和集成检查脚本
+```
+
+默认 Cargo 成员是 `tong-server`，构建产物位于根目录 `target/`；测试按 crate 放在源码单元测试和各自的 `tests/` 中。
+
+项目自身统一使用 Tong 命名：Rust 包和程序为 `tong-*`，前端组件位于 `web/src/tong/`，账号迁移文件为 `.tongaccount`。辅助客户端使用 `TONG_RESTART_ACCOUNTS` 和 `TONG_BUILD_ID`，合成对端使用 `TONG_SYNTHETIC_PORT` 和 `TONG_SYNTHETIC_WEB_PORT`。本项目尚未投产，不提供旧名称或旧数据格式的兼容支持；迁入代码的来源、版权和许可声明保留原名称。
 
 ## 开发运行
 
-需要 .NET SDK 10 和 Node.js 24（Node 仅用于构建网页）。
+需要 Rust 1.97.1 和 Node.js 24（Node 仅用于构建网页）。可选音频工具 `tong-media-tool` 还需要 C 编译环境和 libclang；默认后端构建不包含该工具。
 
 ```powershell
 npm ci --prefix web
 npm run build --prefix web
-dotnet build src/Tong.Bot/Tong.Bot.csproj -c Release -p:IsAotCompatible=false
-dotnet run --project tests/Tong.Bot.Tests -c Release -p:IsAotCompatible=false
+cargo build --locked -p tong-server
+cargo test --locked -p tong-core -p tong-runtime -p tong-server
 ```
 
-通过私有环境设置 `TONG_BOT_ADMIN_USERNAME` 和 `TONG_BOT_ADMIN_PASSWORD`（至少 12 个字符），首次启动生成管理员哈希。已有管理员不会被环境变量覆盖。
+直接启动，无需配置管理员或签名环境变量：
 
 ```powershell
-$env:ASPNETCORE_URLS = 'http://127.0.0.1:8080'
-$env:TONG_BOT_ADMIN_ORIGIN = 'http://127.0.0.1:8080'
-$env:TONG_BOT_DATA = 'F:\private\tong-bot-data'
-dotnet run --no-build --project src/Tong.Bot/Tong.Bot.csproj -c Release
+cargo run --locked -p tong-server
 ```
 
-打开 `http://127.0.0.1:8080/admin/`。配置好 Tong.sign 后，在管理台新建实例并启动，使用本轮生成的二维码登录。
+打开 `http://127.0.0.1:8080/admin/`，首次访问创建管理员账号与密码（至少 12 个字符），登录后填写Tong.sign API 根地址和密钥。可先测试连接，再保存并进入控制台；也可稍后在“系统设置 → 签名服务”完成。随后新建 QQ 实例并扫码登录。
 
-`TONG_BOT_SIGN_URL` 使用部署地址的 `/api/` 前缀；固定 Bearer token 使用 `TONG_BOT_SIGN_TOKEN` 或 `TONG_BOT_SIGN_TOKEN_FILE`。网页只调用本后端。`TONG_BOT_ONEBOT_TOKEN` 是旧兼容入口的独立机器人接口凭据，至少 16 个字符；没有配置时旧兼容入口不开放。网页节点使用各自的独立凭据。真实环境不要使用测试凭据。
+数据默认保存在当前目录 `.private/tong-client`，静态目录默认 `web/dist`。可用 `--data-dir`、`--ui-dir`、`--host`、`--port` 指定部署路径与监听地址。管理员哈希与签名配置落盘，重启恢复；系统设置支持修改管理员密码并撤销旧会话。
 
-OneBot 连接现在可直接在网页“OneBot 连接”中新增、编辑、启停和删除。按账号配置 HTTP API / 正向 WS / 反向 WS / HTTP 上报、地址/端口、独立 token 和连接参数，保存即生效并在重启后恢复。网页节点不依赖上述旧环境变量入口，详见 [网页配置说明](docs/onebot-web-config.md)。
+签名仅调用 Tong.sign，旧签名适配已删除。更换签名服务前必须停止所有运行中的账号。旧环境变量仅在尚无持久化配置时导入，之后以网页保存值为准。已有 Tong.sign 配置继续有效；已保存的旧签名配置会停用，需在网页重新填写 Tong.sign 地址和密钥。
+
+OneBot 连接现在可直接在网页“OneBot 连接”中新增、编辑、启停和删除。按账号配置 HTTP API / 正向 WS / 反向 WS / HTTP 上报、地址/端口、独立 token 和连接参数，保存即生效并在重启后恢复。旧环境变量入口已经移除，详见 [网页配置说明](docs/onebot-web-config.md)。
+
+管理台默认进入运行概览，集中展示账号、连接、签名服务和最近日志。账号使用紧凑表格，连接按账号与类型筛选，调试提供请求/响应工作区与接口目录；支持浅色、深色及手机布局。
 
 ## 部署与接口
 
@@ -39,8 +61,8 @@ OneBot 连接现在可直接在网页“OneBot 连接”中新增、编辑、启
 - [来源与许可](THIRD_PARTY_NOTICES.md)
 - [验证记录](docs/validation.md)
 
-本轮本机实机部署运行在 `http://127.0.0.1:18084/admin/`，使用 `.private/migrated/app-web-connections` 发布目录与 `.private/migrated/private-data` 独立数据目录。初始管理员用户名及随机密码在忽略的 `.private/migrated/settings.json`，不提交、不公开。源实例已停止，只有迁移后的账号运行。重新启动此本机部署使用 `scripts/start-live.ps1` 的 `-ConfigurationFile .private/migrated/settings.json -DeploymentDirectory .private/migrated/app-web-connections`，另通过 `-Dotnet` 指定已安装运行时。脚本拒绝重复启动同一已记录进程。
+本机开发和 HTTP 验证使用 Rust `tong-server`；`scripts/start-live.ps1` 从私有配置启动已构建的 Rust 发布版，`scripts/start-test-deployments.ps1` 可启动两个隔离实例验证管理 API。测试凭据保存在忽略的 `.private` 目录中，不要提交或公开。
 
-QQ profile 和宿主 OS 是两个概念。客户端目标宿主为 .NET 10 支持的 Linux x64、Windows x64、macOS；实际验收范围以验证记录为准。Tong.sign 完整 Linux/Mac profile 能力要求 Linux x64 签名宿主。健康、QQ 在线、签名 token 就绪和 OneBot 节点连接分别展示。
+QQ profile 和宿主 OS 是两个概念。当前 Rust 服务仅创建 Linux profile，并以 Linux x64 作为生产部署目标；在其他宿主上的构建不代表 QQ 登录/签名能力受支持。健康、QQ 在线、签名可用和 OneBot 节点连接分别展示。
 
-不实现 Milky、OneBot v12、MCP、QQ 注入或 SnowLuma 原生组件。原创前端按用户确认参考功能独立实现，不包含 SnowLuma 受限源码和品牌资源。尚未实现的 OneBot action、消息段及字段明确拒绝，不返回伪造成功。
+不实现 Milky、OneBot v12、MCP、QQ 注入或 SnowLuma 原生组件。前端迁入并适配 SnowLuma 的主题、基础控件、登录背景及控制台框架；保留其原始许可和来源声明，详见 [前端来源记录](docs/frontend-source.md)。尚未实现的 OneBot action、消息段及字段明确拒绝，不返回伪造成功。

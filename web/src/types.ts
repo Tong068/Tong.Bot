@@ -5,25 +5,48 @@ export interface InstanceStatus {
   id: string; displayName: string; profile: string; device: DeviceIdentity;
   uin: number; nickname: string; state: string; connected: boolean; online: boolean;
   tokenReady: boolean; signHealthy: boolean; error: string | null; hasTickets: boolean;
+  transferSuspended?: boolean;
   oneBotState?: string; oneBotConnected?: boolean; oneBotAvailable?: boolean; signConfigured?: boolean;
+  signState?: SignStatus['state'];
 }
 export interface QqLog {
+  eventId?: string; streamId?: string;
   time: string; instanceId: string; account: number; direction: string; kind: string;
   chatType: string; chatId: number; chatName: string; senderId: number; senderName: string;
   summary: string; code?: string | null;
 }
 export interface DiagnosticEvent {
+  streamId?: string;
   sequence: number; time: string; kind: string; instanceId: string | null; data: unknown;
 }
 export interface ActionDescriptor {
+  category?: string; readOnly?: boolean; stream?: boolean; invariants?: string[];
+  examples?: { summary?: string; notes?: string; params?: Record<string, unknown> }[];
   action: string; description: string; parameters: Record<string, unknown>;
-  example: Record<string, unknown>; returns: Record<string, unknown>;
+  example: Record<string, unknown>; returns: unknown;
+  returnsDescription?: string;
+  aliases?: string[]; coverage?: string; reason?: string;
+}
+export interface OneBotCatalogActionParameter {
+  name: string; type?: string; required?: boolean; default?: unknown;
+  desc?: string; description?: string; role?: string; schema?: Record<string, unknown>;
+  values?: (string | number)[];
+}
+export interface OneBotCatalogAction {
+  category?: string; readOnly?: boolean; stream?: boolean; invariants?: string[];
+  name: string; aliases?: string[]; summary?: string; returns?: string;
+  params?: OneBotCatalogActionParameter[];
+  examples?: { summary?: string; notes?: string; params?: Record<string, unknown> }[];
+  returnsSchema?: unknown; coverage?: string; reason?: string;
 }
 export interface Session { authenticated: boolean; csrf?: string; username?: string; initialized?: boolean }
 export interface MigrationPreview {
   previewId: string; account: string; profile: string; deviceName: string; conditions: string[];
 }
-export interface OneBotResponse { status: string; retcode: number; data: unknown; message?: string; wording?: string; echo?: unknown }
+export interface OneBotResponse {
+  status: string; retcode: number; data: unknown; message?: string; wording?: string; echo?: unknown;
+  delivery?: string; upload_delivery?: string; batch_delivery?: string; upload_batch_delivery?: string; previous_delivery?: string;
+}
 export interface NodeStatus {
   id?: string; name?: string; kind?: string; type?: string; state?: string; status?: string;
   configured?: boolean; healthy?: boolean; connected?: boolean; error?: string | null;
@@ -43,10 +66,10 @@ export interface ConnectionInput extends ConnectionFields {
   revision?: number; accessToken?: string; httpSecret?: string;
 }
 export interface SignStatus {
+  state?: 'unconfigured' | 'checking' | 'healthy' | 'unhealthy'; checkedAt?: number | null;
   configured: boolean; healthy: boolean; error: string | null; hostOs?: string | null; hostArch?: string | null;
   profiles: { profile: string; available: boolean; transport: string }[];
 }
 export const PROFILES = [
   { value: 'linux-x64-3.2.35-54395', label: 'Linux · 3.2.35 (54395)' },
-  { value: 'macos-x64-7.0.3-54395', label: 'macOS · 7.0.3 (54395)' },
 ];

@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
+    <script>
+      (() => {
+        let mode = 'system';
+        try { const saved = localStorage.getItem('tong.theme'); if (saved === 'light' || saved === 'dark') mode = saved; } catch {}
+        const dark = mode === 'dark' || (mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', dark);
+        document.documentElement.dataset.theme = mode;
+        document.documentElement.dataset.resolvedTheme = dark ? 'dark' : 'light';
+        document.querySelector('meta[name="color-scheme"]').content = mode === 'system' ? 'light dark' : mode;
+      })();
+    </script>
     <meta name="description" content="Tong 账号、连接与消息管理控制台" />
     <title>Tong · 管理控制台</title>
   </head>

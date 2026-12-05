@@ -3,8 +3,9 @@ import { Check, Copy, X } from 'lucide-react';
 import { errorText } from './api';
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactElement<{ id?: string; 'aria-describedby'?: string }> }) {
-  const id = useId();
-  return <div className="field"><label htmlFor={id}>{label}</label>{cloneElement(Children.only(children), { id, ...(hint ? { 'aria-describedby': `${id}-hint` } : {}) })}{hint && <small id={`${id}-hint`}>{hint}</small>}</div>;
+  const generated = useId(); const id = children.props.id ?? generated;
+  const described = [children.props['aria-describedby'], hint ? `${id}-hint` : ''].filter(Boolean).join(' ');
+  return <div className="field"><label htmlFor={id}>{label}</label>{cloneElement(Children.only(children), { id, 'aria-describedby': described || undefined })}{hint && <small id={`${id}-hint`}>{hint}</small>}</div>;
 }
 export function Notice({ children, kind = 'info' }: { children?: ReactNode; kind?: 'info' | 'error' | 'success' | 'warning' }) {
   return children ? <div className={`notice ${kind}`} role={kind === 'error' ? 'alert' : 'status'}>{children}</div> : null;
@@ -15,17 +16,24 @@ export function Badge({ children, tone = 'neutral' }: { children: ReactNode; ton
 export function Empty({ title, children }: { title: string; children: ReactNode }) {
   return <div className="empty"><h3>{title}</h3><p>{children}</p></div>;
 }
-export function Modal({ title, children, onClose, wide = false }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
+export function Modal({ title, children, onClose, wide = false, drawer = false }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean; drawer?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null); const titleId = useId();
+  // Capture before React commits autofocus inside the dialog.
+  const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
   const close = useRef(onClose); close.current = onClose;
   useEffect(() => {
     const dialog = ref.current!;
     const listener = () => { dialog.returnValue = ''; close.current(); };
     dialog.addEventListener('close', listener); dialog.showModal();
-    return () => { dialog.removeEventListener('close', listener); dialog.close(); };
+    return () => {
+      dialog.removeEventListener('close', listener); dialog.close();
+      queueMicrotask(() => {
+        if (!dialog.isConnected && opener.current?.isConnected && !document.querySelector('dialog[open]')) opener.current.focus();
+      });
+    };
   }, []);
-  return <dialog ref={ref} className={wide ? 'modal wide' : 'modal'} aria-labelledby={titleId}>
-    <header className="modal-heading"><h1 id={titleId}>{title}</h1><button className="icon-button" aria-label="关闭窗口" onClick={() => ref.current?.close()}><X size={20} /></button></header>{children}
+  return <dialog ref={ref} className={`modal${wide ? ' wide' : ''}${drawer ? ' drawer' : ''}`} aria-labelledby={titleId}>
+    <header className="modal-heading"><h1 id={titleId}>{title}</h1><button type="button" className="icon-button" aria-label="关闭窗口" onClick={() => ref.current?.close()}><X size={20} /></button></header>{children}
   </dialog>;
 }
 export function useOperation() {
