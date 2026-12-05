@@ -855,11 +855,110 @@ async fn configuration_failure_restores_bound_listener_and_preserves_token() {
     assert_eq!(restored[0]["revision"], created["revision"]);
     drop(occupied);
 
+    // No token, a one-character token, and a token beyond the former upper
+    // bound must work through both real loopback listeners.
+    use tokio_tungstenite::tungstenite::{Error as WsError, client::IntoClientRequest};
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    drop(ws_listener);
+    let mut ws_input = input.clone();
+    ws_input["name"] = json!("synthetic-ws");
+    ws_input["kind"] = json!("forward_ws");
+    ws_input["port"] = json!(ws_port);
+    ws_input.as_object_mut().unwrap().remove("accessToken");
+    ws_input.as_object_mut().unwrap().remove("revision");
+    let ws_created = request(reqwest::Method::POST, "/admin/api/onebot/connections")
+        .json(&ws_input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_created.status(), 200);
+    let mut ws_view = ws_created.json::<Value>().await.unwrap();
+    assert_eq!(ws_view["hasAccessToken"], false);
+    let ws_id = ws_view["id"].as_str().unwrap().to_owned();
+    let ws_url = format!("ws://127.0.0.1:{ws_port}/ws");
+    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    socket.close(None).await.unwrap();
+
+    input["port"] = json!(port);
+    let mut current = created.clone();
+    for token in [String::new(), "x".into(), "a".repeat(4097)] {
+        input["accessToken"] = json!(token);
+        input["revision"] = current["revision"].clone();
+        ws_input["accessToken"] = json!(token);
+        ws_input["revision"] = ws_view["revision"].clone();
+        for (connection_id, payload, view) in [
+            (id, &input, &mut current),
+            (ws_id.as_str(), &ws_input, &mut ws_view),
+        ] {
+            let updated = request(
+                reqwest::Method::PUT,
+                &format!("/admin/api/onebot/connections/{connection_id}"),
+            )
+            .json(payload)
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(updated.status(), 200);
+            *view = updated.json::<Value>().await.unwrap();
+            assert_eq!(view["hasAccessToken"], !token.is_empty());
+        }
+        let unauthed_status = if token.is_empty() { 200 } else { 401 };
+        for authorization in [None, Some("Bearer incorrect")] {
+            let mut invoke = client.post(&api).json(&json!({"action":"get_status"}));
+            if let Some(authorization) = authorization {
+                invoke = invoke.header(reqwest::header::AUTHORIZATION, authorization);
+            }
+            assert_eq!(invoke.send().await.unwrap().status(), unauthed_status);
+
+            let mut ws_request = ws_url.as_str().into_client_request().unwrap();
+            if let Some(authorization) = authorization {
+                ws_request.headers_mut().insert(
+                    reqwest::header::AUTHORIZATION,
+                    authorization.parse().unwrap(),
+                );
+            }
+            match tokio_tungstenite::connect_async(ws_request).await {
+                Ok((mut socket, _)) if token.is_empty() => socket.close(None).await.unwrap(),
+                Err(WsError::Http(response)) if !token.is_empty() => {
+                    assert_eq!(response.status(), 401);
+                }
+                _ => panic!("WebSocket token authentication result differed from HTTP"),
+            }
+        }
+        if !token.is_empty() {
+            let result = client
+                .post(&api)
+                .bearer_auth(&token)
+                .json(&json!({"action":"get_status"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(result.status(), 200);
+            let mut ws_request = ws_url.as_str().into_client_request().unwrap();
+            ws_request.headers_mut().insert(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let (mut socket, _) = tokio_tungstenite::connect_async(ws_request).await.unwrap();
+            socket.close(None).await.unwrap();
+        }
+    }
+
+    let deleted = request(
+        reqwest::Method::DELETE,
+        &format!("/admin/api/onebot/connections/{ws_id}"),
+    )
+    .json(&json!({"revision":ws_view["revision"]}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(deleted.status(), 200);
     let deleted = request(
         reqwest::Method::DELETE,
         &format!("/admin/api/onebot/connections/{id}"),
     )
-    .json(&json!({"revision":created["revision"]}))
+    .json(&json!({"revision":current["revision"]}))
     .send()
     .await
     .unwrap();

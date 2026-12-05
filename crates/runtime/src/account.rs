@@ -19,6 +19,12 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 mod recent;
+#[cfg(test)]
+use crate::core as test_core;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/tong.rs"]
+mod signing_fixture;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -655,6 +661,23 @@ impl Account {
         cancel: &CancellationToken,
         mut initial_signer: Option<crate::remote::Context>,
     ) -> Result<()> {
+        let result = self
+            .run_connections(&session, store, cancel, &mut initial_signer)
+            .await;
+        // Complete normal teardown before releasing the local account owner.
+        // Context::drop remains a fallback for forced cancellation only.
+        if let Some(mut signer) = initial_signer {
+            signer.close().await;
+        }
+        result
+    }
+    async fn run_connections(
+        &self,
+        session: &Session,
+        store: &Store,
+        cancel: &CancellationToken,
+        initial_signer: &mut Option<crate::remote::Context>,
+    ) -> Result<()> {
         let mut seen = VecDeque::new();
         for attempt in 0..=3 {
             if cancel.is_cancelled() {
@@ -673,7 +696,7 @@ impl Account {
             }
             self.state("connecting", "ACCOUNT_CONNECTING").await;
             let result = self
-                .connected(&session, store, cancel, &mut seen, &mut initial_signer)
+                .connected(session, store, cancel, &mut seen, initial_signer)
                 .await;
             // A completed connection cannot authorize HTTP operations while the
             // owner waits to reconnect. The last heartbeat belongs to that socket.
@@ -890,8 +913,7 @@ impl Account {
         *self.sender.lock().await = None;
         conn.close().await;
         // A TCP reconnect retains this owner's authenticated signing SDK.
-        // The next connection advances its generation; final owner teardown
-        // closes the context through Context::drop.
+        // The next connection advances its generation; run awaits final close.
         *initial_signer = signer.lock().await.take();
         if let Some(owner) = initial_signer.as_mut() {
             owner.unresolved().await.map_err(convert)?;
@@ -996,13 +1018,16 @@ fn registration(s: &Session, store: &Store) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    #[test]
-    fn ticket_file_is_bounded_canonical_and_never_saved_authentication() {
+    fn session_fixture() -> serde_json::Value {
         let uid = hex::encode(codec::bytes(
             9,
             codec::bytes(11, codec::bytes(1, "u_synthetic")),
         ));
-        let good = json!({"schema":1,"format":"Tong/session/v1","profile":core::PROFILE,"phase":"tickets-issued","deviceId":"1234567890abcdef1234567890abcdef","deviceName":"synthetic","ssoAppId":537403759,"uin":"12345678","authenticated":false,"registered":false,"d2":"01","d2Key":"07070707070707070707070707070707","tgt":"02","ticketTlvs":{"323":"01","773":"07070707070707070707070707070707","266":"02","1347":uid},"outerTlvs":{},"signingMode":2});
+        json!({"schema":1,"format":"Tong/session/v1","profile":core::PROFILE,"phase":"tickets-issued","deviceId":"1234567890abcdef1234567890abcdef","deviceName":"synthetic","ssoAppId":537403759,"uin":"12345678","authenticated":false,"registered":false,"d2":"01","d2Key":"07070707070707070707070707070707","tgt":"02","ticketTlvs":{"323":"01","773":"07070707070707070707070707070707","266":"02","1347":uid},"outerTlvs":{},"signingMode":2})
+    }
+    #[test]
+    fn ticket_file_is_bounded_canonical_and_never_saved_authentication() {
+        let good = session_fixture();
         let s = Session::parse(&serde_json::to_vec(&good).unwrap()).unwrap();
         let saved = serde_json::to_value(s).unwrap();
         assert!(saved.get("issuedAt").is_none());
@@ -1025,6 +1050,37 @@ mod session_tests {
             assert!(Session::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
         }
         assert!(Session::parse(&vec![b' '; 1024 * 1024 + 1]).is_err());
+    }
+    #[tokio::test]
+    async fn terminal_run_waits_for_signing_release_before_immediate_restart() {
+        for cancelled in [false, true] {
+            let f = signing_fixture::fixture().await;
+            let endpoint = crate::remote::Endpoint::new_tong(&f.url, "fixture").unwrap();
+            let device = crate::device::Device::generate("fixture").unwrap();
+            let signer = endpoint.open(&device, "0").await.unwrap();
+            f.state.lock().unwrap().delay = Some("close".into());
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join(".private/account");
+            let store = Store::acquire(&root).unwrap();
+            let account = Account::new(root, Events::new(), false);
+            let cancel = CancellationToken::new();
+            if cancelled {
+                cancel.cancel();
+            }
+            let mut session = Session::parse(&serde_json::to_vec(&session_fixture()).unwrap()).unwrap();
+            session.device_id = device.device_id.clone();
+            let result = account.run(session, &store, &cancel, Some(signer)).await;
+            if cancelled {
+                result.unwrap();
+            } else {
+                // Failure before TCP connection must also release the signer.
+                assert_eq!(result.unwrap_err().code, "ACCOUNT_DEVICE_MISSING");
+            }
+            assert_eq!(f.state.lock().unwrap().phase, "Closed");
+            f.state.lock().unwrap().generation = 0;
+            let mut restarted = endpoint.open(&device, "0").await.unwrap();
+            restarted.close().await;
+        }
     }
 }
 #[cfg(test)]

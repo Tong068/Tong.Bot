@@ -84,7 +84,7 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
   useEffect(() => { if (op.error) errorSummary.current?.focus(); }, [op.error]);
   async function submit() {
     await op.run(async () => {
-      const input = createConnectionInput(fields, token, secret, base); const validation = validateConnection(input, base);
+      const input = createConnectionInput(fields, token, secret, base); const validation = validateConnection(input);
       if (validation) throw new Error(validation);
       try {
         const saved = base ? await api.updateConnection(base.id, { ...input, revision: base.revision }) : await api.createConnection(input);
@@ -112,8 +112,8 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
         {isListener(kind) ? <><Field label="监听 IP（必填）" hint="IPv4 或 IPv6，例如 127.0.0.1、0.0.0.0、::1。"><input name="host" required maxLength={64} autoCorrect="off" autoCapitalize="none" spellCheck={false} value={fields.host} onChange={e => set('host', e.target.value)} /></Field><Field label="监听端口（必填）"><input name="port" type="number" required min={1024} max={65535} step={1} inputMode="numeric" value={fields.port || ''} onChange={e => set('port', Number(e.target.value))} /></Field></> : <Field label="目标 URL（必填）" hint="不能包含用户名、密码、查询参数或片段；认证请使用下方令牌与签名密钥。"><input name="url" type="url" required maxLength={2048} autoCorrect="off" autoCapitalize="none" spellCheck={false} placeholder={kind === 'reverse_ws' ? 'wss://example.com/onebot' : 'https://example.com/events'} value={fields.url} onChange={e => set('url', e.target.value)} /></Field>}
       </fieldset>
       <fieldset disabled={op.busy}><legend>认证</legend>
-        <SecretField name="accessToken" label="访问令牌" hasValue={base?.hasAccessToken ?? false} editing={!!base} required={!base?.hasAccessToken && kind !== 'http_post'} allowClear={kind === 'http_post'} value={token} onChange={value => { setToken(value); op.setError(''); }} />
-        {kind === 'http_post' && <SecretField name="httpSecret" label="HTTP 签名密钥" hasValue={base?.hasHttpSecret ?? false} editing={!!base} allowClear value={secret} onChange={value => { setSecret(value); op.setError(''); }} />}
+        <SecretField name="accessToken" label="访问令牌" hasValue={base?.hasAccessToken ?? false} editing={!!base} value={token} onChange={value => { setToken(value); op.setError(''); }} />
+        {kind === 'http_post' && <SecretField name="httpSecret" label="HTTP 签名密钥" hasValue={base?.hasHttpSecret ?? false} editing={!!base} value={secret} onChange={value => { setSecret(value); op.setError(''); }} />}
       </fieldset>
       <details className="advanced-settings"><summary>高级设置</summary><fieldset disabled={op.busy}><legend className="sr-only">连接行为</legend>
         <Field label="心跳间隔（秒）"><input name="heartbeatSeconds" type="number" min={5} max={3600} step={1} required value={fields.heartbeatSeconds || ''} onChange={e => set('heartbeatSeconds', Number(e.target.value))} /></Field>
@@ -128,12 +128,12 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
   </Modal>;
 }
 
-function SecretField({ name, label, hasValue, editing, allowClear = false, required = false, value, onChange }: {
-  name: 'accessToken' | 'httpSecret'; label: string; hasValue: boolean; editing: boolean; allowClear?: boolean; required?: boolean; value: SecretEdit; onChange: (value: SecretEdit) => void;
+function SecretField({ name, label, hasValue, editing, value, onChange }: {
+  name: 'accessToken' | 'httpSecret'; label: string; hasValue: boolean; editing: boolean; value: SecretEdit; onChange: (value: SecretEdit) => void;
 }) {
   const [visible, setVisible] = useState(false); const id = useId();
-  const hint = value.mode === 'clear' ? '保存时清空此密钥。' : value.mode === 'replace' ? '保存后替换旧值，请同步更新接入应用。' : hasValue ? '已有密钥，留空保持。旧密钥不会回显。' : required ? '必填，16–4096 个可见 ASCII 字符，不含空格。' : '可选，留空不设置。';
-  return <div className="secret-field"><Field label={`${label}${required ? '（必填）' : ''}`} hint={`${hint}${name === 'accessToken' && !required ? ' 新令牌需为 16–4096 个可见 ASCII 字符，不含空格。' : ''}`}><input name={name} type={visible ? 'text' : 'password'} autoComplete="new-password" autoCorrect="off" autoCapitalize="none" spellCheck={false} required={required} minLength={name === 'accessToken' ? 16 : undefined} maxLength={4096} value={value.value} onChange={e => onChange({ mode: e.target.value ? 'replace' : 'keep', value: e.target.value })} placeholder={hasValue ? '已设置，留空保持' : '输入新密钥'} /></Field><div className="secret-tools"><button type="button" aria-pressed={visible} onClick={() => setVisible(current => !current)}>{visible ? <EyeOff size={16} /> : <Eye size={16} />}{visible ? '隐藏' : '显示'}{label}</button><button type="button" onClick={() => onChange({ mode: 'replace', value: newSecret() })}><RotateCw size={16} />{editing ? '轮换' : '生成'}{label}</button>{value.value && <CopyButton text={value.value} label={`复制新${label}`} />}{editing && (value.mode !== 'keep') && <button type="button" onClick={() => { onChange({ mode: 'keep', value: '' }); setVisible(false); }}>保留原{label}</button>}</div>{editing && hasValue && allowClear && <div className="connection-check"><input id={id} name={`${name}Clear`} type="checkbox" checked={value.mode === 'clear'} onChange={e => { onChange({ mode: e.target.checked ? 'clear' : 'keep', value: '' }); setVisible(false); }} /><label htmlFor={id}>清空已保存的{label}</label></div>}</div>;
+  const hint = value.mode === 'clear' ? '保存时清空此密钥。' : value.mode === 'replace' ? '保存后替换旧值，请同步更新接入应用。' : hasValue ? '已有密钥，留空保持。旧密钥不会回显。' : name === 'accessToken' ? '可选，留空不启用令牌认证。' : '可选，留空不设置。';
+  return <div className="secret-field"><Field label={label} hint={`${hint}${name === 'accessToken' ? ' 长度不限，仅限可见 ASCII 字符，不含空格。' : ''}`}><input name={name} type={visible ? 'text' : 'password'} autoComplete="new-password" autoCorrect="off" autoCapitalize="none" spellCheck={false} maxLength={name === 'httpSecret' ? 4096 : undefined} value={value.value} onChange={e => onChange({ mode: e.target.value ? 'replace' : 'keep', value: e.target.value })} placeholder={hasValue ? '已设置，留空保持' : '输入新密钥'} /></Field><div className="secret-tools"><button type="button" aria-pressed={visible} onClick={() => setVisible(current => !current)}>{visible ? <EyeOff size={16} /> : <Eye size={16} />}{visible ? '隐藏' : '显示'}{label}</button><button type="button" onClick={() => onChange({ mode: 'replace', value: newSecret() })}><RotateCw size={16} />{editing ? '轮换' : '生成'}{label}</button>{value.value && <CopyButton text={value.value} label={`复制新${label}`} />}{editing && (value.mode !== 'keep') && <button type="button" onClick={() => { onChange({ mode: 'keep', value: '' }); setVisible(false); }}>保留原{label}</button>}</div>{editing && hasValue && <div className="connection-check"><input id={id} name={`${name}Clear`} type="checkbox" checked={value.mode === 'clear'} onChange={e => { onChange({ mode: e.target.checked ? 'clear' : 'keep', value: '' }); setVisible(false); }} /><label htmlFor={id}>清空已保存的{label}</label></div>}</div>;
 }
 
 function DeleteConnection({ original, onClose, onDeleted }: { original: ConnectionView; onClose: () => void; onDeleted: () => void }) {

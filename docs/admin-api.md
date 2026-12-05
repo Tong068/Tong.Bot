@@ -60,6 +60,6 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 
 写入字段：`name, instanceId, kind, enabled, host, port, url, accessToken?, httpSecret?, heartbeatSeconds, reconnectSeconds, requestTimeoutSeconds, reportSelfMessage`。更新必须带当前 `revision`，新建禁止传 revision；服务端生成 id。kind 为 `http_api | forward_ws | reverse_ws | http_post`，创建后不变。
 
-`accessToken` / `httpSecret` 省略保留旧值，传空字符串请求清空，null 拒绝。HTTP 上报可无 token，其余类型必须有至少 16 字符 token。响应只包含 `hasAccessToken`、`hasHttpSecret`，不会包含秘密原值；`status` 为对应节点真实运行状态。节点列表、保存、更新均返回同一安全 DTO。
+`accessToken` / `httpSecret` 省略保留旧值，传空字符串请求清空，null 拒绝。所有连接类型的 `accessToken` 均可选，不设最小或最大长度；填写时仅支持可见 ASCII 字符，不含空格。未设置 token 的 HTTP API / 正向 WS 不要求认证，反向 WS / HTTP 上报不发送 Authorization 头。响应只包含 `hasAccessToken`、`hasHttpSecret`，不会包含秘密原值；`status` 为对应节点真实运行状态。节点列表、保存、更新均返回同一安全 DTO。
 
 `ONEBOT_REVISION_CONFLICT`、`ONEBOT_PORT_CONFLICT`、`ONEBOT_NAME_CONFLICT` 返回 409；未找到节点返回 404；32 节点上限返回 429；非法输入返回 400。写入失败不修改内存配置或运行实例。已落盘但监听启动失败时保存返回节点 error 状态，可编辑修复；保存成功不等于连接成功。详情见 [网页配置说明](onebot-web-config.md)。

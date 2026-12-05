@@ -43,7 +43,7 @@ export function createConnectionInput(fields: ConnectionFields, token: SecretEdi
     ...(secret.mode === 'keep' ? {} : { httpSecret: secret.mode === 'clear' ? '' : secret.value }),
   };
 }
-export function validateConnection(input: ConnectionInput, original?: ConnectionView): string {
+export function validateConnection(input: ConnectionInput): string {
   if (!input.name.trim() || input.name.length > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(input.name)) return '连接名称需为 1–64 个字符，不能含控制字符，同一账号内不可重复。';
   if (!input.instanceId) return '请选择所属账号。';
   if (isListener(input.kind)) {
@@ -53,8 +53,7 @@ export function validateConnection(input: ConnectionInput, original?: Connection
   for (const [name, value, min, max] of [['心跳间隔', input.heartbeatSeconds, 5, 3600], ['重连间隔', input.reconnectSeconds, 1, 300], ['请求超时', input.requestTimeoutSeconds, 1, 120]] as const) {
     if (!Number.isInteger(value) || value < min || value > max) return `${name}必须为 ${min}–${max} 秒的整数。`;
   }
-  if (input.accessToken && !/^[!-~]{16,4096}$/.test(input.accessToken)) return '访问令牌需为 16–4096 个可见 ASCII 字符，不含空格。';
-  if (input.kind !== 'http_post' && (input.accessToken === '' || (input.accessToken === undefined && !original?.hasAccessToken))) return '此类型需要访问令牌，不能清空；请填写至少 16 个可见 ASCII 字符。';
+  if (input.accessToken && /[^!-~]/.test(input.accessToken)) return '访问令牌仅支持可见 ASCII 字符，不含空格。';
   if (input.httpSecret && (input.httpSecret.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/.test(input.httpSecret))) return 'HTTP 签名密钥最多 4096 个字符，不含控制字符。';
   return '';
 }

@@ -26,12 +26,16 @@ describe('connection contract validation', () => {
     expect(validConnectionUrl('wss://[::1]:3001/events', 'reverse_ws')).toBe(true);
     for (const url of ['https://example.test', 'wss://user:pass@example.test', 'wss://example.test/?token=secret', 'wss://example.test/#x', 'wss://example.test/?', 'wss://example.test/\u0000']) expect(validConnectionUrl(url, 'reverse_ws')).toBe(false);
   });
-  it('enforces bounds, ASCII tokens and http_post-only clearing', () => {
+  it('enforces connection bounds and token characters without token length restrictions', () => {
     const input = { ...connectionDefaults('http_api', 'one'), name: '应用', accessToken: 'a'.repeat(16) };
     expect(validateConnection(input)).toBe('');
-    for (const patch of [{ name: 'x'.repeat(65) }, { port: 1023 }, { port: 65536 }, { heartbeatSeconds: 4 }, { reconnectSeconds: 301 }, { requestTimeoutSeconds: 121 }, { accessToken: '短'.repeat(16) }, { accessToken: 'with space'.repeat(3) }, { accessToken: 'a'.repeat(4097) }, { accessToken: '' }]) expect(validateConnection({ ...input, ...patch }, view())).not.toBe('');
+    for (const patch of [{ name: 'x'.repeat(65) }, { port: 1023 }, { port: 65536 }, { heartbeatSeconds: 4 }, { reconnectSeconds: 301 }, { requestTimeoutSeconds: 121 }, { accessToken: '短'.repeat(16) }, { accessToken: 'with space'.repeat(3) }, { accessToken: 'a\n' }]) expect(validateConnection({ ...input, ...patch })).not.toBe('');
     expect(validateConnection({ ...input, accessToken: 'a'.repeat(4096), port: 1024, heartbeatSeconds: 5, reconnectSeconds: 300, requestTimeoutSeconds: 120 })).toBe('');
-    expect(validateConnection({ ...input, kind: 'http_post', url: 'https://example.test/events', accessToken: '', httpSecret: '' }, view({ kind: 'http_post' }))).toBe('');
+    for (const kind of ['http_api', 'forward_ws', 'reverse_ws', 'http_post'] as const) {
+      for (const accessToken of [undefined, '', 'x', 'a'.repeat(4097), 'a'.repeat(65536)]) {
+        expect(validateConnection({ ...input, kind, url: kind === 'reverse_ws' ? 'wss://example.test/events' : 'https://example.test/events', accessToken })).toBe('');
+      }
+    }
     const keep = { mode: 'keep' as const, value: '' };
     const payload = createConnectionInput(view(), keep, keep, view());
     expect(payload).not.toHaveProperty('accessToken'); expect(payload).not.toHaveProperty('httpSecret'); expect(payload).not.toHaveProperty('status'); expect(payload).not.toHaveProperty('id'); expect(payload.revision).toBe(1);
@@ -43,8 +47,10 @@ describe('connection editor', () => {
     const user = userEvent.setup(); const create = vi.spyOn(api, 'createConnection').mockResolvedValue(view()); const { saved } = editor();
     expect(screen.getByLabelText('监听 IP（必填）')).toHaveValue('127.0.0.1'); expect(screen.getByLabelText('监听端口（必填）')).toHaveValue(3001);
     expect(screen.getByLabelText('保存后启用连接')).not.toBeChecked(); expect(screen.getByLabelText('连接名称（必填）')).toHaveAttribute('maxlength', '64');
-    expect(screen.getByLabelText('访问令牌（必填）')).toHaveAttribute('maxlength', '4096');
-    await user.type(screen.getByLabelText('连接名称（必填）'), '新连接'); submit();
+    const token = screen.getByLabelText('访问令牌');
+    expect(token).not.toBeRequired(); expect(token).not.toHaveAttribute('minlength'); expect(token).not.toHaveAttribute('maxlength');
+    fireEvent.change(screen.getByLabelText('连接名称（必填）'), { target: { value: '新连接' } });
+    fireEvent.change(token, { target: { value: 'with space' } }); submit();
     expect(await screen.findByRole('alert')).toHaveTextContent('访问令牌'); expect(create).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '生成访问令牌' })); expect(create).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '复制新访问令牌' })); expect(create).not.toHaveBeenCalled();
@@ -52,12 +58,33 @@ describe('connection editor', () => {
     expect(create.mock.calls[0][0]).toMatchObject({ name: '新连接', kind: 'http_api', enabled: false, host: '127.0.0.1', port: 3001 });
     expect(create.mock.calls[0][0].accessToken).toMatch(/^[a-f0-9]{64}$/); expect(create.mock.calls[0][0]).not.toHaveProperty('revision');
   });
+  it.each(['http_api', 'forward_ws', 'reverse_ws', 'http_post'] as const)('creates %s connections without a token', async kind => {
+    const create = vi.spyOn(api, 'createConnection').mockResolvedValue(view({ kind, hasAccessToken: false })); const { saved } = editor(undefined, kind);
+    fireEvent.change(screen.getByLabelText('连接名称（必填）'), { target: { value: '无令牌连接' } });
+    if (kind === 'reverse_ws' || kind === 'http_post') fireEvent.change(screen.getByLabelText('目标 URL（必填）'), { target: { value: kind === 'reverse_ws' ? 'wss://example.test/events' : 'https://example.test/events' } });
+    submit(); await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0][0]).not.toHaveProperty('accessToken');
+  });
+  it.each([1, 4097])('saves a token with %i characters unchanged', async length => {
+    const accessToken = 'a'.repeat(length);
+    const create = vi.spyOn(api, 'createConnection').mockResolvedValue(view()); const { saved } = editor();
+    fireEvent.change(screen.getByLabelText('连接名称（必填）'), { target: { value: '自定义令牌连接' } });
+    fireEvent.change(screen.getByLabelText('访问令牌'), { target: { value: accessToken } });
+    submit(); await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0][0].accessToken).toBe(accessToken);
+  });
   it('preserves existing secrets by omission and keeps kind immutable', async () => {
     const update = vi.spyOn(api, 'updateConnection').mockResolvedValue(view({ revision: 2 })); const { saved } = editor(view());
-    expect(screen.getByLabelText('访问令牌')).toHaveValue(''); expect(screen.queryByLabelText('清空已保存的访问令牌')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('访问令牌')).toHaveValue(''); expect(screen.getByLabelText('清空已保存的访问令牌')).not.toBeChecked();
     expect(screen.getAllByRole('combobox')).toHaveLength(1); submit(); await waitFor(() => expect(saved).toHaveBeenCalledOnce());
     expect(update.mock.calls[0][0]).toBe('c-one'); const input = update.mock.calls[0][1];
     expect(input).toMatchObject({ kind: 'http_api', revision: 1, reportSelfMessage: true }); expect(input).not.toHaveProperty('accessToken'); expect(input).not.toHaveProperty('httpSecret');
+  });
+  it.each(['http_api', 'forward_ws', 'reverse_ws'] as const)('explicitly clears an existing %s token', async kind => {
+    const update = vi.spyOn(api, 'updateConnection').mockResolvedValue(view({ kind, hasAccessToken: false })); const { saved } = editor(view({ kind, url: 'wss://example.test/events' }), kind);
+    fireEvent.click(screen.getByLabelText('清空已保存的访问令牌')); submit();
+    await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][1]).toMatchObject({ accessToken: '', revision: 1 });
   });
   it('rotates only a newly generated value and can explicitly clear http_post credentials', async () => {
     const user = userEvent.setup(); const update = vi.spyOn(api, 'updateConnection').mockResolvedValue(view());

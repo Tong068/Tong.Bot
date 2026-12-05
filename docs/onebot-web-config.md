@@ -4,9 +4,9 @@
 
 | 类型 | 网页字段 | 机器人应用连接方式 |
 | --- | --- | --- |
-| HTTP API | 监听 IP、端口、Access Token | 请求 `http://IP:端口/get_status` 等标准 action |
-| 正向 WebSocket | 监听 IP、端口、Access Token | 连接 `ws://IP:端口/`；也支持 `/api`、`/event`、`/universal` |
-| 反向 WebSocket | 机器人应用的 `ws://` 或 `wss://` 地址、Access Token | Tong.Bot 主动建立 Universal 连接 |
+| HTTP API | 监听 IP、端口、可选 Access Token | 请求 `http://IP:端口/get_status` 等标准 action |
+| 正向 WebSocket | 监听 IP、端口、可选 Access Token | 连接 `ws://IP:端口/`；也支持 `/api`、`/event`、`/universal` |
+| 反向 WebSocket | 机器人应用的 `ws://` 或 `wss://` 地址、可选 Access Token | Tong.Bot 主动建立 Universal 连接 |
 | HTTP 事件上报 | 接收地址、可选 Access Token、可选 HMAC Secret | Tong.Bot POST 真实 OneBot 事件；Secret 用于标准 `X-Signature` |
 
 可设置心跳间隔、请求超时、反向连接重试间隔及是否上报自身消息。当前事件消息格式为数组。未知 action 或消息段仍明确拒绝，详细能力见 [支持矩阵](onebot-v11.md)。编辑界面不展示未实现的协议选项。
@@ -17,7 +17,7 @@
 
 默认监听 `127.0.0.1`。同机应用可直接访问；用户需要局域网接入时，可改为实际网卡 IP 或 `0.0.0.0`，并自行配置相应网络和防火墙。专用监听器只提供 OneBot，不提供管理 API 或静态网页。HTTP API、正向 WS 使用独立端口，多个已启用监听节点不能占用同一端口。
 
-Access Token 至少 16 个可见 ASCII 字符，HTTP 上报允许省略；HMAC Secret 仅用于 HTTP 上报。已有凭据只显示“已设置”，编辑留空表示保留，明确清空/更换才修改；凭据只在后端私有配置持久化，响应不回显原值。网页不会写到 localStorage/IndexedDB。不要将 token 放入 URL 查询、用户名或密码，接收地址禁止 query/userinfo/fragment。
+Access Token 对所有连接类型均为可选，不设最小或最大长度；填写时仅支持可见 ASCII 字符，不含空格。未设置时，HTTP API / 正向 WS 允许无令牌访问，反向 WS / HTTP 上报不发送 Authorization 头；设置后按令牌认证。HMAC Secret 仅用于 HTTP 上报。已有凭据只显示“已设置”，编辑留空表示保留，勾选“清空已保存的访问令牌”并保存可移除令牌；凭据只在后端私有配置持久化，响应不回显原值。网页不会写到 localStorage/IndexedDB。不要将 token 放入 URL 查询、用户名或密码，接收地址禁止 query/userinfo/fragment。
 
 旧环境变量入口已彻底移除。`TONG_BOT_ONEBOT_TOKEN`、`TONG_BOT_ONEBOT_INSTANCE`、`TONG_BOT_REVERSE_WS_URL`、`TONG_BOT_HTTP_EVENT_URL`、`TONG_BOT_HTTP_EVENT_SECRET` 均不再读取。管理端口上的 `/onebot/{instanceId}` 及根 action 路由不再开放；根 `/` 跳转管理台。升级前依赖旧入口的应用，需要先在网页建立对应节点并更新接入地址。旧环境配置不会自动导入；已保存的网页节点及版本 1 配置文件无需迁移。
 

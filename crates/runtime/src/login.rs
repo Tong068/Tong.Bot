@@ -51,15 +51,15 @@ pub async fn perform(
     let guid: [u8; 16] = hex::decode(&device.device_id).unwrap().try_into().unwrap();
     let family = family().await?;
     let mut signer = crate::remote::cancellable(cancel, endpoint.open(&device, "0")).await?;
-    let mut keys = login::fresh_keys()?;
-    let mut conn = Connection::connect("msfwifi.3g.qq.com:8080", 1, None, cancel)
-        .await
-        .map_err(|e| Error { code: e.code })?;
-    signer.connected(&conn).await?;
-    let mut started = core::clock_micros()? / 1_000_000;
-    let mut oicq_seq = 0u16;
-    let mut mode = 2;
     let result=async {
+        let mut keys = login::fresh_keys()?;
+        let mut conn = Connection::connect("msfwifi.3g.qq.com:8080", 1, None, cancel)
+            .await
+            .map_err(|e| Error { code: e.code })?;
+        signer.connected(&conn).await?;
+        let mut started = core::clock_micros()? / 1_000_000;
+        let mut oicq_seq = 0u16;
+        let mut mode = 2;
         alive(&conn,&device.device_id,started,&mut mode,cancel).await?;
         let begin=tokio::time::Instant::now();let epoch=core::clock_micros()?/1000;
         let fetch=exchange(&conn,&mut signer,&keys,&device.device_id,started,family,0,0x812,&mut oicq_seq,&mut mode,"qr_fetch",&login::qr_transport(&login::qr_fetch(&guid,&device.device_name,537403759)?,started as u32)?,cancel).await?;

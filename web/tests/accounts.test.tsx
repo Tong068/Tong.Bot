@@ -19,10 +19,14 @@ describe('account login and deletion', () => {
     let started!: () => void;
     const command = vi.spyOn(api, 'command').mockImplementation(() => new Promise(resolve => { started = resolve; }));
     const qr = vi.spyOn(api, 'qr').mockResolvedValueOnce(null).mockResolvedValue(new Blob(['png'], { type: 'image/png' }));
-    const { unmount } = render(<Accounts instances={[instance]} nodes={[]} loading={false} refresh={vi.fn().mockResolvedValue(undefined)} />);
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { rerender, unmount } = render(<Accounts instances={[instance]} nodes={[]} loading={false} refresh={refresh} />);
     fireEvent.click(screen.getByRole('button', { name: '启动 / 登录' }));
     expect(screen.getByText('正在启动账号')).toBeInTheDocument(); expect(qr).not.toHaveBeenCalled();
     await act(async () => started());
+    expect(qr).not.toHaveBeenCalled();
+    rerender(<Accounts instances={[{ ...instance, state: 'fetching-qr', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    await act(async () => {});
     expect(command).toHaveBeenCalledExactlyOnceWith('one', 'start'); expect(qr).toHaveBeenCalledOnce();
     expect(screen.getByText('正在等待二维码，生成后会自动显示。')).toBeInTheDocument(); expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     await act(() => vi.advanceTimersByTimeAsync(2000));
@@ -35,12 +39,41 @@ describe('account login and deletion', () => {
     const user = userEvent.setup(); imageUrls();
     const command = vi.spyOn(api, 'command').mockRejectedValueOnce(new ApiError(422, 'CONNECTION_NOT_CONFIGURED', 'CONNECTION_NOT_CONFIGURED')).mockResolvedValue(undefined);
     const qr = vi.spyOn(api, 'qr').mockResolvedValue(new Blob(['png'], { type: 'image/png' }));
-    render(<Accounts instances={[instance]} nodes={[]} loading={false} refresh={vi.fn().mockResolvedValue(undefined)} />);
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<Accounts instances={[instance]} nodes={[]} loading={false} refresh={refresh} />);
     await user.click(screen.getByRole('button', { name: '启动 / 登录' }));
     expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('请先在系统设置中配置签名服务');
     expect(qr).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '重新获取二维码' }));
+    rerender(<Accounts instances={[{ ...instance, state: 'fetching-qr', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
     expect(await screen.findByRole('img')).toBeInTheDocument(); expect(command).toHaveBeenCalledTimes(2);
+  });
+  it.each(['restoring', 'authenticating', 'connecting', 'registering', 'registered-awaiting-heartbeat', 'online-verified'])('does not request QR images in %s', async state => {
+    vi.useFakeTimers(); const qr = vi.spyOn(api, 'qr'); const command = vi.spyOn(api, 'command'); const refresh = vi.fn().mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, state, connected: true, hasTickets: true, online: state === 'online-verified' }]} nodes={[]} loading={false} refresh={refresh} />);
+    fireEvent.click(screen.getByRole('button', { name: '二维码' }));
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '刷新' }));
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(qr).not.toHaveBeenCalled(); expect(command).not.toHaveBeenCalled();
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('使用手机 QQ 扫描');
+  });
+  it('cancels QR polling after scan confirmation and keeps it stopped after login and reopening', async () => {
+    vi.useFakeTimers(); const urls = imageUrls(); const refresh = vi.fn().mockResolvedValue(undefined);
+    const qr = vi.spyOn(api, 'qr').mockResolvedValue(new Blob(['png'], { type: 'image/png' }));
+    const { rerender } = render(<Accounts instances={[{ ...instance, state: 'waiting-for-scan', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    fireEvent.click(screen.getByRole('button', { name: '二维码' }));
+    await act(async () => {}); expect(screen.getByRole('img')).toBeInTheDocument();
+    rerender(<Accounts instances={[{ ...instance, state: 'authenticating', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(screen.getByRole('dialog')).toHaveTextContent('无需再次扫码');
+    expect(qr.mock.calls[0][1]?.aborted).toBe(true); expect(urls.revoke).toHaveBeenCalledWith('blob:qr-image');
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(10000)); expect(qr).toHaveBeenCalledOnce();
+    rerender(<Accounts instances={[{ ...instance, state: 'online-verified', connected: true, online: true, hasTickets: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(screen.getByRole('heading', { name: 'QQ 已登录' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '完成' })); fireEvent.click(screen.getByRole('button', { name: '二维码' }));
+    await act(() => vi.advanceTimersByTimeAsync(10000)); expect(qr).toHaveBeenCalledOnce();
   });
   it('stops polling terminal failures and removes stale QR images', async () => {
     vi.useFakeTimers(); imageUrls();
@@ -53,11 +86,11 @@ describe('account login and deletion', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('二维码已过期'); expect(screen.queryByRole('img')).not.toBeInTheDocument();
     await act(() => vi.advanceTimersByTimeAsync(10000)); expect(qr).toHaveBeenCalledTimes(2);
   });
-  it('displays asynchronous signing failures reported by account status', async () => {
+  it.each([['SIGNING_UNAUTHORIZED', '签名服务拒绝认证'], ['SIGNING_DEVICE_BUSY', '旧 Bot 实例']])('displays asynchronous %s failures reported by account status', async (error, message) => {
     const user = userEvent.setup(); const qr = vi.spyOn(api, 'qr');
-    render(<Accounts instances={[{ ...instance, error: 'SIGNING_UNAUTHORIZED' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    render(<Accounts instances={[{ ...instance, error }]} nodes={[]} loading={false} refresh={vi.fn()} />);
     await user.click(screen.getByRole('button', { name: '二维码' }));
-    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('签名服务拒绝认证'); expect(qr).not.toHaveBeenCalled();
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent(message); expect(qr).not.toHaveBeenCalled();
   });
   it('requires confirmation, deletes suspended instances too, and refreshes the list', async () => {
     const user = userEvent.setup(); const remove = vi.spyOn(api, 'deleteInstance').mockResolvedValue(undefined);

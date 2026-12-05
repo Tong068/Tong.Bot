@@ -34,9 +34,13 @@ pub(crate) async fn resume(
     let uid = session.uid()?;
     let exchange = Exchange::new()?;
     let mut signer = crate::remote::cancellable(cancel, endpoint.open_easy(&device, uin)).await?;
-    let conn = Connection::connect("msfwifi.3g.qq.com:8080", 1, None, cancel)
-        .await
-        .map_err(|e| Error { code: e.code })?;
+    let conn = match Connection::connect("msfwifi.3g.qq.com:8080", 1, None, cancel).await {
+        Ok(conn) => conn,
+        Err(error) => {
+            signer.close().await;
+            return Err(Error { code: error.code });
+        }
+    };
     let result = async {
         signer.connected(&conn).await?;
         let started = core::clock_micros()? / 1_000_000;

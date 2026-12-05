@@ -480,15 +480,7 @@ impl Message {
         } else {
             format!("[Private: {name}({who})]")
         };
-        format!(
-            "{prefix} {}{}",
-            safe_log_text(&self.text),
-            if self.complete_text {
-                ""
-            } else {
-                " [completeText=false]"
-            }
-        )
+        format!("{prefix} {}", safe_log_text(&self.text))
     }
 }
 pub type PushParts = (Option<Vec<u8>>, Option<Vec<u8>>);

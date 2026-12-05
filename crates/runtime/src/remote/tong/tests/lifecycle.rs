@@ -527,6 +527,30 @@ async fn security_failure_preserves_actual_sso_error_and_idle_does_not_authentic
 }
 
 #[tokio::test]
+async fn rejected_creation_reports_device_conflicts_without_retry_or_local_owner_leaks() {
+    for (message, code) in [
+        ("DEVICE_SIGNING_BUSY", "SIGNING_DEVICE_BUSY"),
+        ("DEVICE_OWNER_BUSY", "SIGNING_DEVICE_BUSY"),
+        ("SESSION_STORE_BUSY", "SIGNING_DEVICE_STORE_BUSY"),
+        ("SIGN_STORE_BINDING", "SIGNING_DEVICE_BINDING_MISMATCH"),
+        ("SIGNING_PLATFORM_UNSUPPORTED", "SIGN_PROFILE_UNAVAILABLE"),
+        ("TOKEN_SOURCE_PLATFORM", "SIGN_PROFILE_UNAVAILABLE"),
+    ] {
+        let f = fixture().await;
+        f.state.lock().unwrap().reject = Some(("create".into(), 409, message));
+        let endpoint = Endpoint::new_tong(&f.url, "fixture").unwrap();
+        let device = crate::device::Device::generate("fixture").unwrap();
+        assert_eq!(endpoint.open(&device, "0").await.err().unwrap().code, code);
+        assert_eq!(f.state.lock().unwrap().calls.len(), 1);
+        assert!(endpoint.owners.lock().unwrap().is_empty());
+        f.state.lock().unwrap().reject = None;
+        let mut context = endpoint.open(&device, "0").await.unwrap();
+        context.close().await;
+        assert_eq!(f.state.lock().unwrap().phase, "Closed");
+    }
+}
+
+#[tokio::test]
 async fn quota_conflicts_and_context_expiry_are_stable_and_close_remains_available() {
     for (status, msg, code) in [
         (409, "IDEMPOTENCY_CONFLICT", "SIGNING_IDEMPOTENCY_CONFLICT"),

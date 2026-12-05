@@ -48,6 +48,6 @@ fn readable_group_log_uses_packet_names_and_escapes_controls() {
     m.sender_name = None;
     assert_eq!(
         m.log_line(),
-        "[Group: 未知群(123456), Member: 未知成员(12345679)] 部分文字 [completeText=false]"
+        "[Group: 未知群(123456), Member: 未知成员(12345679)] 部分文字"
     );
 }

@@ -71,9 +71,10 @@ function InstanceEditor({ instance, onClose, onDone }: { instance?: InstanceStat
 
 function QrLogin({ instance, onClose, refresh, onStart, starting = false, startError = '' }: { instance: InstanceStatus; onClose: () => void; refresh: () => Promise<void>; onStart: () => void; starting?: boolean; startError?: string }) {
   const [url, setUrl] = useState(''); const [error, setError] = useState(''); const [retry, setRetry] = useState(0); const [loading, setLoading] = useState(true);
+  const qrPhase = ['fetching-qr', 'waiting-for-scan', 'waiting-for-confirmation'].includes(instance.state);
   useEffect(() => {
     setUrl(''); setError('');
-    if (starting || startError || instance.online || instance.error) { setLoading(starting); return; }
+    if (starting || startError || instance.online || instance.error || !qrPhase) { setLoading(starting); return; }
     const controller = new AbortController(); let objectUrl = ''; let timer: ReturnType<typeof setTimeout>;
     async function load() {
       let poll = true;
@@ -92,10 +93,11 @@ function QrLogin({ instance, onClose, refresh, onStart, starting = false, startE
     }
     setLoading(true); void load();
     return () => { controller.abort(); clearTimeout(timer); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [instance.id, instance.online, instance.error, starting, startError, retry]);
+  }, [instance.id, instance.online, instance.error, qrPhase, starting, startError, retry]);
   const failure = startError || (instance.error ? statusError(instance.error) : error);
   const canStart = !instance.online && (!instance.connected || !!startError);
-  return <Modal title={`${instance.displayName} · 扫码登录`} onClose={onClose}><div className="qr-content">{instance.online ? <><div className="qr-success">✓</div><h2>QQ 已登录</h2><p>{instance.nickname} {instance.uin}</p></> : <><p>使用手机 QQ 扫描，并在手机上确认登录。</p><div className="qr-frame">{url && !failure ? <img src={url} alt={`${instance.displayName} 的 QQ 登录二维码`} width={256} height={256} /> : <QrCode size={80} aria-hidden="true" />}</div><Badge tone="warn">{starting ? '正在启动账号' : failure ? '登录暂不可用' : stateName(instance.state)}</Badge><p className="muted">{starting ? '正在连接服务，二维码就绪后会自动显示。' : failure ? '可重新获取二维码；若仍失败，请检查下方原因及签名服务配置。' : loading ? '正在获取二维码…' : url ? '等待扫码，二维码和登录状态会自动刷新。' : '正在等待二维码，生成后会自动显示。'}</p></>}</div><Notice kind="error">{!starting && !instance.online ? failure : ''}</Notice><div className="form-actions"><button disabled={starting} onClick={() => { if (canStart) onStart(); else { setRetry(v => v + 1); void refresh(); } }}><RefreshCw size={16} />{canStart ? '重新获取二维码' : '刷新'}</button><button className="primary" onClick={onClose}>{instance.online ? '完成' : '关闭'}</button></div></Modal>;
+  const instructions = qrPhase ? '使用手机 QQ 扫描，并在手机上确认登录。' : instance.state === 'authenticating' ? '扫码已确认，正在完成登录认证，无需再次扫码。' : instance.hasTickets ? '将使用已保存的登录态恢复登录，无需重新获取二维码。' : '启动后将自动更新登录状态。';
+  return <Modal title={`${instance.displayName} · ${qrPhase ? '扫码登录' : '登录状态'}`} onClose={onClose}><div className="qr-content">{instance.online ? <><div className="qr-success">✓</div><h2>QQ 已登录</h2><p>{instance.nickname} {instance.uin}</p></> : <><p>{instructions}</p>{qrPhase && <div className="qr-frame">{url && !failure ? <img src={url} alt={`${instance.displayName} 的 QQ 登录二维码`} width={256} height={256} /> : <QrCode size={80} aria-hidden="true" />}</div>}<Badge tone="warn">{starting ? '正在启动账号' : failure ? '登录暂不可用' : stateName(instance.state)}</Badge><p className="muted">{starting ? '正在连接服务，请稍候。' : failure ? '请检查下方原因及签名服务配置后重试登录。' : !qrPhase ? '登录状态会自动更新。' : loading ? '正在获取二维码…' : url ? '等待扫码，二维码和登录状态会自动刷新。' : '正在等待二维码，生成后会自动显示。'}</p></>}</div><Notice kind="error">{!starting && !instance.online ? failure : ''}</Notice><div className="form-actions"><button disabled={starting} onClick={() => { if (canStart) onStart(); else { setRetry(v => v + 1); void refresh(); } }}><RefreshCw size={16} />{canStart ? instance.hasTickets ? '重新登录' : '重新获取二维码' : '刷新'}</button><button className="primary" onClick={onClose}>{instance.online ? '完成' : '关闭'}</button></div></Modal>;
 }
 
 function CommandConfirm({ command, instance, onClose, onDone }: { command: 'stop' | 'delete'; instance: InstanceStatus; onClose: () => void; onDone: () => Promise<void> }) {

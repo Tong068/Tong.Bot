@@ -113,7 +113,8 @@ pub(super) async fn send(
     if status.is_success() && value["code"].as_i64() == Some(0) {
         return value.get("value").cloned().ok_or_else(unknown);
     }
-    let code = match value["message"].as_str().unwrap_or("") {
+    let message = value["message"].as_str().unwrap_or("");
+    let code = match message {
         "HTTP_OUTCOME_UNKNOWN_RECONCILE_SAME_KEY" | "OWNER_TASK_FAILED" => {
             "SIGNING_HTTP_OUTCOME_UNKNOWN"
         }
@@ -128,7 +129,10 @@ pub(super) async fn send(
         "UNAUTHORIZED" => "SIGNING_UNAUTHORIZED",
         "SECURITY_REQUEST_NOT_DUE" => "SECURITY_REQUEST_NOT_DUE",
         "ACCOUNT_STAGE_REQUIRED" => "TONG_SIGN_FRESH_QR_REQUIRED",
-        "DEVICE_OWNER_BUSY" => "DEVICE_OWNER_BUSY",
+        "DEVICE_OWNER_BUSY" | "DEVICE_SIGNING_BUSY" => "SIGNING_DEVICE_BUSY",
+        "SESSION_STORE_BUSY" => "SIGNING_DEVICE_STORE_BUSY",
+        "SIGN_STORE_BINDING" => "SIGNING_DEVICE_BINDING_MISMATCH",
+        "SIGNING_PLATFORM_UNSUPPORTED" | "TOKEN_SOURCE_PLATFORM" => "SIGN_PROFILE_UNAVAILABLE",
         "SECURITY_ECDSA_REJECTED" => "SECURITY_ECDSA_REJECTED",
         "SECURITY_GCM_AUTHENTICATION" => "SECURITY_GCM_AUTHENTICATION",
         "SECURITY_AUTHENTICATED_TOKEN_UNAVAILABLE" => "SECURITY_AUTHENTICATED_TOKEN_UNAVAILABLE",
@@ -141,5 +145,49 @@ pub(super) async fn send(
         }
         _ => "SIGNING_REMOTE_REJECTED",
     };
+    // Log only known protocol codes, never arbitrary remote text or context IDs.
+    let remote_code = match message {
+        known @ ("HTTP_OUTCOME_UNKNOWN_RECONCILE_SAME_KEY"
+        | "OWNER_TASK_FAILED"
+        | "IDEMPOTENCY_CONFLICT"
+        | "GENERATION_MISMATCH"
+        | "CONNECTION_MISMATCH"
+        | "CALLBACK_BINDING_MISMATCH"
+        | "TRANSPORT_UIN_MISMATCH"
+        | "TRANSPORT_SEQUENCE_REUSED"
+        | "CONNECTION_OR_SEQUENCE_INVALID"
+        | "CONTEXT_CLOSED"
+        | "CONTEXT_OR_HANDLE_NOT_FOUND"
+        | "RESOURCE_LIMIT"
+        | "UNAUTHORIZED"
+        | "ACCESS_TOKEN_INVALID"
+        | "SECURITY_REQUEST_NOT_DUE"
+        | "ACCOUNT_STAGE_REQUIRED"
+        | "DEVICE_OWNER_BUSY"
+        | "DEVICE_SIGNING_BUSY"
+        | "SESSION_STORE_BUSY"
+        | "SIGN_STORE_BINDING"
+        | "SIGNING_PLATFORM_UNSUPPORTED"
+        | "TOKEN_SOURCE_PLATFORM"
+        | "SECURITY_ECDSA_REJECTED"
+        | "SECURITY_GCM_AUTHENTICATION"
+        | "SECURITY_AUTHENTICATED_TOKEN_UNAVAILABLE"
+        | "JSON_INVALID") => known,
+        _ => "UNRECOGNIZED_REMOTE_ERROR",
+    };
+    let route = match path {
+        "/api/tong/v1/contexts" => "create-context",
+        "/api/tong/v1/capabilities" => "capabilities",
+        "/api/sign/request" => "sign",
+        _ => "context-action",
+    };
+    tracing::warn!(
+        operation = "sign-http",
+        route,
+        http_status = status.as_u16(),
+        remote_api_code = value["code"].as_i64(),
+        remote_code,
+        code,
+    );
     Err(Error { code })
 }

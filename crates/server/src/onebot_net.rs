@@ -105,18 +105,9 @@ impl Settings {
             &self.reverse_token,
             &self.post_token,
         ] {
-            if !token.is_empty()
-                && (!(16..=4096).contains(&token.len())
-                    || !token.bytes().all(|b| b.is_ascii_graphic()))
-            {
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(ApiError("ONEBOT_TOKEN_INVALID", 422));
             }
-        }
-        if self.http && self.http_token.is_empty() && self.token.is_empty() {
-            return Err(ApiError("ONEBOT_TOKEN_REQUIRED", 422));
-        }
-        if self.ws && self.ws_token.is_empty() && self.token.is_empty() {
-            return Err(ApiError("ONEBOT_TOKEN_REQUIRED", 422));
         }
         Ok(())
     }
@@ -465,17 +456,19 @@ async fn auth(State(ep): State<Endpoint>, req: Request, next: Next) -> Response 
     } else {
         &ep.settings.http_token
     };
-    let expected = Sha256::digest(format!("Bearer {configured}"));
-    let headers = req.headers();
-    let actual = Sha256::digest(
-        headers
-            .get(header::AUTHORIZATION)
-            .map_or(&[][..], |v| v.as_bytes()),
-    );
-    if headers.get_all(header::AUTHORIZATION).iter().count() != 1
-        || !bool::from(expected.ct_eq(&actual))
-    {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if !configured.is_empty() {
+        let expected = Sha256::digest(format!("Bearer {configured}"));
+        let headers = req.headers();
+        let actual = Sha256::digest(
+            headers
+                .get(header::AUTHORIZATION)
+                .map_or(&[][..], |v| v.as_bytes()),
+        );
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+            || !bool::from(expected.ct_eq(&actual))
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
     }
     let Ok(permit) = ep.slots.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -671,23 +664,36 @@ mod tests {
 
     #[test]
     fn admin_transport_settings_map_to_each_runtime_adapter() {
-        let token = "a".repeat(16);
-        let rows = [
-            json!({"kind":"http_api","enabled":true,"host":"127.0.0.1","port":3001,"accessToken":token}),
-            json!({"kind":"forward_ws","enabled":true,"host":"127.0.0.1","port":3002,"accessToken":token}),
-            json!({"kind":"reverse_ws","enabled":true,"url":"wss://example.test/onebot","accessToken":token}),
-            json!({"kind":"http_post","enabled":true,"url":"https://example.test/events","accessToken":"","httpSecret":"http-secret"}),
-        ];
-        let settings = settings_from_connections(&rows)
-            .unwrap_or_else(|_| panic!("valid OneBot connection configuration rejected"));
-        assert_eq!(settings.http_listen.unwrap().port(), 3001);
-        assert_eq!(settings.ws_listen.unwrap().port(), 3002);
-        assert_eq!(settings.http_token, token);
-        assert_eq!(settings.ws_token, token);
-        assert_eq!(settings.reverse_url, "wss://example.test/onebot");
-        assert_eq!(settings.reverse_token, token);
-        assert_eq!(settings.post_url, "https://example.test/events");
-        assert_eq!(settings.http_secret, "http-secret");
+        for token in [
+            None,
+            Some(String::new()),
+            Some("x".into()),
+            Some("a".repeat(65536)),
+        ] {
+            let mut rows = [
+                json!({"kind":"http_api","enabled":true,"host":"127.0.0.1","port":3001}),
+                json!({"kind":"forward_ws","enabled":true,"host":"127.0.0.1","port":3002}),
+                json!({"kind":"reverse_ws","enabled":true,"url":"wss://example.test/onebot"}),
+                json!({"kind":"http_post","enabled":true,"url":"https://example.test/events","httpSecret":"http-secret"}),
+            ];
+            if let Some(token) = &token {
+                for row in &mut rows {
+                    row["accessToken"] = json!(token);
+                }
+            }
+            let settings = settings_from_connections(&rows)
+                .unwrap_or_else(|_| panic!("valid OneBot connection configuration rejected"));
+            assert_eq!(settings.http_listen.unwrap().port(), 3001);
+            assert_eq!(settings.ws_listen.unwrap().port(), 3002);
+            let token = token.unwrap_or_default();
+            assert_eq!(settings.http_token, token);
+            assert_eq!(settings.ws_token, token);
+            assert_eq!(settings.reverse_url, "wss://example.test/onebot");
+            assert_eq!(settings.reverse_token, token);
+            assert_eq!(settings.post_url, "https://example.test/events");
+            assert_eq!(settings.post_token, token);
+            assert_eq!(settings.http_secret, "http-secret");
+        }
     }
 }
 async fn report(ep: Endpoint) {

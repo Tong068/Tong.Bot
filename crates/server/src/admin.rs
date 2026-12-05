@@ -935,6 +935,12 @@ fn qr_response(image: Option<Vec<u8>>, status: tong_runtime::account::Status) ->
     if !status.running {
         return ApiError("RUNTIME_NOT_STARTED", 409).into_response();
     }
+    if !matches!(
+        status.state.as_str(),
+        "fetching-qr" | "waiting-for-scan" | "waiting-for-confirmation"
+    ) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let Some(image) = image else {
         return (
             StatusCode::ACCEPTED,
@@ -1073,16 +1079,10 @@ fn validate_connection_set(rows: &[StoredConnection]) -> ApiResult<()> {
                 && (1..=120).contains(&row.request_timeout_seconds),
             "ONEBOT_INTERVAL_INVALID",
         )?;
-        if !row.access_token.is_empty() {
-            core::check(
-                (16..=4096).contains(&row.access_token.len())
-                    && row.access_token.bytes().all(|b| b.is_ascii_graphic()),
-                "ONEBOT_TOKEN_INVALID",
-            )?;
-        }
-        if row.kind != "http_post" {
-            core::check(!row.access_token.is_empty(), "ONEBOT_TOKEN_REQUIRED")?;
-        }
+        core::check(
+            row.access_token.bytes().all(|b| b.is_ascii_graphic()),
+            "ONEBOT_TOKEN_INVALID",
+        )?;
         core::check(
             row.http_secret.len() <= 4096 && !row.http_secret.chars().any(char::is_control),
             "ONEBOT_SECRET_INVALID",
@@ -1371,6 +1371,7 @@ mod tests {
         );
         status.running = true;
         status.state = "fetching-qr".into();
+        status.state = "fetching-qr".into();
         status.code = "QR_FETCH_STARTED".into();
         let waiting = qr_response(None, status.clone());
         assert_eq!(waiting.status(), StatusCode::ACCEPTED);
@@ -1382,6 +1383,20 @@ mod tests {
             to_bytes(ready.into_body(), 1024).await.unwrap().as_ref(),
             png
         );
+        for state in [
+            "restoring",
+            "authenticating",
+            "connecting",
+            "registering",
+            "registered-awaiting-heartbeat",
+        ] {
+            status.state = state.into();
+            assert_eq!(
+                qr_response(Some(png.clone()), status.clone()).status(),
+                StatusCode::NO_CONTENT,
+                "{state} must not serve a stale QR image"
+            );
+        }
         status.online = true;
         assert_eq!(
             qr_response(None, status.clone()).status(),
