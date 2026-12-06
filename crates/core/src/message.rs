@@ -463,7 +463,12 @@ pub fn safe_log_text(s: &str) -> String {
 }
 impl Message {
     pub fn log_line(&self) -> String {
-        let name = safe_log_text(self.sender_name.as_deref().unwrap_or("未知成员"));
+        let fallback_name = if self.kind == "group" {
+            "未知成员"
+        } else {
+            "未知用户"
+        };
+        let name = safe_log_text(self.sender_name.as_deref().unwrap_or(fallback_name));
         let who = self
             .sender_uin
             .as_deref()

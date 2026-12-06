@@ -1,0 +1,344 @@
+use super::*;
+use crate::core::{
+    codec::{bytes as b, uint as u},
+    message::Message,
+};
+use crate::roster::{Kind, Snapshot};
+use tokio::io::AsyncWriteExt;
+
+const OWNER: &str = "12345678";
+const SENDER: u32 = 3457153885;
+
+async fn mark_online(account: &Account) {
+    let mut status = account.status.lock().await;
+    status.running = true;
+    status.registered = true;
+    status.verified_at = Some(core::clock_micros().unwrap() / 1000);
+}
+
+fn private_message(sequence: u64, name: Option<&str>) -> Message {
+    let mut route = [u(1, SENDER.into()), u(5, OWNER.parse().unwrap())].concat();
+    if let Some(name) = name {
+        route.extend(b(7, b(6, name)));
+    }
+    core::message::decode(
+        &[
+            b(1, route),
+            b(
+                2,
+                [u(1, 166), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
+            ),
+            b(3, b(1, b(2, b(1, b(1, "测试消息"))))),
+        ]
+        .concat(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn private_sender_lookup_uses_sender_identity_and_preserves_packet_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let account = Account::new(temp.path().join(".private"), Events::new(), true);
+    mark_online(&account).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
+    *account.roster_queries.lock().await = Some(tx);
+    let resolve = account.resolve_message_sender(private_message(1, None), OWNER);
+    let respond = async {
+        let query = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(query.kind == Kind::Profile(SENDER));
+        assert_eq!(query.lookup, Some(SENDER));
+        assert!(!query.refresh);
+        assert!(
+            query
+                .reply
+                .send(Ok(Arc::new(Snapshot::Detail(json!({
+                    "user_id": SENDER, "nickname": "资料昵称", "remark": "好友备注"
+                })))))
+                .is_ok()
+        );
+    };
+    let (message, ()) = tokio::join!(resolve, respond);
+    assert_eq!(message.sender_name.as_deref(), Some("资料昵称"));
+    assert_eq!(
+        message.log_line(),
+        "[Private: 资料昵称(3457153885)] 测试消息"
+    );
+
+    let named = account
+        .resolve_message_sender(private_message(2, Some("消息昵称")), OWNER)
+        .await;
+    assert_eq!(named.sender_name.as_deref(), Some("消息昵称"));
+    let mut group = private_message(3, None);
+    group.kind = "group";
+    assert!(
+        account
+            .resolve_message_sender(group, OWNER)
+            .await
+            .sender_name
+            .is_none()
+    );
+    account.status.lock().await.login_nickname = Some("本人昵称".into());
+    let mut sent = private_message(4, None);
+    sent.sender_uin = Some(OWNER.into());
+    sent.recipient_uin = Some(SENDER.to_string());
+    assert_eq!(
+        account
+            .resolve_message_sender(sent, OWNER)
+            .await
+            .sender_name
+            .as_deref(),
+        Some("本人昵称")
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "known names and group messages need no profile query"
+    );
+}
+
+#[tokio::test]
+async fn failed_empty_or_mismatched_profiles_do_not_drop_or_mislabel_private_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = Events::new();
+    let account = Account::new(temp.path().join(".private"), events.clone(), true);
+    mark_online(&account).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
+    *account.roster_queries.lock().await = Some(tx);
+    let mut output = events.onebot_events(OWNER);
+    let mut seen = VecDeque::new();
+    for (index, result) in [
+        Err(Error {
+            code: "REQUEST_TIMEOUT",
+        }),
+        Ok(json!({"user_id":SENDER,"nickname":""})),
+        Ok(json!({"user_id":SENDER})),
+        Ok(json!({"user_id":12345678,"nickname":"别人的昵称"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resolve =
+            account.resolve_message_sender(private_message(index as u64 + 1, None), OWNER);
+        let respond = async {
+            let query = timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                query
+                    .reply
+                    .send(result.map(|value| Arc::new(Snapshot::Detail(value))))
+                    .is_ok()
+            );
+        };
+        let (message, ()) = tokio::join!(resolve, respond);
+        assert!(message.sender_name.is_none());
+        account
+            .receive_message(&account.root, OWNER, 1, message, &mut seen)
+            .await;
+        let event = output.try_recv().unwrap();
+        assert_eq!(event["user_id"], SENDER);
+        assert_eq!(event["raw_message"], "测试消息");
+    }
+}
+
+#[tokio::test]
+async fn stalled_profile_lookup_has_a_bounded_wait() {
+    let temp = tempfile::tempdir().unwrap();
+    let account = Account::new(temp.path().join(".private"), Events::new(), true);
+    mark_online(&account).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
+    *account.roster_queries.lock().await = Some(tx);
+    let message = timeout(
+        Duration::from_secs(3),
+        account.resolve_message_sender(private_message(1, None), OWNER),
+    )
+    .await
+    .expect("missing profile must not block message delivery indefinitely");
+    assert!(message.sender_name.is_none());
+    assert!(rx.try_recv().unwrap().reply.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_push_resolves_nickname_before_log_storage_and_onebot_without_blocking_ack() {
+    use super::synthetic_peer::{request, response};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/account");
+    let store = Store::acquire(&root).unwrap();
+    let mut value = super::session_tests::session_fixture();
+    value["d2Key"] = hex::encode([9u8; 16]).into();
+    value["ticketTlvs"]["773"] = value["d2Key"].clone();
+    value["signingMode"] = 0.into();
+    let session = Session::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut device = crate::device::Device::generate("synthetic-kernel").unwrap();
+    device.device_id = session.device_id.clone();
+    device.device_name = session.device_name.clone();
+    store
+        .write("device.json", &serde_json::to_vec(&device).unwrap())
+        .unwrap();
+    drop(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let events = Events::new();
+    let mut output = events.onebot_events(OWNER);
+    let mut account = Account::new(root.clone(), events.clone(), true);
+    Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+    let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        for command in [sso::ALIVE, sso::REGISTER, sso::D2_HEARTBEAT] {
+            let (seq, actual) = request(&mut peer).await;
+            assert_eq!(actual, command);
+            let body = match command {
+                sso::ALIVE => 4u32.to_be_bytes().to_vec(),
+                sso::REGISTER => [u(1, 0), u(4, 120)].concat(),
+                _ => u(3, 120),
+            };
+            peer.write_all(&response(command, seq, body, OWNER))
+                .await
+                .unwrap();
+        }
+        let push = |sequence| {
+            let raw = [
+                b(
+                    1,
+                    [u(1, SENDER.into()), u(5, OWNER.parse().unwrap())].concat(),
+                ),
+                b(
+                    2,
+                    [u(1, 166), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
+                ),
+                b(3, b(1, b(2, b(1, b(1, "测试消息"))))),
+            ]
+            .concat();
+            [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat()
+        };
+        // Duplicate delivery still receives an ACK for each push, but only
+        // one profile exchange and one stored/published message.
+        let first = response(sso::PUSH, 100, push(1), OWNER);
+        peer.write_all(&[first.clone(), first].concat())
+            .await
+            .unwrap();
+        let mut lookup = None;
+        let mut acks = 0;
+        while lookup.is_none() || acks < 2 {
+            let (seq, command) = request(&mut peer).await;
+            match command.as_str() {
+                sso::ACK => {
+                    acks += 1;
+                    peer.write_all(&response(sso::ACK, seq, vec![], OWNER))
+                        .await
+                        .unwrap();
+                }
+                core::contacts::PROFILE => {
+                    assert!(
+                        lookup.replace(seq).is_none(),
+                        "duplicate pushes coalesce their profile lookup"
+                    );
+                }
+                _ => panic!("unexpected request: {command}"),
+            }
+        }
+        // Withhold the profile until both ACKs arrive: an inline await in
+        // the push handler would deadlock this exchange.
+        let profile = core::oidb::request(
+            0xfe1,
+            2,
+            &b(
+                1,
+                [
+                    u(3, SENDER.into()),
+                    b(2, b(2, [u(1, 20002), b(2, "真实昵称")].concat())),
+                ]
+                .concat(),
+            ),
+            true,
+        );
+        peer.write_all(&response(
+            core::contacts::PROFILE,
+            lookup.unwrap(),
+            profile,
+            OWNER,
+        ))
+        .await
+        .unwrap();
+        next_rx.await.unwrap();
+        peer.write_all(&response(sso::PUSH, 101, push(2), OWNER))
+            .await
+            .unwrap();
+        let (seq, command) = request(&mut peer).await;
+        assert_eq!(
+            command,
+            sso::ACK,
+            "the second message uses the cached profile"
+        );
+        peer.write_all(&response(sso::ACK, seq, vec![], OWNER))
+            .await
+            .unwrap();
+        tokio::select! {
+            biased;
+            _ = done_rx => {},
+            (_, command) = request(&mut peer) => panic!("unexpected uncached request: {command}"),
+        }
+    });
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let this = account.clone();
+    let running = tokio::spawn(async move {
+        let store = Store::acquire(&this.root).unwrap();
+        this.status.lock().await.running = true;
+        this.run(session, &store, &cancel, None).await
+    });
+    let first = timeout(Duration::from_secs(5), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["sender"]["nickname"], "真实昵称");
+    assert_eq!(first["message_seq"], 1);
+    next_tx.send(()).unwrap();
+    let second = timeout(Duration::from_secs(5), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second["sender"]["nickname"], "真实昵称");
+    assert_eq!(second["message_seq"], 2);
+    for event in [first, second] {
+        let stored = crate::messages::get(&root, event["message_id"].as_i64().unwrap()).unwrap();
+        assert_eq!(stored["sender"]["nickname"], "真实昵称");
+    }
+    assert!(output.try_recv().is_err());
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if events
+                .recent()
+                .iter()
+                .filter(|e| e.kind == "message")
+                .count()
+                == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let logs: Vec<_> = events
+        .recent()
+        .into_iter()
+        .filter(|e| e.kind == "message")
+        .collect();
+    for log in logs {
+        assert_eq!(log.data["senderName"], "真实昵称");
+        assert_eq!(
+            log.data["logLine"],
+            "[Private: 真实昵称(3457153885)] 测试消息"
+        );
+    }
+    done_tx.send(()).unwrap();
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    peer.await.unwrap();
+}

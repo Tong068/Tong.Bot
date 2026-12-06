@@ -21,6 +21,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 #[path = "account/mac_tests.rs"]
 mod mac_tests;
+mod incoming;
+#[cfg(test)]
+mod incoming_tests;
 mod recent;
 #[cfg(test)]
 use crate::core as test_core;
@@ -867,6 +870,7 @@ impl Account {
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
             let mut acks=futures_util::stream::FuturesUnordered::new();
+            let mut incoming=futures_util::stream::FuturesOrdered::new();
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
             let roster = crate::roster::serve(channel(), roster_rx);
             tokio::pin!(roster);
@@ -891,6 +895,9 @@ impl Account {
             tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
+                Some(message)=futures_util::StreamExt::next(&mut incoming),if !incoming.is_empty()=>{
+                    self.receive_message(&store.root,&s.uin,generation,message,seen).await;
+                },
                 complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
                     work=None;let (reply,result)=complete;
                     if let Some(reply)=reply{let _=reply.send(result);} else if let Err(e)=result {
@@ -921,7 +928,7 @@ impl Account {
                     match ack {Ok(r)=>{sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;self.events.publish("message-status",json!({"state":"push-acknowledged","sequence":sequence,"generation":generation}));},
                     Err(e)if crate::transport::ack_unconfirmed(&e)=>{self.events.publish("message-status",json!({"state":"push-ack-unconfirmed","sequence":sequence,"code":e.code,"delivery":"unknown","generation":generation}));tracing::warn!(operation="push-ack",code=e.code,delivery="unknown",sequence,command=sso::ACK,generation);},Err(e)=>return Err(e)}
                 },
-                push=conn.next_push()=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
+                push=conn.next_push(),if incoming.len()<64=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
                     if p.command=="ConfigPushSvc.PushReq"{self.events.publish("message-status",json!({"state":"config-push-unapplied","code":"CONFIG_PUSH_SERVER_LIST_UNSUPPORTED","generation":generation}));continue}
                     if p.command==sso::sync::PUSH{let _=self.owner_pushes.send((generation,OwnerPush::InfoSync(Arc::new(p.body))));continue}
                     if p.command!=sso::PUSH{return Err(RequestError{code:"ACCOUNT_KICKED",delivery:Delivery::Unknown})}
@@ -932,21 +939,10 @@ impl Account {
                         acks.push(async move {(push_sequence,exchange(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&codec::bytes(1,cookie),cancel).await)});
                     }
                     if let Some(raw)=raw {match core::message::decode(&raw){Ok(m)=>{
-                        let now=Instant::now();while seen.front().is_some_and(|(_,t)|now.duration_since(*t)>Duration::from_secs(600))||seen.len()>=4096{seen.pop_front();}
-                        if seen.iter().any(|(id,_)|id==&m.event_id){continue}
-                        match crate::messages::receive(&store.root,&s.uin,&m) {
-                            Ok(Some(event))=>{
-                                seen.push_back((m.event_id.clone(),now));
-                                self.status.lock().await.received_this_generation=true;
-                                let _=self.owner_pushes.send((generation,OwnerPush::Message(event.clone())));
-                                self.events.publish_onebot(&s.uin,event);
-                            },
-                            Ok(None)=>{seen.push_back((m.event_id.clone(),now));continue},
-                            Err(e)=>self.events.publish("message-status",json!({"state":"onebot-message-unavailable","code":e.code})),
-                        }
-                        if self.log_messages {tracing::info!(operation="message",complete_text=m.complete_text,message=%m.log_line(),code="MESSAGE_RECEIVED");}
-                        else{tracing::info!(operation="message",complete_text=m.complete_text,code="MESSAGE_RECEIVED");}
-                        self.status.lock().await.received_messages+=1;let mut event=json!(m);if !self.log_messages {event["text"]=serde_json::Value::Null;event.as_object_mut().unwrap().remove("segments");}event["logLine"]=if self.log_messages{json!(m.log_line())}else{serde_json::Value::Null};self.events.publish("message",event);},Err(e)=>{
+                        // Poll lookups alongside the roster service; awaiting one
+                        // in this branch would stop the service answering it.
+                        incoming.push_back(self.resolve_message_sender(m,&s.uin));
+                    },Err(e)=>{
                         let converted=if e.code=="MESSAGE_TYPE_UNSUPPORTED" {
                             use crate::core::message::PushNotification;
                             match core::interactions::decode(&raw,s.uin.parse().expect("validated owner")) {
@@ -1095,7 +1091,7 @@ fn registration(s: &Session, store: &Store) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    fn session_fixture() -> serde_json::Value {
+    pub(super) fn session_fixture() -> serde_json::Value {
         let uid = hex::encode(codec::bytes(
             9,
             codec::bytes(11, codec::bytes(1, "u_synthetic")),
@@ -1168,7 +1164,7 @@ mod synthetic_peer {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const UIN: &str = "12345678";
     const KEY: [u8; 16] = [9; 16];
-    fn response(command: &str, seq: u32, body: Vec<u8>, uin: &str) -> Vec<u8> {
+    pub(super) fn response(command: &str, seq: u32, body: Vec<u8>, uin: &str) -> Vec<u8> {
         let alive = command == sso::ALIVE;
         let h = [
             seq.to_be_bytes().to_vec(),
@@ -1196,7 +1192,7 @@ mod synthetic_peer {
             .concat(),
         )
     }
-    async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String) {
+    pub(super) async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String) {
         let n = peer.read_u32().await.unwrap() as usize;
         let mut b = vec![0; n - 4];
         peer.read_exact(&mut b).await.unwrap();

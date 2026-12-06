@@ -51,3 +51,45 @@ fn readable_group_log_uses_packet_names_and_escapes_controls() {
         "[Group: 未知群(123456), Member: 未知成员(12345679)] 部分文字"
     );
 }
+
+fn private_raw(name: Option<&str>, text: &str) -> Vec<u8> {
+    let mut routing = [p::uint(1, 3457153885), p::uint(5, 12345679)].concat();
+    if let Some(name) = name {
+        routing.extend(p::bytes(7, p::bytes(6, name)));
+    }
+    [
+        p::bytes(1, routing),
+        p::bytes(
+            2,
+            [
+                p::uint(1, 166),
+                p::uint(4, 1),
+                p::uint(5, 1),
+                p::uint(6, 100),
+            ]
+            .concat(),
+        ),
+        p::bytes(3, p::bytes(1, p::bytes(2, p::bytes(1, p::bytes(1, text))))),
+    ]
+    .concat()
+}
+
+#[test]
+fn private_log_without_nickname_uses_user_fallback() {
+    for name in [None, Some("")] {
+        let m = message::decode(&private_raw(name, "测试消息")).unwrap();
+        assert_eq!(m.kind, "private");
+        assert_eq!(m.log_line(), "[Private: 未知用户(3457153885)] 测试消息");
+    }
+}
+
+#[test]
+fn readable_private_log_uses_packet_nickname_and_escapes_controls() {
+    let m = message::decode(&private_raw(Some("测试用户"), "你好")).unwrap();
+    assert_eq!(m.log_line(), "[Private: 测试用户(3457153885)] 你好");
+    let m = message::decode(&private_raw(Some("昵称\n伪造日志"), "\u{1b}[31m\r\ntext")).unwrap();
+    assert_eq!(
+        m.log_line(),
+        "[Private: 昵称\\n伪造日志(3457153885)] \\u{1b}[31m\\r\\ntext"
+    );
+}
