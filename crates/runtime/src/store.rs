@@ -51,7 +51,7 @@ pub struct Store {
 }
 struct OwnerLock {
     root: PathBuf,
-    lock: Option<File>,
+    lock: std::sync::Mutex<Option<File>>,
     id: String,
 }
 impl Store {
@@ -74,13 +74,19 @@ impl Store {
         lock.sync_all().map_err(|_| Error { code: "STATE_IO" })?;
         let owner = OwnerLock {
             root: root.clone(),
-            lock: Some(lock),
+            lock: std::sync::Mutex::new(Some(lock)),
             id,
         };
         Ok(Self {
             root,
             _owner: std::sync::Arc::new(owner),
         })
+    }
+    /// Release an application root lock before the owning Manager is dropped.
+    /// This is used during terminal shutdown so a new application can open the
+    /// same data directory immediately after `close` returns.
+    pub fn release(&self) {
+        self._owner.release();
     }
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
         read_private(&self.root, name)
@@ -89,18 +95,21 @@ impl Store {
         write_private(&self.root, name, data)
     }
 }
-impl Drop for OwnerLock {
-    fn drop(&mut self) {
+impl OwnerLock {
+    fn release(&self) {
         let p = self.root.join("owner.lock");
-        // Windows byte-range locks also deny reads through another handle. Close
-        // our handle first; create_new still excludes contenders until marker removal.
-        if let Some(lock) = self.lock.take() {
+        if let Some(lock) = self.lock.lock().unwrap().take() {
             let _ = FileExt::unlock(&lock);
             drop(lock);
         }
         if fs::read_to_string(&p).is_ok_and(|s| s.contains(&self.id)) {
             let _ = fs::remove_file(p);
         }
+    }
+}
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 pub(crate) fn target(root: &Path, name: &str) -> Result<PathBuf> {

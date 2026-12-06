@@ -769,6 +769,11 @@ impl Manager {
                 first.get_or_insert(e);
             }
         }
+        self.accounts.lock().await.clear();
+        for database in self.databases.lock().unwrap().values() {
+            database.close_idle();
+        }
+        self.store.release();
         first.map_or(Ok(()), Err)
     }
 }
