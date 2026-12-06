@@ -1176,7 +1176,9 @@ async fn exchange_at(
         seq,
         command,
         frame,
-        if cfg!(test) {
+        // Only the deliberately unacknowledged push ACKs need a short test
+        // deadline. Registration and heartbeats retain their production budget.
+        if cfg!(test) && command == sso::ACK {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(15)
@@ -1552,6 +1554,8 @@ mod synthetic_peer {
                     .filter(|e| e.data["state"] == "push-ack-unconfirmed")
                     .count()
                     == 2
+                    && account.status().await.received_messages == 1
+                    && events.recent().iter().any(|e| e.kind == "message")
                 {
                     break;
                 }
