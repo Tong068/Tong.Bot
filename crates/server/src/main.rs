@@ -47,6 +47,17 @@ async fn serve(args: Args) -> tong_runtime::core::Result<std::process::ExitCode>
         max_requests: 32,
     };
     config.private_dir = tong_runtime::store::private_directory(&config.private_dir)?;
+    // An explicit data root is private runtime state. The default `.` keeps
+    // its existing permissions so starting from a project directory does not
+    // chmod the working tree.
+    if std::env::var_os("TONG_BOT_DATA").is_some() || args.data_dir != PathBuf::from(".") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| Error { code: "STATE_IO" })?;
+        }
+    }
     let app = open_client(config)?;
     tong_server::onebot_net::restore(&app)
         .await
