@@ -2246,120 +2246,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
-name = "tong-client"
-version = "0.3.1"
-dependencies = [
- "async-stream",
- "axum",
- "base64 0.22.1",
- "clap",
- "futures-util",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "tong-runtime",
- "tong-server",
- "tokio",
- "tokio-util",
- "tower-http",
- "tracing",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tong-core"
-version = "0.3.1"
-dependencies = [
- "aes-gcm",
- "crc32fast",
- "crypto-bigint",
- "flate2",
- "getrandom 0.3.4",
- "hex",
- "md-5",
- "p256",
- "roxmltree",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "tong-media-tool"
-version = "0.3.1"
-dependencies = [
- "silk-codec",
-]
-
-[[package]]
-name = "tong-runtime"
-version = "0.3.1"
-dependencies = [
- "aes-gcm",
- "argon2",
- "base64 0.22.1",
- "fs2",
- "futures-util",
- "hex",
- "md-5",
- "p256",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tong-core",
- "tempfile",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "tong-server"
-version = "0.3.1"
-dependencies = [
- "async-stream",
- "axum",
- "base64 0.22.1",
- "clap",
- "futures-util",
- "hex",
- "hmac",
- "md-5",
- "reqwest",
- "ring",
- "scraper",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tong-runtime",
- "subtle",
- "tempfile",
- "time",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "zeroize",
-]
-
-[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2641,6 +2527,120 @@ dependencies = [
  "futures-util",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tong-client"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tong-runtime",
+ "tong-server",
+ "tower-http",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tong-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "crc32fast",
+ "crypto-bigint",
+ "flate2",
+ "getrandom 0.3.4",
+ "hex",
+ "md-5",
+ "p256",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "tong-media-tool"
+version = "0.1.0"
+dependencies = [
+ "silk-codec",
+]
+
+[[package]]
+name = "tong-runtime"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64 0.22.1",
+ "fs2",
+ "futures-util",
+ "hex",
+ "md-5",
+ "p256",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tong-core",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "tong-server"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "hex",
+ "hmac",
+ "md-5",
+ "reqwest",
+ "ring",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tong-runtime",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

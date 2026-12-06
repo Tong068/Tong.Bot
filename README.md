@@ -33,6 +33,12 @@ cargo run --locked --release -p tong-server
 
 配置和账号数据默认保存在 `.private/tong-client/`，重启后保留。监听地址、端口及部署路径可通过 `--host`、`--port`、`--data-dir`、`--ui-dir` 调整。
 
+## 自动构建与发布
+
+GitHub Actions 在 `master` 提交、PR 和手动运行时自动测试并构建 Windows x64 exe、Linux x64 可执行文件及 Docker 镜像。可在 Actions 的运行详情中下载 `release-windows-x86_64` / `release-linux-x86_64`，发布包包含管理网页与 `tong-media-tool`，无需安装 Rust 或 Node.js。
+
+推送 `v0.1.0` 这类版本标签后，流水线自动创建 [GitHub Release](https://github.com/Tong068/Tong.Bot/releases)，附带发布包和 SHA-256 校验文件。Docker 镜像发布到 `ghcr.io/tong068/tong.bot`：`edge` 跟随 master，`latest` 跟随正式版本，预发布标签不会覆盖 `latest`。完整触发规则、下载运行方法和权限要求见[流水线说明](docs/ci-cd.md)。
+
 ## 文档
 
 - [部署指南（Linux / Docker）](docs/deployment.md)

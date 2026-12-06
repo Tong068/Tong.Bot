@@ -1,5 +1,7 @@
 # Linux 与 Docker 部署
 
+可直接使用 CI/CD 提供的 Windows/Linux 发布包或 GHCR Docker 镜像，下载与自动发布规则见[流水线说明](ci-cd.md)。
+
 生产路径使用 Rust `tong-server`、独立外部签名 API和 React 静态页面。Node.js 只参与网页构建。容器构建过程分为 React、Rust 和精简 Debian runtime 三个阶段。Cargo workspace 位于仓库根目录，后端源码位于 `crates/`；下述命令均在仓库根目录执行。
 
 ## Docker Compose

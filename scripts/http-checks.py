@@ -5,6 +5,7 @@ import http.cookiejar
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -51,7 +52,13 @@ def main():
     destination.login()
     assert source.request('/admin/api/session')[1]['authenticated'] is True
     for client in (source, destination):
-        status, signing = client.request('/admin/api/sign/status')
+        deadline = time.monotonic() + 12
+        while True:
+            status, signing = client.request('/admin/api/sign/status')
+            if status != 200 or signing.get('state') != 'checking':
+                break
+            assert time.monotonic() < deadline, ('signing health check timed out', signing)
+            time.sleep(0.1)
         assert status == 200 and signing['configured'] and signing['healthy'], ('external signing API fixture', signing)
     assert source.request('/readyz')[0] == 200
     create = {'displayName': 'HTTP isolated test', 'profile': 'linux-x64-3.2.35-54395'}
