@@ -242,12 +242,18 @@ async fn add(app: &App, r: &Record, os: &str, p: &Value) -> Result<Value, Value>
     let session =
         core::media::session_response(&response.body).map_err(operations::business_error)?;
     let id = format!("{}_0_0_0_{}_0_0", r.uin, hex::encode_upper(&image.md5));
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+    static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    let client = HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+        })
+        .as_ref()
         .map_err(|_| failed(100, "HIGHWAY_HTTP_IO"))?;
     let (host, port) = &session.servers[0];
     for (i, chunk) in data.chunks(1024 * 1024).enumerate() {

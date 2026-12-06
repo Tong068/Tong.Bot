@@ -58,6 +58,4 @@ export function JsonView({ value, label = '复制 JSON' }: { value: unknown; lab
   const text = JSON.stringify(value, null, 2) ?? '';
   return <div className="json-view"><div className="json-tools"><CopyButton text={text} label={label} /></div><pre tabIndex={0}>{text}</pre></div>;
 }
-export function timeLabel(time: string) {
-  const date = new Date(time); return Number.isNaN(date.getTime()) ? time : date.toLocaleTimeString('zh-CN', { hour12: false });
-}
+export { timeLabel } from './display';

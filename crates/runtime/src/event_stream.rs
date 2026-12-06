@@ -1,6 +1,6 @@
 //! A single, process-local sequence for the admin live feed. No history replay.
 use crate::Event;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 pub const CAPACITY: usize = 128;
@@ -8,7 +8,7 @@ pub const CAPACITY: usize = 128;
 #[derive(Clone)]
 pub struct SequencedEvent {
     pub sequence: u64,
-    pub event: Event,
+    pub event: Arc<Event>,
 }
 
 pub struct Subscription {
@@ -32,7 +32,7 @@ impl DiagnosticFeed {
     pub fn id(&self) -> &str {
         &self.id
     }
-    pub fn publish(&self, event: Event, retain: impl FnOnce(Event)) {
+    pub fn publish(&self, event: Arc<Event>, retain: impl FnOnce(Arc<Event>)) {
         // Serialize assignment, retention and delivery across all producers.
         // A subscriber cannot observe an event before it is snapshot-visible.
         let mut state = self.state.lock().unwrap();

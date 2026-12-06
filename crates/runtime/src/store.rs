@@ -44,8 +44,13 @@ fn file_options() -> OpenOptions {
     o
 }
 /// A held OS lock and persistent owner identity; a stale marker is not silently removed.
+#[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
+    _owner: std::sync::Arc<OwnerLock>,
+}
+struct OwnerLock {
+    root: PathBuf,
     lock: Option<File>,
     id: String,
 }
@@ -67,10 +72,14 @@ impl Store {
         )
         .map_err(|_| Error { code: "STATE_IO" })?;
         lock.sync_all().map_err(|_| Error { code: "STATE_IO" })?;
-        Ok(Self {
-            root,
+        let owner = OwnerLock {
+            root: root.clone(),
             lock: Some(lock),
             id,
+        };
+        Ok(Self {
+            root,
+            _owner: std::sync::Arc::new(owner),
         })
     }
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -80,7 +89,7 @@ impl Store {
         write_private(&self.root, name, data)
     }
 }
-impl Drop for Store {
+impl Drop for OwnerLock {
     fn drop(&mut self) {
         let p = self.root.join("owner.lock");
         // Windows byte-range locks also deny reads through another handle. Close

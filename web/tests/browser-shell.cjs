@@ -36,6 +36,11 @@ async function run() {
       if (!native.includes(wanted)) throw new Error(`Native controls did not follow ${wanted}: ${native}`);
     };
     await page.goto(base + '/admin/'); await page.getByRole('heading', { name: '运行概览', exact: true }).waitFor();
+    await page.getByRole('link', { name: '系统设置', exact: true }).focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('heading', { name: '系统设置', exact: true }).waitFor();
+    await page.waitForFunction(() => document.getElementById('page-title') === document.activeElement, null, { timeout: 3000 });
+    await page.getByRole('link', { name: '运行概览', exact: true }).click();
     const sidebar = page.locator('.tong-desktop-sidebar'); const canvas = page.locator('.tong-canvas');
     await page.mouse.move(800, 400); await page.waitForFunction(() => Math.abs(document.querySelector('.tong-desktop-sidebar').getBoundingClientRect().width - 64) < 1);
     await shot('1440-light-rail'); const before = await canvas.boundingBox();

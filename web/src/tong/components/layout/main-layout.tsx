@@ -28,7 +28,20 @@ export function MainLayout({ page, username, live, onLogout, children }: {
     if (previousPage.current === page) return;
     previousPage.current = page;
     setFocused(false);
-    if (keyboard) (document.getElementById('page-title') ?? content.current)?.focus({ preventScroll: true });
+    if (!keyboard) return;
+    const focusTitle = () => {
+      const title = document.getElementById('page-title');
+      if (!title?.getClientRects().length) return false;
+      title?.focus({ preventScroll: true });
+      return !!title;
+    };
+    if (focusTitle()) return;
+    // A first visit may suspend while its route chunk loads. Move focus to the
+    // destination heading once it mounts, and cancel when navigation changes.
+    content.current?.focus({ preventScroll: true });
+    const observer = new MutationObserver(() => { if (focusTitle()) observer.disconnect(); });
+    if (content.current) observer.observe(content.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'hidden'] });
+    return () => observer.disconnect();
   }, [page, keyboard]);
   const close = () => { setMobileOpen(false); setEditing(false); };
   return <div className="tong-chrome-frame" data-desktop={desktop} data-pinned={expanded} data-keyboard={keyboard || focused}

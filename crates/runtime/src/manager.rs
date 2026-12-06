@@ -1,3 +1,4 @@
+mod storage;
 use crate::{
     Events,
     account::Account,
@@ -32,6 +33,8 @@ struct Registry {
     accounts: Vec<Record>,
 }
 pub struct Manager {
+    storage_cache: Arc<storage::Cache>,
+    databases: std::sync::Mutex<BTreeMap<uuid::Uuid, crate::messages::Database>>,
     operation: Mutex<()>,
     store: Store,
     registry: Mutex<Registry>,
@@ -70,6 +73,8 @@ impl Manager {
             "ACCOUNT_REGISTRY_INVALID",
         )?;
         Ok(Arc::new(Self {
+            storage_cache: Default::default(),
+            databases: Default::default(),
             operation: Mutex::new(()),
             store,
             registry: Mutex::new(registry),
@@ -108,7 +113,13 @@ impl Manager {
             })
     }
     pub fn root_for(&self, record: &Record) -> std::path::PathBuf {
-        self.store.root.join(record.id.to_string())
+        let root = self.store.root.join(record.id.to_string());
+        self.databases
+            .lock()
+            .unwrap()
+            .entry(record.id)
+            .or_insert_with(|| crate::messages::Database::new(&root));
+        root
     }
     pub async fn onebot_status(&self, record: &Record) -> Value {
         let account = self.accounts.lock().await.get(&record.id).cloned();
@@ -366,6 +377,10 @@ impl Manager {
             store.root == root && root.parent() == Some(self.store.root.as_path()),
             "STATE_SYMLINK",
         )?;
+        self.accounts.lock().await.remove(&id);
+        if let Some(database) = self.databases.lock().unwrap().remove(&id) {
+            database.close_idle();
+        }
         drop(store); // Release the Windows file handle before removing the directory.
         std::fs::remove_dir_all(&root).map_err(|_| Error { code: "STATE_IO" })?;
         let mut next = registry.clone();
@@ -658,35 +673,29 @@ impl Manager {
     }
     pub async fn snapshot(&self) -> Value {
         let mut registry = self.registry.lock().await;
+        let records = registry.accounts.clone();
+        let cache = self.storage_cache.clone();
+        let root = self.store.root.clone();
+        let views = tokio::task::spawn_blocking(move || cache.load(root, &records))
+            .await
+            .unwrap_or_default();
         let mut next = registry.clone();
         let mut bound = Vec::new();
         for (index, record) in registry.accounts.iter().enumerate() {
             if !record.pending_login {
                 continue;
             }
-            let root = self.store.root.join(record.id.to_string());
-            let session = crate::store::read_private(&root, "session-state.json")
-                .ok()
-                .flatten()
-                .and_then(|bytes| crate::account::Session::parse(&bytes).ok());
-            let device = crate::store::read_private(&root, "device.json")
-                .ok()
-                .flatten()
-                .and_then(|bytes| serde_json::from_slice::<Device>(&bytes).ok());
-            if let (Some(session), Some(device)) = (session, device)
-                && device.validate().is_ok()
-                && session.profile == device.profile
-                && device.profile == record.profile.id()
-                && session.device_id == device.device_id
-                && session.device_name == device.device_name
+            if let Some(uin) = views
+                .get(&record.id)
+                .and_then(|view| view.session_uin.as_ref())
                 && !next.accounts.iter().any(|other| {
                     other.id != record.id
                         && !other.pending_login
                         && other.profile == record.profile
-                        && other.uin == session.uin
+                        && other.uin == *uin
                 })
             {
-                next.accounts[index].uin = session.uin;
+                next.accounts[index].uin = uin.clone();
                 next.accounts[index].pending_login = false;
                 bound.push(index);
             }
@@ -699,19 +708,17 @@ impl Manager {
                 tracing::error!(operation = "account-identity", code = error.code);
             } else {
                 *registry = next;
-                for index in &bound {
-                    self.events.publish(
-                        "accounts-changed",
-                        json!({"accountId":registry.accounts[*index].id,"code":"ACCOUNT_IDENTITY_BOUND"}),
-                    );
+                for index in bound {
+                    self.events.publish("accounts-changed",json!({"accountId":registry.accounts[index].id,"code":"ACCOUNT_IDENTITY_BOUND"}));
                 }
             }
         }
         let selected_id = registry.selected;
         let records = registry.accounts.clone();
         drop(registry);
-        let accounts = self.accounts.lock().await;
-        let mut rows = vec![];
+        // Never hold the map lock while awaiting an individual account.
+        let accounts = self.accounts.lock().await.clone();
+        let mut rows = Vec::with_capacity(records.len());
         let mut selected = crate::account::Status::default();
         for r in &records {
             let status = match accounts.get(&r.id) {
@@ -719,7 +726,7 @@ impl Manager {
                 None => crate::account::Status::default(),
             };
             if Some(r.id) == selected_id {
-                selected = status.clone()
+                selected = status.clone();
             }
             let mask = if r.pending_login {
                 String::new()
@@ -728,32 +735,22 @@ impl Manager {
             } else {
                 r.uin.clone()
             };
-            let root = self.store.root.join(r.id.to_string());
-            let mut storage_code = None;
-            let mut has_session = false;
-            let device=(|| -> Result<Value> {
-                use sha2::{Digest,Sha256};
-                let bytes=crate::store::read_private(&root,"device.json")?.ok_or(Error {code:"ACCOUNT_DEVICE_MISSING"})?;
-                let device:Device=serde_json::from_slice(&bytes).map_err(|_|Error{code:"DEVICE_STATE_INVALID"})?;
-                device.validate()?;
-                check(device.profile==r.profile.id(),"DEVICE_PROFILE_MISMATCH")?;
-                if let Some(bytes)=crate::store::read_private(&root,"session-state.json")? {
-                    let s=crate::account::Session::parse(&bytes)?;
-                    // Pending records keep a placeholder UIN until registry
-                    // binding succeeds. A same-account collision must not make
-                    // valid profile/device-bound tickets disappear or force QR
-                    // over an existing session on the next start.
-                    check(s.profile==device.profile && device.profile==r.profile.id() && (r.pending_login || s.uin==r.uin) && s.device_id==device.device_id && s.device_name==device.device_name,"SESSION_BINDING_MISMATCH")?;
-                    check(s.signing_mode.is_some(),"SIGNING_POLICY_MISSING")?;
-                    has_session=true;
-                    if r.pending_login && records.iter().any(|other|other.id!=r.id && !other.pending_login && other.profile==r.profile && other.uin==s.uin) {
-                        storage_code=Some("ACCOUNT_ALREADY_EXISTS");
-                    }
-                }
-                let fingerprint=hex::encode(Sha256::digest(device.device_id.as_bytes()));
-                Ok(json!({"name":device.device_name,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version}))
-            })().unwrap_or_else(|e|{storage_code=Some(e.code);Value::Null});
-            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)} ,"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended}));
+            let view = views.get(&r.id);
+            let has_session = view.is_some_and(|v| v.session_uin.is_some());
+            let mut storage_code = view.map_or(Some("STATE_IO"), |v| v.code);
+            if r.pending_login
+                && let Some(uin) = view.and_then(|v| v.session_uin.as_ref())
+                && records.iter().any(|other| {
+                    other.id != r.id
+                        && !other.pending_login
+                        && other.profile == r.profile
+                        && other.uin == *uin
+                })
+            {
+                storage_code = Some("ACCOUNT_ALREADY_EXISTS");
+            }
+            let device = view.map_or(Value::Null, |v| v.device.clone());
+            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended}));
         }
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }

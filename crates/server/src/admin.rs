@@ -1,4 +1,5 @@
 use super::*;
+use crate::api_json::ApiJson as Json;
 use axum::{
     extract::Multipart,
     http::header::{COOKIE, SET_COOKIE},
@@ -929,7 +930,7 @@ fn qr_response(image: Option<Vec<u8>>, status: tong_runtime::account::Status) ->
     if let Some(code) = status.failure_code() {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error":{"code":code,"message":code}})),
+            axum::Json(json!({"error":{"code":code,"message":code}})),
         )
             .into_response();
     }
@@ -945,7 +946,7 @@ fn qr_response(image: Option<Vec<u8>>, status: tong_runtime::account::Status) ->
     let Some(image) = image else {
         return (
             StatusCode::ACCEPTED,
-            Json(json!({"state":status.state,"code":"QR_NOT_READY"})),
+            axum::Json(json!({"state":status.state,"code":"QR_NOT_READY"})),
         )
             .into_response();
     };

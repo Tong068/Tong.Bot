@@ -4,7 +4,6 @@ use axum::extract::{Query, WebSocketUpgrade, ws::Message as AxMessage};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hmac::Mac;
 use serde::Serialize;
-use tong_runtime::manager::Record;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -12,6 +11,7 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+use tong_runtime::manager::Record;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -566,7 +566,11 @@ where
     M: Frame,
 {
     let (mut sink, mut source) = socket.split();
-    let mut events = ep.app.events.scoped(&ep.record.id.to_string()).onebot_events(&ep.record.uin);
+    let mut events = ep
+        .app
+        .events
+        .scoped(&ep.record.id.to_string())
+        .onebot_events(&ep.record.uin);
     let self_id = ep.record.uin.parse::<u64>().unwrap();
     ep.stats.clients.fetch_add(1, Ordering::Relaxed);
     let drive = async {
@@ -709,7 +713,11 @@ async fn report(ep: Endpoint) {
         .timeout(Duration::from_secs(6))
         .build()
         .unwrap();
-    let mut events = ep.app.events.scoped(&ep.record.id.to_string()).onebot_events(&ep.record.uin);
+    let mut events = ep
+        .app
+        .events
+        .scoped(&ep.record.id.to_string())
+        .onebot_events(&ep.record.uin);
     let drive = async {
         loop {
             let v = match events.recv().await {

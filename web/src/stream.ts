@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { API_ROOT, api, errorText } from './api';
 import type { DiagnosticEvent, QqLog } from './types';
 
@@ -36,6 +36,7 @@ function nonnegative(value: unknown): value is number { return Number.isSafeInte
 export class LiveStore {
   private state: LiveState = { epoch: 0, events: [], logs: [], status: 'connecting', gap: '', droppedEvents: 0, droppedLogs: 0, serverDropped: 0, error: '' };
   private listeners = new Set<() => void>();
+  private accountListeners = new Set<() => void>();
   private source?: EventSource;
   private timer?: ReturnType<typeof setTimeout>;
   private flushTimer?: ReturnType<typeof setTimeout>;
@@ -50,6 +51,8 @@ export class LiveStore {
   private generation = 0;
   private snapshotRequest = 0;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
+  subscribeAccounts = (listener: () => void) => { this.accountListeners.add(listener); return () => { this.accountListeners.delete(listener); }; };
+  private invalidateAccounts() { this.accountListeners.forEach(fn => fn()); }
   snapshot = () => this.state;
   private update(patch: Partial<LiveState>) { this.state = { ...this.state, ...patch }; this.listeners.forEach(fn => fn()); }
   private reset(streamId?: string) {
@@ -57,11 +60,13 @@ export class LiveStore {
     this.streamId = streamId; this.pending = [];
     clearTimeout(this.flushTimer); this.flushTimer = undefined;
     this.update({ epoch: this.state.epoch + 1, events: [], logs: [] });
+    this.invalidateAccounts();
   }
   private reportLoss(from: number, to: number, reason: string) {
     const count = Math.max(0, to - Math.max(from - 1, this.lossThrough, this.cursor));
     this.lossThrough = Math.max(this.lossThrough, to);
     this.update({ serverDropped: this.state.serverDropped + count, gap: `${reason}：${from}–${to}。${snapshotNote}` });
+    this.invalidateAccounts();
   }
   accept(value: unknown) {
     if (!value || typeof value !== 'object' || !('kind' in value) || !('data' in value)) {
@@ -71,6 +76,7 @@ export class LiveStore {
     const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
     const streamId = typeof frame.streamId === 'string' && frame.streamId ? frame.streamId : undefined;
     if (value.kind === 'dropped') {
+      this.invalidateAccounts();
       const count = Number(data.count);
       this.update({ serverDropped: this.state.serverDropped + (Number.isSafeInteger(count) && count > 0 ? count : 0), gap: '服务端缓冲区已丢弃部分事件，当前列表不是完整历史。' });
       return;
@@ -91,6 +97,7 @@ export class LiveStore {
       return;
     }
     if (value.kind === 'stream_ready' || value.kind === 'gap' || value.kind === 'stream_gap') {
+      this.invalidateAccounts();
       if (streamId && ((this.streamId && streamId !== this.streamId)
         || (!this.streamId && this.cursor > 0 && nonnegative(data.baseline)))) {
         this.reset(streamId);
@@ -137,15 +144,17 @@ export class LiveStore {
     if (!this.pending.length) return;
     const batch = this.pending.splice(0);
     const events = appendBounded(this.state.events, batch, EVENT_LIMIT);
-    const seen = new Set(this.state.logs.map(logKey));
-    const incomingLogs = batch.filter(e => e.kind === 'qq_log').map(e => e.data).filter(isQqLog).filter(log => {
+    const candidates = batch.filter(e => e.kind === 'qq_log').map(e => e.data).filter(isQqLog);
+    const seen = new Set(candidates.length ? this.state.logs.map(logKey) : []);
+    const incomingLogs = candidates.filter(log => {
       const key = logKey(log);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
-    const logs = appendBounded(this.state.logs, incomingLogs, LOG_LIMIT);
+    const logs = incomingLogs.length ? appendBounded(this.state.logs, incomingLogs, LOG_LIMIT) : { items: this.state.logs, dropped: 0 };
     this.update({ events: events.items, logs: logs.items, droppedEvents: this.state.droppedEvents + events.dropped, droppedLogs: this.state.droppedLogs + logs.dropped });
+    if (batch.some(event => event.kind === 'account')) this.invalidateAccounts();
   }
   async reloadLogs() {
     const generation = this.generation;
@@ -202,9 +211,36 @@ export class LiveStore {
     this.update({ status: 'closed' });
   }
 }
-export function useLive() {
+export function useLiveStore() {
   const [store] = useState(() => new LiveStore());
-  const state = useSyncExternalStore(store.subscribe, store.snapshot);
   useEffect(() => store.start(), [store]);
-  return { ...state, reloadLogs: () => store.reloadLogs() };
+  return store;
+}
+
+/** Snapshot selection keeps unrelated protocol traffic out of the page render tree. */
+export function useLiveSelector<T>(store: LiveStore, select: (state: LiveState) => T) {
+  const snapshot = useMemo(() => {
+    let previous: T;
+    let initialized = false;
+    return () => {
+      const next = select(store.snapshot());
+      if (initialized && (Object.is(previous, next) || (previous !== null && next !== null
+        && typeof previous === 'object' && typeof next === 'object'
+        && Object.keys(previous).length === Object.keys(next).length
+        && Object.keys(next).every(key => Object.is(Reflect.get(previous as object, key), Reflect.get(next, key)))))) return previous;
+      initialized = true;
+      return previous = next;
+    };
+  }, [store, select]);
+  return useSyncExternalStore(store.subscribe, snapshot);
+}
+
+export function useLiveData(store: LiveStore) {
+  const state = useSyncExternalStore(store.subscribe, store.snapshot);
+  const reloadLogs = useCallback(() => store.reloadLogs(), [store]);
+  return { ...state, reloadLogs };
+}
+
+export function useLive() {
+  return useLiveData(useLiveStore());
 }

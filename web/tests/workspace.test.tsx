@@ -18,6 +18,31 @@ const live = { epoch: 0, events: [], logs: [], status: 'live' as const, gap: '',
 afterEach(() => { vi.useRealTimers(); window.location.hash = ''; });
 
 describe('workspace resource ownership', () => {
+  it('coalesces account notifications during a read and never installs the stale snapshot', async () => {
+    vi.useFakeTimers();
+    let finish!: (value: string[]) => void;
+    const load = vi.fn<() => Promise<string[]>>()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue(['online']);
+    const { result } = renderHook(() => useResource(load));
+    await act(async () => {});
+    act(() => { void result.current.refresh(true); void result.current.refresh(true); });
+    expect(load).toHaveBeenCalledOnce();
+    await act(async () => finish(['connecting']));
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toEqual(['online']);
+    expect(result.current.loading).toBe(false);
+  });
+  it('does not run a queued account refresh after unmount', async () => {
+    let finish!: (value: string[]) => void;
+    const load = vi.fn(() => new Promise<string[]>(resolve => { finish = resolve; }));
+    const { result, unmount } = renderHook(() => useResource(load));
+    await act(async () => {});
+    act(() => { void result.current.refresh(true); });
+    unmount();
+    await act(async () => finish(['old']));
+    expect(load).toHaveBeenCalledOnce();
+  });
   it('reads static configuration once, then only on explicit refresh', async () => {
     vi.useFakeTimers(); const load = vi.fn().mockResolvedValue(['settings']);
     const { result } = renderHook(() => useResource(load, true, 0));

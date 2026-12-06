@@ -7,12 +7,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod database;
+use database::open;
+pub use database::{Database, run};
 mod operations;
 mod recent;
 pub use operations::{claim_operation, finish_operation};
 pub use recent::{
     recent, recent_local, recent_with_details, recent_with_metadata, save_recent,
-    save_recent_details,
+    save_recent_details, save_sync,
 };
 
 fn db_error(_: rusqlite::Error) -> Error {
@@ -20,11 +23,22 @@ fn db_error(_: rusqlite::Error) -> Error {
         code: "MESSAGE_INDEX_IO",
     }
 }
-fn open(root: &Path) -> Result<Connection> {
-    let root = store::private_directory(root)?;
-    let path = store::target(&root, "messages.sqlite")?;
-    let conn = Connection::open(path).map_err(db_error)?;
-    conn.execute_batch(
+fn initialize(conn: &Connection) -> Result<()> {
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(db_error)?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let version: u32 = tx
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(db_error)?;
+    if version >= 1 {
+        return tx.commit().map_err(db_error);
+    }
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 2147483647),
         identity TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, peer INTEGER NOT NULL,
@@ -44,7 +58,11 @@ fn open(root: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS messages_peer ON messages(kind,peer,timestamp,id);",
     )
     .map_err(db_error)?;
-    Ok(conn)
+    tx.execute_batch(include_str!("messages/latest.sql"))
+        .map_err(db_error)?;
+    tx.pragma_update(None, "user_version", 1)
+        .map_err(db_error)?;
+    tx.commit().map_err(db_error)
 }
 fn event_json(raw: String, id: i64) -> Result<Value> {
     let mut v: Value = serde_json::from_str(&raw).map_err(|_| Error {
@@ -62,11 +80,16 @@ fn same_temporary_route(old: &Value, event: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub fn insert(root: &Path, key: &str, mut event: Value, peer: i64) -> Result<Option<Value>> {
+pub fn insert(root: &Path, key: &str, event: Value, peer: i64) -> Result<Option<Value>> {
     let mut conn = open(root)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
+    let result = insert_on(&tx, key, event, peer)?;
+    tx.commit().map_err(db_error)?;
+    Ok(result)
+}
+fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<Option<Value>> {
     let existing:Option<(i64,String)>=tx.query_row("SELECT m.id,m.event FROM messages m WHERE m.identity=?1 OR m.id=(SELECT id FROM message_aliases WHERE identity=?1) LIMIT 1",[key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
     if let Some((id, raw)) = existing {
         let old: Value = serde_json::from_str(&raw).map_err(|_| Error {
@@ -91,7 +114,6 @@ pub fn insert(root: &Path, key: &str, mut event: Value, peer: i64) -> Result<Opt
             )
             .map_err(db_error)?;
         }
-        tx.commit().map_err(db_error)?;
         return Ok(None);
     }
     if event["user_id"] == event["self_id"]
@@ -128,7 +150,6 @@ pub fn insert(root: &Path, key: &str, mut event: Value, peer: i64) -> Result<Opt
                 params![key, id],
             )
             .map_err(db_error)?;
-            tx.commit().map_err(db_error)?;
             event["message_id"] = id.into();
             return Ok(Some(event));
         }
@@ -139,15 +160,23 @@ pub fn insert(root: &Path, key: &str, mut event: Value, peer: i64) -> Result<Opt
         return Ok(None);
     }
     event["message_id"] = tx.last_insert_rowid().into();
-    tx.commit().map_err(db_error)?;
     Ok(Some(event))
 }
 pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let result = receive_on(&tx, owner, m)?;
+    tx.commit().map_err(db_error)?;
+    Ok(result)
+}
+fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Value>> {
     let owner_uin = owner.parse::<u32>().map_err(|_| Error {
         code: "ONEBOT_ID_UNRESOLVED",
     })?;
     for resource in m.resources_for_owner(owner_uin) {
-        save_resource(root, &resource)?;
+        save_resource_on(conn, &resource)?;
     }
     let number = |s: &str| {
         s.parse::<i64>().map_err(|_| Error {
@@ -159,7 +188,7 @@ pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
     })?)?;
     let owner = number(owner)?;
     if let Some(uid) = &m.sender_uid {
-        open(root)?.execute("INSERT INTO identities(uid,uin) VALUES(?1,?2) ON CONFLICT(uid) DO UPDATE SET uin=excluded.uin",params![uid,user]).map_err(db_error)?;
+        conn.execute("INSERT INTO identities(uid,uin) VALUES(?1,?2) ON CONFLICT(uid) DO UPDATE SET uin=excluded.uin",params![uid,user]).map_err(db_error)?;
     }
     let mut sender = json!({"user_id":user});
     if let Some(name) = &m.sender_name {
@@ -200,7 +229,7 @@ pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
             event["group_id"] = number(group)?.into();
         }
     }
-    let (segments, raw) = received_segments(root, owner_uin, m, 0)?;
+    let (segments, raw) = received_segments(conn, owner_uin, m, 0)?;
     event["message"] = segments.into();
     event["raw_message"] = raw.into();
     // Only an incoming private message addressed to this owner can supply the
@@ -215,7 +244,7 @@ pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
             if let crate::core::message::Segment::Json { data } = segment
                 && let Some((group, sequence)) = invitation_tuple(data)
             {
-                open(root)?.execute("INSERT INTO group_invites(group_id,sequence,invitor,uid,timestamp) VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+                conn.execute("INSERT INTO group_invites(group_id,sequence,invitor,uid,timestamp) VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
                     params![group,sequence.to_string(),user,m.sender_uid.as_deref().unwrap_or(""),number(&m.time_seconds)?]).map_err(db_error)?;
             }
         }
@@ -224,12 +253,12 @@ pub fn receive(root: &Path, owner: &str, m: &Message) -> Result<Option<Value>> {
         "{}:{peer}:{user}:{}:{}:{}",
         m.kind, m.message_id, m.sequence, m.time_seconds
     );
-    insert(root, &key, event, peer)
+    insert_on(conn, &key, event, peer)
 }
 /// Convert quote previews recursively using each source conversation, never
 /// the outer forwarder as a substitute for an unknown private participant.
 fn received_segments(
-    root: &Path,
+    conn: &Connection,
     owner: u32,
     m: &Message,
     depth: usize,
@@ -262,7 +291,6 @@ fn received_segments(
         } = segment
         {
             let found: Option<i64> = if let Some(peer) = peer {
-                let conn = open(root)?;
                 conn.query_row("SELECT CASE WHEN COUNT(*)=1 THEN MIN(id) END FROM messages WHERE kind=?1 AND peer=?2 AND timestamp=?3 AND json_extract(event,'$.user_id')=?4 AND CASE WHEN kind='private' THEN json_extract(event,'$.client_sequence') ELSE json_extract(event,'$.message_seq') END=?5",
                 params![m.kind,peer,time,sender,sequence],|r|r.get(0)).map_err(db_error)?
             } else {
@@ -271,7 +299,7 @@ fn received_segments(
             let mut data =
                 json!({"seq":sequence,"qq":sender,"time":time,"id_available":found.is_some()});
             if let Some(content) = content {
-                data["message"] = received_segments(root, owner, content, depth + 1)?.0.into();
+                data["message"] = received_segments(conn, owner, content, depth + 1)?.0.into();
                 data["completeText"] = content.complete_text.into();
             }
             if let Some(id) = found {
@@ -349,6 +377,13 @@ pub fn group_invite_handled(root: &Path, group: u32, sequence: u64) -> Result<()
 pub fn save_resource(root: &Path, resource: &crate::core::media::Resource) -> Result<()> {
     let mut conn = open(root)?;
     let transaction = conn.transaction().map_err(db_error)?;
+    save_resource_on(&transaction, resource)?;
+    transaction.commit().map_err(db_error)
+}
+fn save_resource_on(
+    transaction: &Connection,
+    resource: &crate::core::media::Resource,
+) -> Result<()> {
     let mut resource = resource.clone();
     if resource.index.is_empty() && (resource.group.is_none() || resource.peer.is_none()) {
         let previous: Option<String> = transaction
@@ -382,7 +417,6 @@ pub fn save_resource(root: &Path, resource: &crate::core::media::Resource) -> Re
     }
     transaction.execute("INSERT INTO media(id,kind,name,md5,resource) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,md5=excluded.md5,resource=excluded.resource",
         params![resource.id, resource.kind, resource.name, resource.md5, serde_json::to_string(&resource).map_err(|_| Error { code: "MEDIA_INDEX_INVALID" })?]).map_err(db_error)?;
-    transaction.commit().map_err(db_error)?;
     Ok(())
 }
 pub fn resource(
@@ -740,7 +774,16 @@ pub fn by_group_sequence(root: &Path, group: u32, sequence: u32) -> Result<Optio
         .transpose()
 }
 pub fn history_message(root: &Path, owner: &str, message: &Message) -> Result<Value> {
-    if let Some(event) = receive(root, owner, message)? {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let result = history_message_on(&tx, owner, message)?;
+    tx.commit().map_err(db_error)?;
+    Ok(result)
+}
+fn history_message_on(conn: &Connection, owner: &str, message: &Message) -> Result<Value> {
+    if let Some(event) = receive_on(conn, owner, message)? {
         return Ok(data(event));
     }
     let user = message.sender_uin.as_deref().ok_or(Error {
@@ -763,7 +806,7 @@ pub fn history_message(root: &Path, owner: &str, message: &Message) -> Result<Va
         "{}:{peer}:{user}:{}:{}:{}",
         message.kind, message.message_id, message.sequence, message.time_seconds
     );
-    let (id, raw) = open(root)?
+    let (id, raw) = conn
         .query_row(
             "SELECT id,event FROM messages WHERE identity=?1 OR id=(SELECT id FROM message_aliases WHERE identity=?1) ORDER BY id LIMIT 1",
             [key],
@@ -812,6 +855,7 @@ pub fn digest_message(root: &Path, key: &str, event: Value, peer: i64) -> Result
         )?;
         return Ok(data(row));
     }
+    drop(stmt);
     if let Some(row) = insert(root, key, event, peer)? {
         return Ok(data(row));
     }

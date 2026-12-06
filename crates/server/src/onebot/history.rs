@@ -184,7 +184,7 @@ struct PageQuery {
 
 /// One paging engine for sequence windows and private roaming. A fetch must
 /// decode and validate the whole page before any message can enter the index.
-async fn scan<F, Fut, I>(
+async fn scan<F, Fut, I, IndexFuture>(
     mut cursor: Cursor,
     count: u32,
     mut fetch: F,
@@ -193,7 +193,8 @@ async fn scan<F, Fut, I>(
 where
     F: FnMut(PageQuery) -> Fut,
     Fut: std::future::Future<Output = Result<core::history::PrivatePage, Value>>,
-    I: FnMut(&core::message::Message) -> Result<Value, Value>,
+    I: FnMut(core::message::Message) -> IndexFuture,
+    IndexFuture: std::future::Future<Output = Result<Value, Value>>,
 {
     let mut out = Vec::new();
     let mut identities = HashMap::new();
@@ -267,7 +268,7 @@ where
                 message.nt_sequence.unwrap()
             };
             if !identities.contains_key(&seq) {
-                out.push(index(message)?);
+                out.push(index(message.clone()).await?);
                 // Index failure on a later row keeps completed stable IDs. The
                 // retry cursor remains at this page until all its rows commit.
                 checkpoint(&out, cursor.clone());
@@ -320,8 +321,11 @@ pub(super) async fn private(app: &App, record: &Record, p: &Value) -> Result<Val
         if resumed.is_some() {
             return Err(failed(100, "ACCOUNT_OFFLINE"));
         }
-        let mut v = messages::history(&root, "private", peer, anchor, count as u32, older)
-            .map_err(from_error)?;
+        let mut v = messages::run(root.clone(), move |root| {
+            messages::history(root, "private", peer, anchor, count as u32, older)
+        })
+        .await
+        .map_err(from_error)?;
         v["source"] = "local_index".into();
         v["partial"] = true.into();
         return Ok(v);
@@ -332,7 +336,11 @@ pub(super) async fn private(app: &App, record: &Record, p: &Value) -> Result<Val
     } else if anchor == 0 {
         0
     } else {
-        let v = messages::history(&root, "private", peer, anchor, 1, older).map_err(from_error)?;
+        let v = messages::run(root.clone(), move |root| {
+            messages::history(root, "private", peer, anchor, 1, older)
+        })
+        .await
+        .map_err(from_error)?;
         v["messages"][0]["nt_sequence"]
             .as_u64()
             .filter(|n| *n > 0 && *n <= u32::MAX.into())
@@ -393,7 +401,10 @@ pub(super) async fn private(app: &App, record: &Record, p: &Value) -> Result<Val
                 .map_err(operations::business_error)
             }
         },
-        |message| messages::history_message(&root, &record.uin, message).map_err(from_error),
+        |message| {
+            let account = &account;
+            async move { account.index_history(message).await.map_err(from_error) }
+        },
     )
     .await
 }
@@ -413,14 +424,21 @@ pub(super) async fn group(app: &App, record: &Record, p: &Value) -> Result<Value
             json!({"messages":[],"source":"not_queried","partial":false,"next_cursor":p.get("cursor").cloned().unwrap_or(Value::Null)}),
         );
     }
-    let local = messages::history(&root, "group", group, anchor, 1, older).map_err(from_error)?;
+    let local = messages::run(root.clone(), move |root| {
+        messages::history(root, "group", group, anchor, 1, older)
+    })
+    .await
+    .map_err(from_error)?;
     let account = manager.account(Some(record.id)).await.map_err(from_error)?;
     if !account.status().await.online {
         if resumed.is_some() {
             return Err(failed(100, "ACCOUNT_OFFLINE"));
         }
-        let mut v = messages::history(&root, "group", group, anchor, count as u32, older)
-            .map_err(from_error)?;
+        let mut v = messages::run(root.clone(), move |root| {
+            messages::history(root, "group", group, anchor, count as u32, older)
+        })
+        .await
+        .map_err(from_error)?;
         v["source"] = "local_index".into();
         v["partial"] = true.into();
         return Ok(v);
@@ -489,7 +507,10 @@ pub(super) async fn group(app: &App, record: &Record, p: &Value) -> Result<Value
                 })
             }
         },
-        |message| messages::history_message(&root, &record.uin, message).map_err(from_error),
+        |message| {
+            let account = &account;
+            async move { account.index_history(message).await.map_err(from_error) }
+        },
     )
     .await
 }

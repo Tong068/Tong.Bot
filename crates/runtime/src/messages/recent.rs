@@ -11,7 +11,7 @@ fn recent_local_from(conn: &Connection, count: u32) -> Result<Vec<Value>> {
     // History pages can arrive in reverse order. Local IDs record insertion,
     // not message order; NT sequence (private) and QQ sequence (group) break
     // ties within one timestamp before falling back to the local index.
-    let mut query=conn.prepare("SELECT id,kind,peer,event FROM (SELECT id,kind,peer,event,timestamp,ROW_NUMBER() OVER(PARTITION BY kind,peer ORDER BY timestamp DESC,CASE kind WHEN 'group' THEN json_extract(event,'$.message_seq') ELSE json_extract(event,'$.nt_sequence') END DESC,id DESC) AS position FROM messages) WHERE position=1 ORDER BY timestamp DESC,id DESC LIMIT ?1").map_err(db_error)?;
+    let mut query=conn.prepare("SELECT m.id,m.kind,m.peer,m.event FROM latest_messages l JOIN messages m ON m.id=l.id ORDER BY l.timestamp DESC,l.id DESC LIMIT ?1").map_err(db_error)?;
     let rows = query
         .query_map([count], |r| {
             Ok((
@@ -38,6 +38,19 @@ pub fn save_recent(
 }
 pub fn save_recent_details(
     root: &Path,
+    contacts: Vec<crate::core::sso::sync::Contact>,
+    unsupported: usize,
+    skipped: Option<&crate::core::sso::sync::Skipped>,
+) -> Result<()> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    save_recent_on(&tx, contacts, unsupported, skipped)?;
+    tx.commit().map_err(db_error)
+}
+fn save_recent_on(
+    tx: &Connection,
     contacts: Vec<crate::core::sso::sync::Contact>,
     unsupported: usize,
     skipped: Option<&crate::core::sso::sync::Skipped>,
@@ -80,10 +93,6 @@ pub fn save_recent_details(
             merged.insert((row.kind, row.peer), row);
         }
     }
-    let mut conn = open(root)?;
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(db_error)?;
     tx.execute("DELETE FROM recent_contacts", [])
         .map_err(db_error)?;
     for mut row in merged.into_values() {
@@ -106,7 +115,7 @@ pub fn save_recent_details(
         )
         .map_err(db_error)?;
     }
-    tx.commit().map_err(db_error)
+    Ok(())
 }
 /// Merge server-provided conversations with newer locally received messages.
 /// A server sequence with no indexed body is never replaced by an older body.
@@ -225,4 +234,24 @@ fn is_current_message(server: &Value, local: &Value) -> bool {
         "nt_sequence"
     };
     sequence(&local[key]).is_some_and(|n| n >= last)
+}
+
+/// History bodies and synchronization metadata become visible together.
+pub fn save_sync(
+    root: &Path,
+    owner: &str,
+    messages: &[Message],
+    contacts: Vec<crate::core::sso::sync::Contact>,
+    unsupported: usize,
+    skipped: &crate::core::sso::sync::Skipped,
+) -> Result<()> {
+    let mut conn = open(root)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    for message in messages {
+        history_message_on(&tx, owner, message)?;
+    }
+    save_recent_on(&tx, contacts, unsupported, Some(skipped))?;
+    tx.commit().map_err(db_error)
 }

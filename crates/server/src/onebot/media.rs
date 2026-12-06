@@ -53,12 +53,18 @@ pub(super) async fn highway(
         .map_err(request_error)?;
     let session = wire::session_response(&response.body).map_err(operations::business_error)?;
     let (host, port) = &session.servers[0];
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+    static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    let client = HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+        })
+        .as_ref()
         .map_err(|_| failed(100, "HIGHWAY_HTTP_IO"))?;
     for (index, chunk) in data.chunks(1024 * 1024).enumerate() {
         let status = account.status().await;

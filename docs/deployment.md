@@ -21,6 +21,8 @@ OneBot 连接通过管理页面创建和维护。容器内监听地址应设为 
 
 ## 直接构建和运行
 
+网页构建会同时生成 `.br` / `.gz` 静态文件，部署时保留完整的 `web/dist/`（或容器内 `wwwroot/`）。内置服务按浏览器支持选择 Brotli / gzip；带内容哈希的 JS/CSS 使用一年 `immutable` 缓存，HTML 使用 `no-cache` 重新校验，管理 API 保持 `no-store`。缺失的资源返回 404，不回退为 HTML。更新时一并发布后端和网页；若通过反向代理访问，保留 `Vary: Accept-Encoding`，不要把静态资源的缓存规则用于 API 或 SSE。
+
 ```sh
 npm ci --prefix web --ignore-scripts
 npm run build --prefix web
@@ -81,3 +83,18 @@ Bot 继续采用上面的 Rust/Linux 容器部署；Mac profile 不需要 macOS 
 `OICQ_RESPONSE_BRANCH` 的 Mac 解析修复也需要重启到新构建：现在按 Mac 的共享密钥、随机密钥或嵌套 ECDH 分支解包，并独立解析 Mac QR 元数据。若出现 `MAC_OICQ_SESSION_KEY_UNAVAILABLE`、`MAC_QR_ST_KEY_UNAVAILABLE` 或 `MAC_QR_SPECIAL_LOGIN_UNSUPPORTED`，表示遇到尚未实现的票据/挑战流程，不能解释为已登录；解码日志仅增加三个公开分支字节供定位。二维码轮询间隔为 2 秒，本地等待窗口为 120 秒，过期后由用户重新开始。
 
 Mac O3 上报使用 Tong.sign 的固定策略及实际任务，扫码等待和在线阶段均有任务推进；这不代表 Bot 或 Tong.sign 执行了真实 macOS 检测扫描。完整限制见 [Mac 协议支持](mac-protocol.md)。
+
+
+## 消息数据库升级
+
+后端首次访问已有账号的 messages.sqlite 时，会在事务中迁移到 user_version=1，回填最近会话索引并安装维护触发器；首次访问可能比后续请求慢。消息 ID 和原记录保留，SQLite journal/synchronous 设置不变，无需手动执行 SQL。运行时复用账号数据库连接，删除账号会关闭空闲连接。
+
+## 登录耗时定位
+
+性能使用 release 构建（`cargo build --locked --release -p tong-server`）及配套 `web/dist`。保持管理 SSE 及时透传，反向代理不要缓冲 `/admin/api/events`；账号状态会由事件触发刷新，5 秒轮询只作兜底。
+
+日志 `operation=login-timing` 的 `elapsed_ms` 可区分签名初始化（`signer_open`）、QQ 建连（`tcp_connect`）、二维码请求（`qr_fetch`）、扫码确认后的 A1（`a1`）或票据恢复（`key_exchange` / `easy_login`）、业务建连到首个有效心跳（`connect_to_online`）。`qr_fetch` 和登录交换包含前置安全任务及签名等待；这些阶段可能嵌套或并行，不能直接全部相加。结合相邻 login/mac-login 状态记录定位，不需要记录二维码内容、票据、签名密钥或完整报文。
+
+Mac 已有登录态默认启用旧 D2 票据直接上线，无需新增配置或清理缓存。`saved_signer_open` 记录签名 owner 准备耗时，`saved_ticket_online` 表示旧票据已通过当前连接首个 D2 心跳验证；若先出现 `saved_ticket_fallback`，表示旧票据被明确拒绝，随后执行一次 KeyExchange/EasyLogin。签名服务自身已有有效缓存 token 时继续复用；缺少 token 时仍需完成实际安全任务。Linux 保留签名接口要求的 EasyLogin。更新服务二进制并重启后生效；本次只进行了本地合成验证，尚未部署或测量真实 QQ 的快路径耗时。
+
+注册响应缺失结果或结果为空时报告 `REGISTER_RESPONSE_EMPTY`，不触发自动 EasyLogin；签名失败、身份不符以及已上线后的断线/踢出也不会触发旧票据回退。没有 A1 的旧票据仍可尝试直接上线，但被明确拒绝后无法执行 EasyLogin，报告 `EASY_LOGIN_A1_MISSING`，需通过现有二维码续期入口重新获取票据。

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Eye, EyeOff, Pencil, Plus, RefreshCw, RotateCw, Trash2, Users } from 'lucide-react';
 import { api, ApiError, statusError } from './api';
-import { stateName } from './Accounts';
+import { stateName } from './display';
 import { nodeAvailable } from './nodeStatus';
 import { Badge, CopyButton, Empty, Field, Modal, Notice, useOperation } from './ui';
 import { useResource, type Resource } from './workspaceData';

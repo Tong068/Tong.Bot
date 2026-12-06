@@ -188,7 +188,7 @@ fn mac_qr_response_uses_its_metadata_schema_and_client_poll_window() {
     for n in 0..plain.len() {
         assert!(login::decode_qr_profile(Profile::Mac, &plain[..n]).is_err());
     }
-    let rows = vec![
+    let rows = [
         (0x17, b"\x89PNG\r\n\x1a\nsynthetic".to_vec()),
         (0xd1, codec::bytes(2, "synthetic-url")),
     ];

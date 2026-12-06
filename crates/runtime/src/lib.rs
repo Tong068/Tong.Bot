@@ -1,3 +1,5 @@
+// Test modules instantiate independently owned protocol fixtures.
+#![cfg_attr(test, allow(clippy::duplicate_mod))]
 pub mod account;
 pub mod business;
 pub mod device;
@@ -42,8 +44,8 @@ impl Default for OwnerFeeds {
     }
 }
 struct Feed {
-    tx: broadcast::Sender<Event>,
-    recent: Mutex<std::collections::VecDeque<Event>>,
+    tx: broadcast::Sender<Arc<Event>>,
+    recent: Mutex<std::collections::VecDeque<Arc<Event>>>,
 }
 impl Feed {
     fn new() -> Arc<Self> {
@@ -52,7 +54,7 @@ impl Feed {
             recent: Mutex::new(std::collections::VecDeque::with_capacity(128)),
         })
     }
-    fn publish(&self, event: Event, retain: bool) {
+    fn publish(&self, event: Arc<Event>, retain: bool) {
         if retain {
             let mut q = self.recent.lock().unwrap();
             if q.len() == 128 {
@@ -63,7 +65,8 @@ impl Feed {
         let _ = self.tx.send(event);
     }
     fn history(&self) -> Vec<Event> {
-        self.recent.lock().unwrap().iter().cloned().collect()
+        let recent: Vec<_> = self.recent.lock().unwrap().iter().cloned().collect();
+        recent.into_iter().map(|event| (*event).clone()).collect()
     }
 }
 #[derive(Clone, Serialize)]
@@ -170,7 +173,7 @@ impl Events {
             tracing::warn!(code = "EVENT_TOO_LARGE", operation = "event-drop");
             return;
         }
-        self.diagnostics.publish(e, |event| {
+        self.diagnostics.publish(Arc::new(e), |event| {
             if kind == "request" {
                 self.web.publish(event, true);
             } else {
@@ -188,10 +191,10 @@ impl Events {
     pub fn subscribe_diagnostics(&self) -> event_stream::Subscription {
         self.diagnostics.subscribe()
     }
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
         self.protocol.tx.subscribe()
     }
-    pub fn subscribe_requests(&self) -> broadcast::Receiver<Event> {
+    pub fn subscribe_requests(&self) -> broadcast::Receiver<Arc<Event>> {
         self.web.tx.subscribe()
     }
     pub fn recent(&self) -> Vec<Event> {

@@ -14,7 +14,8 @@ pub(crate) async fn resume_device(
     session: Session,
     cancel: &CancellationToken,
     ui: DeviceUi,
-) -> Result<(Session, Option<crate::remote::Context>)> {
+    generation: u64,
+) -> Result<(Session, Option<crate::remote::Context>, ReadyConnection)> {
     resume_inner(
         store,
         endpoint,
@@ -23,6 +24,7 @@ pub(crate) async fn resume_device(
         "msfwifi.3g.qq.com:8080",
         Some(ui),
         login::fresh_keys,
+        generation,
     )
     .await
 }
@@ -32,16 +34,9 @@ pub(crate) async fn resume(
     endpoint: &crate::remote::Endpoint,
     session: Session,
     cancel: &CancellationToken,
-) -> Result<(Session, Option<crate::remote::Context>)> {
-    resume_on(store, endpoint, session, cancel, "msfwifi.3g.qq.com:8080").await
-}
-pub(super) async fn resume_on(
-    store: &Store,
-    endpoint: &crate::remote::Endpoint,
-    session: Session,
-    cancel: &CancellationToken,
+    generation: u64,
     address: &str,
-) -> Result<(Session, Option<crate::remote::Context>)> {
+) -> Result<(Session, Option<crate::remote::Context>, ReadyConnection)> {
     resume_inner(
         store,
         endpoint,
@@ -50,9 +45,11 @@ pub(super) async fn resume_on(
         address,
         None,
         login::fresh_keys,
+        generation,
     )
     .await
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resume_inner(
     store: &Store,
     endpoint: &crate::remote::Endpoint,
@@ -61,7 +58,8 @@ pub(super) async fn resume_inner(
     address: &str,
     ui: Option<DeviceUi>,
     keys: fn() -> Result<login::LoginKeys>,
-) -> Result<(Session, Option<crate::remote::Context>)> {
+    generation: u64,
+) -> Result<(Session, Option<crate::remote::Context>, ReadyConnection)> {
     check(
         !cfg!(feature = "synthetic-peer"),
         "SYNTHETIC_LOGIN_DISABLED",
@@ -96,14 +94,18 @@ pub(super) async fn resume_inner(
         code: "SESSION_STATE_FORMAT",
     })?);
     let exchange = Exchange::new()?;
-    let mut signer = crate::remote::cancellable(cancel, endpoint.open_easy(&device, uin)).await?;
-    let conn = match Connection::connect(address, 1, None, cancel).await {
-        Ok(conn) => conn,
-        Err(error) => {
-            signer.close().await;
-            return Err(Error { code: error.code });
-        }
-    };
+    let (mut signer, conn) = prepare::open_connection_at(
+        profile,
+        address,
+        generation,
+        cancel,
+        prepare::timed(
+            profile,
+            "signer_open",
+            crate::remote::cancellable(cancel, endpoint.open_easy(&device, uin)),
+        ),
+    )
+    .await?;
     let result = async {
         signer.connected(&conn).await?;
         let started = core::clock_micros()? / 1_000_000;
@@ -266,19 +268,39 @@ pub(super) async fn resume_inner(
             code: "SESSION_STATE_FORMAT",
         })?);
         Session::parse(&bytes)?;
+        conn.install_login_key(
+            hex::decode(&session.d2_key)
+                .map_err(|_| Error {
+                    code: "SESSION_STATE_FORMAT",
+                })?
+                .try_into()
+                .map_err(|_| Error {
+                    code: "SESSION_STATE_FORMAT",
+                })?,
+        )?;
         store.write("session-state.json", &bytes)?;
-        Ok(())
+        Ok((started, family))
     }
     .await;
     if let Some(ui) = ui {
         *ui.qr.lock().await = None;
     }
-    conn.close().await;
-    if let Err(e) = result {
-        signer.close().await;
-        return Err(e);
+    match result {
+        Ok((started, family)) => Ok((
+            session,
+            Some(signer),
+            ReadyConnection {
+                conn,
+                started,
+                family,
+            },
+        )),
+        Err(e) => {
+            conn.close().await;
+            signer.close().await;
+            Err(e)
+        }
     }
-    Ok((session, Some(signer)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,69 +469,70 @@ async fn send(
     body: &[u8],
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    if signer.is_mac() {
-        ensure_mac_security(profile, conn, signer, device, started, family, cancel).await?;
-    } else {
-        pump(profile, conn, signer, device, started, family, cancel).await?;
-    }
-    let seq = conn.sequence().map_err(|e| Error { code: e.code })?;
-    let signature = crate::remote::cancellable(
-        cancel,
-        signer.sign_login(
-            operation,
-            uin,
-            command,
-            body,
-            seq,
-            &uuid::Uuid::new_v4().to_string(),
-        ),
-    )
-    .await?;
-    let reserve = sso::reserve_for(profile, device, started, None, true)?;
-    let request = sso::Request {
-        command,
-        sequence: seq,
-        body,
-        app_id: profile.sub_app_id(),
-        device,
-        reserve: &reserve,
-        family,
-    };
-    let wire = if profile == core::profile::Profile::Mac {
-        sso::encode_mac_nt_login(&request, uin, tgt, &signature)
-    } else {
-        sso::encode_nt_login(&request, uin, &signature)
-    }?;
-    if command == EASY_LOGIN && profile == core::profile::Profile::Mac {
-        conn.pause_after(seq);
-    } else if command == EASY_LOGIN || command == UNUSUAL_LOGIN {
-        conn.finish_after(seq);
-    }
-    mac_phase_started(profile, operation, command, conn, seq);
-    let response = signer
-        .exchange_signed(
-            conn,
-            None,
-            seq,
-            command,
-            wire,
-            Duration::from_secs(15),
+    prepare::timed(profile, operation, async {
+        if signer.is_mac() {
+            ensure_mac_security(profile, conn, signer, device, started, family, cancel).await?;
+        } else {
+            pump(profile, conn, signer, device, started, family, cancel).await?;
+        }
+        let seq = conn.sequence().map_err(|e| Error { code: e.code })?;
+        let signature = crate::remote::cancellable(
             cancel,
+            signer.sign_login(
+                operation,
+                uin,
+                command,
+                body,
+                seq,
+                &uuid::Uuid::new_v4().to_string(),
+            ),
         )
-        .await
-        .map_err(|e| mac_transport_error(profile, operation, command, conn, seq, e))?;
-    check(
-        response.uin == uin.to_string() && response.encryption == 2,
-        "LOGIN_ACCOUNT_MISMATCH",
-    )?;
-    check(
-        response.return_code == 0
-            && response.error_message.is_empty()
-            && response.error_trailer.is_empty(),
-        "LOGIN_SSO_REJECTED",
-    )?;
-    if profile == core::profile::Profile::Linux {
-        sso::observe_policy(mode, &response.reserve)?;
-    }
-    Ok(response.body)
+        .await?;
+        let reserve = sso::reserve_for(profile, device, started, None, true)?;
+        let request = sso::Request {
+            command,
+            sequence: seq,
+            body,
+            app_id: profile.sub_app_id(),
+            device,
+            reserve: &reserve,
+            family,
+        };
+        let wire = if profile == core::profile::Profile::Mac {
+            sso::encode_mac_nt_login(&request, uin, tgt, &signature)
+        } else {
+            sso::encode_nt_login(&request, uin, &signature)
+        }?;
+        if command == EASY_LOGIN || command == UNUSUAL_LOGIN {
+            conn.pause_after(seq);
+        }
+        mac_phase_started(profile, operation, command, conn, seq);
+        let response = signer
+            .exchange_signed(
+                conn,
+                None,
+                seq,
+                command,
+                wire,
+                Duration::from_secs(15),
+                cancel,
+            )
+            .await
+            .map_err(|e| mac_transport_error(profile, operation, command, conn, seq, e))?;
+        check(
+            response.uin == uin.to_string() && response.encryption == 2,
+            "LOGIN_ACCOUNT_MISMATCH",
+        )?;
+        check(
+            response.return_code == 0
+                && response.error_message.is_empty()
+                && response.error_trailer.is_empty(),
+            "LOGIN_SSO_REJECTED",
+        )?;
+        if profile == core::profile::Profile::Linux {
+            sso::observe_policy(mode, &response.reserve)?;
+        }
+        Ok(response.body)
+    })
+    .await
 }

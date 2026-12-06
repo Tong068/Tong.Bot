@@ -25,6 +25,8 @@ impl Drop for Fixture {
 }
 #[derive(Default)]
 pub struct State {
+    pub cached_token: bool,
+    recovery: Option<Value>,
     pub calls: Vec<(String, Value, String)>,
     pub executions: usize,
     pub generation: u64,
@@ -49,7 +51,7 @@ pub struct State {
 impl State {
     fn status(&self) -> Value {
         json!({"generation":self.generation,"sdk_generation":self.sdk,"connection_generation":self.connection,
-            "phase":self.phase,"token":if self.token {"Valid { expiry: 999 }"} else {"Missing"},
+            "phase":self.phase,"token":if self.token {"Valid { expiry: 9999999999, refresh_due: false }"} else {"Missing"},
             "security":if self.token {"Ready"} else {"RequestDue"}})
     }
     fn handle(&mut self, command: &str, seq: u64, kind: &str) -> Value {
@@ -66,9 +68,12 @@ impl State {
                 fields(v, &["profile", "device_id", "flow", "sdk"]);
                 assert_eq!(v["profile"], "linux-x64-3.2.35-54395");
                 assert_eq!(v["sdk"], json!({"kind":"login_service"}));
-                assert_eq!(self.generation, 0);
+                assert!(self.generation == 0 || self.phase == "Closed");
                 self.generation = 1;
                 self.sdk = 1;
+                self.connection = 0;
+                self.used.clear();
+                self.token = false;
                 match v["flow"]["kind"].as_str().unwrap() {
                     "qr" => {
                         assert_eq!(
@@ -81,6 +86,11 @@ impl State {
                         assert_eq!(v["flow"]["uin"], UIN);
                         self.uin = UIN;
                         self.phase = "key_exchange".into();
+                    }
+                    "saved" => {
+                        assert_eq!(v["flow"]["uin"], UIN);
+                        self.uin = UIN;
+                        self.phase = "saved_tickets".into();
                     }
                     _ => panic!("unsupported fixture flow"),
                 }
@@ -139,6 +149,27 @@ impl State {
                 let a = &v["action"];
                 let op = a["op"].as_str().unwrap();
                 match op {
+                    "begin_recovery" => {
+                        assert_eq!(self.phase, "saved_tickets");
+                        assert_eq!(a["binding"]["connection_generation"], self.connection);
+                        self.recovery = Some(a["binding"].clone());
+                        let mut result = self.status();
+                        result["attempt_id"] = ID.into();
+                        return result;
+                    }
+                    "verify_recovery" => {
+                        assert_eq!(self.phase, "saved_tickets");
+                        assert_eq!(a["binding"], *self.recovery.as_ref().unwrap());
+                        assert_eq!(a["attempt_id"], ID);
+                        self.phase = "session_verified".into();
+                    }
+                    "initialize_recovered_account" => {
+                        assert_eq!(self.phase, "session_verified");
+                        self.generation += 1;
+                        self.sdk += 1;
+                        self.phase = "account".into();
+                        self.token = self.cached_token;
+                    }
                     "connect" => {
                         fields(a, &["op", "connection_generation"]);
                         assert!(self.pending.is_none());
@@ -297,16 +328,27 @@ pub async fn fixture() -> Fixture {
     let state = Arc::new(Mutex::new(State::default()));
     let shared = state.clone();
     let task = tokio::spawn(async move {
-        loop {
+        'connections: loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut h = Vec::new();
             while !h.ends_with(b"\r\n\r\n") {
-                h.push(stream.read_u8().await.unwrap());
+                match stream.read_u8().await {
+                    Ok(byte) => h.push(byte),
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        continue 'connections;
+                    }
+                    Err(e) => panic!("fixture HTTP read: {e}"),
+                }
                 assert!(h.len() < 16384);
             }
             let h = String::from_utf8(h).unwrap();
             let mut lines = h.lines();
             let first = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
+            if first[0] == "GET" && first[1] == "/api/tong/v1/capabilities" {
+                let body=json!({"code":0,"message":"OK","value":{"profiles":[{"profile":"linux-x64-3.2.35-54395","full_lifecycle":true,"session_recovery":{"revision":1,"verification":"host-d2-register-heartbeat"}}]}}).to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+                continue;
+            }
             assert_eq!(first[0], "POST");
             let path = first[1].to_string();
             let headers = lines

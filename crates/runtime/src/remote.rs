@@ -116,6 +116,32 @@ impl Endpoint {
         )?;
         macos::Owner::open(self.clone(), device, uin).await
     }
+    /// Open an unverified saved-ticket owner. The Linux SDK remains anonymous
+    /// until the host attests matching registration and D2 heartbeat replies.
+    pub(crate) async fn open_saved(
+        &self,
+        device: &crate::device::Device,
+        uin: u32,
+    ) -> Result<Context> {
+        device.validate()?;
+        check(uin > 0, "SESSION_BINDING_MISMATCH")?;
+        if device.profile == core::profile::Profile::Mac.id() {
+            return macos::Owner::open(self.clone(), device, uin).await;
+        }
+        let caps = tong::capabilities(self).await?;
+        check(
+            caps["profiles"].as_array().is_some_and(|profiles| {
+                profiles.iter().any(|p| {
+                    p["profile"] == core::PROFILE
+                        && p["full_lifecycle"] == true
+                        && p["session_recovery"]["revision"] == 1
+                        && p["session_recovery"]["verification"] == "host-d2-register-heartbeat"
+                })
+            }),
+            "SIGN_RECOVERY_UNSUPPORTED",
+        )?;
+        tong::Owner::open_saved(self.clone(), &device.device_id, uin).await
+    }
 }
 
 fn tong_capabilities(value: &Value) -> Result<Value> {
@@ -175,6 +201,32 @@ pub struct Context {
     mac: Option<macos::Owner>,
 }
 impl Context {
+    pub(crate) async fn begin_recovery(
+        &mut self,
+        conn: &crate::transport::Connection,
+        uid: &str,
+        registration: u32,
+        heartbeat: u32,
+    ) -> Result<Value> {
+        check(
+            self.socket == Some(conn.identity()) && !conn.cancelled().is_cancelled(),
+            "SIGNING_CONNECTION_MISMATCH",
+        )?;
+        self.owner()?
+            .begin_recovery(uid, registration, heartbeat)
+            .await
+    }
+    pub(crate) async fn verify_recovery(
+        &mut self,
+        conn: &crate::transport::Connection,
+        proof: Value,
+    ) -> Result<()> {
+        check(
+            self.socket == Some(conn.identity()) && !conn.cancelled().is_cancelled(),
+            "SIGNING_CONNECTION_MISMATCH",
+        )?;
+        self.owner()?.verify_recovery(proof).await
+    }
     /// Writes each prepared QQ packet once; dispatch is driven by actual TCP writes.
     #[allow(clippy::too_many_arguments)]
     pub async fn exchange_signed(

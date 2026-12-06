@@ -4,6 +4,8 @@ import { Monitor, Moon, Sun } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { useTheme } from '@/appearance';
 import { cn } from '@/tong/lib/utils';
+// Auth loads independently of the workspace, but shares these control/reveal styles.
+import './layout/shell.css';
 
 const OPTIONS = [
   { mode: 'system', icon: Monitor, label: '跟随系统' },

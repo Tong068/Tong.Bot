@@ -2,7 +2,7 @@
 // PLAYWRIGHT_MODULE may point to an existing Playwright installation.
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const { spawn } = require('node:child_process');
-const { mkdtempSync, mkdirSync, copyFileSync, writeFileSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, readdirSync } = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const http = require('node:http');
@@ -40,6 +40,30 @@ async function unusedPort() {
       try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
       await new Promise(resolve => setTimeout(resolve, 250));
     }
+    // Verify the real HTTP server negotiates precompressed build output and does
+    // not apply immutable caching to HTML, APIs or missing chunks.
+    const asset = readdirSync(path.join(root, 'web/dist/assets')).find(name => /^index-.*\.js$/.test(name));
+    const original = readFileSync(path.join(root, 'web/dist/assets', asset));
+    for (const encoding of ['br', 'gzip', 'identity']) {
+      const response = await fetch(`${base}/admin/assets/${asset}`, { headers: { 'accept-encoding': encoding } });
+      if (!response.ok || response.headers.get('content-encoding') !== (encoding === 'identity' ? null : encoding)) throw new Error(`Static encoding failed: ${encoding}`);
+      if (response.headers.get('cache-control') !== 'public, max-age=31536000, immutable' || response.headers.get('vary') !== 'Accept-Encoding') throw new Error('Static cache headers missing');
+      if (!Buffer.from(await response.arrayBuffer()).equals(original)) throw new Error('Compressed file differs from original');
+    }
+    const assetResponse = await fetch(`${base}/admin/assets/${asset}`, { headers: { 'accept-encoding': 'identity' } });
+    await assetResponse.arrayBuffer();
+    const conditional = await fetch(`${base}/admin/assets/${asset}`, { headers: { 'if-modified-since': assetResponse.headers.get('last-modified'), 'accept-encoding': 'identity' } });
+    if (conditional.status !== 304 || !conditional.headers.get('cache-control')?.includes('immutable')) throw new Error('Static revalidation failed');
+    for (const uri of ['/admin/', '/admin/route']) {
+      const response = await fetch(base + uri);
+      if (!response.ok || response.headers.get('cache-control') !== 'no-cache') throw new Error('HTML must revalidate');
+      await response.arrayBuffer();
+    }
+    const missing = await fetch(`${base}/admin/assets/missing-AbCd1234.js`);
+    if (missing.status !== 404 || missing.headers.get('cache-control')?.includes('immutable')) throw new Error('Missing chunk returned or cached SPA HTML');
+    const session = await fetch(base + '/admin/api/session');
+    if (session.headers.get('cache-control') !== 'no-store') throw new Error('API cache policy changed');
+    await session.arrayBuffer();
     browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge' });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
     const errors = []; page.on('pageerror', e => errors.push(e.message));

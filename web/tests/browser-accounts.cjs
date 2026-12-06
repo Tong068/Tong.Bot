@@ -21,6 +21,23 @@ async function run() {
     }
     browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge' });
     const page = await browser.newPage({ reducedMotion: 'reduce' });
+    // Feed the real LiveStore through EventSource callbacks, without QQ traffic.
+    await page.addInitScript(() => {
+      window.EventSource = class extends EventTarget {
+        constructor() {
+          super(); window.loginEvents = this;
+          queueMicrotask(() => this.onopen?.());
+        }
+        close() { if (window.loginEvents === this) window.loginEvents = null; }
+      };
+      window.loginSequence = 0;
+      window.accountChanged = () => {
+        window.loginEvents.onmessage?.(new MessageEvent('message', { data: JSON.stringify({
+          sequence: ++window.loginSequence, time: new Date().toISOString(), kind: 'account',
+          instanceId: 'fixture', data: {},
+        }) }));
+      };
+    });
     let account = { id: 'fixture', displayName: '扫码回归实例', profile: 'linux', device: { name: 'Tong-Linux', model: 'Linux', bound: false }, uin: 0, nickname: '', state: 'stopped', connected: false, online: false, tokenReady: false, signHealthy: true, error: null, hasTickets: false };
     let qrReads = 0; let starts = 0; let deletes = 0;
     const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -50,13 +67,19 @@ async function run() {
     const dialog = page.getByRole('dialog');
     await dialog.getByText('正在等待二维码，生成后会自动显示。').waitFor();
     assert.equal(await dialog.getByRole('alert').count(), 0);
+    account = { ...account, state: 'waiting-for-scan' };
+    const qrReadyAt = performance.now();
+    await page.evaluate(() => window.accountChanged());
     const image = dialog.getByRole('img', { name: '扫码回归实例 的 QQ 登录二维码' });
-    await image.waitFor();
+    await image.waitFor({ timeout: 1500 });
     await page.waitForFunction(() => document.querySelector('dialog img')?.naturalWidth > 0);
+    const qrReadyMs = Math.round(performance.now() - qrReadyAt);
     assert.equal(starts, 1);
     account = { ...account, state: 'online-verified', online: true, hasTickets: true };
-    await dialog.getByRole('button', { name: '刷新', exact: true }).click();
-    await dialog.getByRole('heading', { name: 'QQ 已登录' }).waitFor();
+    const onlineAt = performance.now();
+    await page.evaluate(() => window.accountChanged());
+    await dialog.getByRole('heading', { name: 'QQ 已登录' }).waitFor({ timeout: 1500 });
+    const onlineMs = Math.round(performance.now() - onlineAt);
     assert.equal(await image.count(), 0);
     await dialog.getByRole('button', { name: '完成', exact: true }).click();
     assert.equal(await page.getByRole('button', { name: '退出 QQ', exact: true }).count(), 0);
@@ -68,7 +91,7 @@ async function run() {
     await dialog.getByRole('button', { name: '确认删除' }).click();
     await page.getByRole('heading', { name: '创建你的第一个实例' }).waitFor();
     assert.equal(deletes, 1); assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, checks: ['pending QR', 'PNG rendering', 'online transition', 'delete confirmation and cancel', 'DELETE and list refresh'], qrReads, starts, deletes }));
+    console.log(JSON.stringify({ passed: true, checks: ['pending QR', 'QR_READY event to PNG', 'online event without manual refresh', 'delete confirmation and cancel', 'DELETE and list refresh'], qrReadyMs, onlineMs, qrReads, starts, deletes }));
   } finally {
     if (browser) await browser.close();
     child.kill();

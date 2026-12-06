@@ -20,8 +20,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tong_runtime::transport::Delivery;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tong_runtime::transport::Delivery;
 
     #[tokio::test]
     async fn raw_rsp_variants_wait_once_and_preserve_transport_outcomes() {

@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
-use tong_server::{Config, open_client};
 use std::collections::HashSet;
+use tong_server::{Config, open_client};
 use uuid::Uuid;
 
 #[test]
@@ -161,8 +161,8 @@ fn identical_sequences_in_distinct_owners_keep_their_own_message() {
 
 #[tokio::test]
 async fn isolated_push_feed_is_bounded_and_does_not_follow_another_owner() {
-    use tong_runtime::Events;
     use tokio::sync::broadcast::error::TryRecvError;
+    use tong_runtime::Events;
     let events = Events::new();
     let a = events.activity("12345678");
     let mut slow = a.subscribe();

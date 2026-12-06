@@ -53,11 +53,17 @@ async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String, Vec<u8>) {
     (seq, command, r.sized32().unwrap().to_vec())
 }
 fn response(seq: u32, command: &str, body: Vec<u8>) -> Vec<u8> {
+    response_as(seq, command, body, fixture::UIN, 0)
+}
+fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> Vec<u8> {
     let alive = command == sso::ALIVE;
-    let security = command == core::security::ESTABLISH;
+    let security = matches!(
+        command,
+        core::security::ESTABLISH | core::login::easy::KEY_EXCHANGE | core::login::easy::EASY_LOGIN
+    );
     let head = [
         seq.to_be_bytes().to_vec(),
-        vec![0; 4],
+        code.to_be_bytes().to_vec(),
         sized32([]),
         sized32(command),
         sized32([]),
@@ -87,7 +93,7 @@ fn response(seq: u32, command: &str, body: Vec<u8>) -> Vec<u8> {
             sized32(if alive {
                 String::new()
             } else {
-                fixture::UIN.to_string()
+                uin.to_string()
             }),
             encrypted,
         ]
@@ -96,14 +102,34 @@ fn response(seq: u32, command: &str, body: Vec<u8>) -> Vec<u8> {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_mac_account_register_heartbeat_and_signed_business_use_bound_sdk_and_d2() {
-    mac_account_send(false).await;
+    mac_account_send(false, false, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mac_push_during_pending_sign_does_not_stall_send_or_heartbeat() {
-    mac_account_send(true).await;
+    mac_account_send(true, false, false, false).await;
 }
-async fn mac_account_send(push_during_sign: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_login_socket_registers_without_another_alive_or_owner_reset() {
+    mac_account_send(false, true, false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_mac_start_skips_easy_even_without_a1_and_can_send_signed_business() {
+    mac_account_send(false, false, true, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_mac_start_with_cached_token_only_needs_alive_register_and_heartbeat() {
+    mac_account_send(false, false, true, true).await;
+}
+async fn mac_account_send(
+    push_during_sign: bool,
+    reuse: bool,
+    saved_start: bool,
+    cached_token: bool,
+) {
     let f = fixture::fixture().await;
+    if cached_token {
+        f.state.lock().unwrap().cached_uin = Some(fixture::UIN.to_string());
+    }
     let endpoint = crate::remote::Endpoint::new_tong(&f.url, "fixture").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private/mac");
@@ -116,12 +142,20 @@ async fn mac_account_send(push_during_sign: bool) {
         9,
         codec::bytes(11, codec::bytes(1, "u_synthetic")),
     ));
-    let value = json!({"schema":1,"format":"Tong/session/v1","profile":fixture::PROFILE,"phase":"tickets-issued","deviceId":fixture::GUID,"deviceName":device.device_name,"ssoAppId":537403747,"uin":fixture::UIN.to_string(),"authenticated":false,"registered":false,"d2":"01","d2Key":key,"tgt":"02","ticketTlvs":{"262":"03","323":"01","773":key,"266":"02","1347":uid},"outerTlvs":{},"signingMode":2});
+    let mut value = json!({"schema":1,"format":"Tong/session/v1","profile":fixture::PROFILE,"phase":"tickets-issued","deviceId":fixture::GUID,"deviceName":device.device_name,"ssoAppId":537403747,"uin":fixture::UIN.to_string(),"authenticated":false,"registered":false,"d2":"01","d2Key":key,"tgt":"02","ticketTlvs":{"262":"03","323":"01","773":key,"266":"02","1347":uid},"outerTlvs":{},"signingMode":2});
+    if saved_start {
+        value["ticketTlvs"].as_object_mut().unwrap().remove("262");
+    }
     let session = Session::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
     store
         .write("session-state.json", &serde_json::to_vec(&session).unwrap())
         .unwrap();
-    let signer = endpoint.open_easy(&device, fixture::UIN).await.unwrap();
+    let original = store.read("session-state.json").unwrap().unwrap();
+    let mut signer = if saved_start {
+        None
+    } else {
+        Some(endpoint.open_easy(&device, fixture::UIN).await.unwrap())
+    };
     drop(store);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut account = Account::for_profile(
@@ -136,6 +170,7 @@ async fn mac_account_send(push_during_sign: bool) {
     );
     Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
     let sign_state = f.state.clone();
+    let online_state = account.clone();
     let peer = tokio::spawn(async move {
         let (mut peer, _) = listener.accept().await.unwrap();
         for expected in [
@@ -146,6 +181,9 @@ async fn mac_account_send(push_during_sign: bool) {
             sso::D2_HEARTBEAT,
             sso::SEND,
         ] {
+            if cached_token && expected == core::security::ESTABLISH {
+                continue;
+            }
             if expected == sso::SEND && push_during_sign {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     while !sign_state
@@ -177,6 +215,11 @@ async fn mac_account_send(push_during_sign: bool) {
                     codec::bytes(7, codec::bytes(2, "register success"))
                 }
                 sso::D2_HEARTBEAT => {
+                    assert!(online_state.status().await.registered);
+                    assert!(
+                        !online_state.status().await.online,
+                        "registration alone cannot mark an account online"
+                    );
                     assert_eq!(body, codec::uint(1, 1));
                     codec::uint(3, 120)
                 }
@@ -191,15 +234,45 @@ async fn mac_account_send(push_during_sign: bool) {
         let _ = peer.read(&mut b).await;
     });
     let stop = CancellationToken::new();
+    let ready = if reuse {
+        let conn = Connection::connect(&account.address, 1, None, &stop)
+            .await
+            .unwrap();
+        signer.as_mut().unwrap().connected(&conn).await.unwrap();
+        let started = core::clock_micros().unwrap() / 1_000_000;
+        let seq = conn.sequence().unwrap();
+        conn.pause_after(seq);
+        let wire = sso::alive_mac(seq, &device.device_id, started, None, fixture::UIN).unwrap();
+        let reply = conn
+            .exchange(seq, sso::ALIVE, wire, Duration::from_secs(2), &stop)
+            .await
+            .unwrap();
+        sso::check_alive_mac(&reply, fixture::UIN).unwrap();
+        // Model the authenticated decoder handing its socket to the account;
+        // actual EasyLogin cryptography is covered by login::mac_tests.
+        conn.install_login_key(KEY).unwrap();
+        Some(crate::login::ReadyConnection {
+            conn,
+            started,
+            family: 1,
+        })
+    } else {
+        None
+    };
     let cancel = stop.clone();
     let this = account.clone();
-    let running = tokio::spawn(async move {
-        let store = Store::acquire(&this.root).unwrap();
-        this.status.lock().await.running = true;
-        let result = this.run(session, &store, &cancel, Some(signer)).await;
-        this.status.lock().await.running = false;
-        result
-    });
+    let running = if saved_start {
+        account.start().await.unwrap();
+        None
+    } else {
+        Some(tokio::spawn(async move {
+            let store = Store::acquire(&this.root).unwrap();
+            this.status.lock().await.running = true;
+            let result = this.run(session, &store, &cancel, signer, ready).await;
+            this.status.lock().await.running = false;
+            result
+        }))
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
         while !account.status().await.online {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -209,6 +282,16 @@ async fn mac_account_send(push_during_sign: bool) {
     .unwrap();
     assert!(account.status().await.registered);
     assert!(account.status().await.token_ready);
+    if reuse || saved_start {
+        assert!(
+            !f.state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(_, input, _)| input["op"] == "connection_reset")
+        );
+    }
     if push_during_sign {
         f.state.lock().unwrap().delay = Some("sign".into());
     }
@@ -230,8 +313,35 @@ async fn mac_account_send(push_during_sign: bool) {
     assert_eq!(result.delivery, "server-accepted");
     assert_eq!(result.message_sequence.as_deref(), Some("77"));
     stop.cancel();
-    running.await.unwrap().unwrap();
+    if let Some(running) = running {
+        running.await.unwrap().unwrap();
+    } else {
+        account.stop().await.unwrap();
+    }
     peer.await.unwrap();
     assert!(f.state.lock().unwrap().closed);
     assert!(!account.status().await.online);
+    if saved_start {
+        let store = Store::acquire(&account.root).unwrap();
+        assert_eq!(store.read("session-state.json").unwrap().unwrap(), original);
+        let state = f.state.lock().unwrap();
+        assert_eq!(
+            state
+                .calls
+                .iter()
+                .filter(|(p, _, _)| p == "/api/tong/macos/v1/contexts")
+                .count(),
+            1
+        );
+        assert!(
+            !state
+                .calls
+                .iter()
+                .any(|(_, v, _)| v["command"] == core::login::easy::KEY_EXCHANGE
+                    || v["command"] == core::login::easy::EASY_LOGIN)
+        );
+    }
 }
+
+#[path = "saved_tests.rs"]
+mod saved_tests;

@@ -1,8 +1,8 @@
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
+use std::time::Duration;
 use tong_runtime::remote::Endpoint;
 use tong_server::{Config, open_client, router};
-use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_failure_is_visible_and_delete_cleans_connections_and_persistent_data() {

@@ -1,13 +1,22 @@
 import { Activity, Cable, ShieldCheck, Users, Plus, TerminalSquare } from 'lucide-react';
 import { statusError } from './api';
-import { stateName } from './Accounts';
+import { stateName } from './display';
 import { SignHealth } from './Health';
 import { nodeAvailable } from './nodeStatus';
 import { pageLink } from './navigation';
 import { CONNECTION_KINDS, connectionAddress } from './connectionModel';
 import { Badge, Empty, timeLabel } from './ui';
-import { logDirectionName, type LiveData } from './LogViewer';
+import { logDirectionName } from './display';
+import type { LiveData } from './LogViewer';
 import type { ConnectionView, InstanceStatus, SignStatus } from './types';
+import type { ComponentProps } from 'react';
+import { useLiveSelector, type LiveState, type LiveStore } from './stream';
+
+const overviewLive = ({ logs, status, error, gap }: LiveState) => ({ logs, status, error, gap });
+export function LiveOverview({ store, ...props }: Omit<ComponentProps<typeof Overview>, 'live'> & { store: LiveStore }) {
+  const live = useLiveSelector(store, overviewLive);
+  return <Overview {...props} live={live} />;
+}
 
 export function overviewCounts(instances: InstanceStatus[] | null, connections: ConnectionView[] | null) {
   return {
@@ -17,7 +26,7 @@ export function overviewCounts(instances: InstanceStatus[] | null, connections: 
   };
 }
 export function Overview({ instances, connections, sign, signError, live, accountsError = '', connectionsError = '' }: {
-  instances: InstanceStatus[] | null; connections: ConnectionView[] | null; sign: SignStatus | null; signError: string; live: LiveData; accountsError?: string; connectionsError?: string;
+  instances: InstanceStatus[] | null; connections: ConnectionView[] | null; sign: SignStatus | null; signError: string; live: Pick<LiveData, 'logs' | 'status' | 'error' | 'gap'>; accountsError?: string; connectionsError?: string;
 }) {
   const counts = overviewCounts(instances, connections);
   const alerts = [

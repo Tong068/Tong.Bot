@@ -106,6 +106,14 @@ async fn easy_sdk_security_priority_report_refresh_idle_and_account_signature() 
     assert_eq!(p.kind, TaskKind::Security);
     let r = send(&mut c, Some(&p), 3, &p.command, UIN, 0).await;
     c.submit(&p, &r).await.unwrap();
+    assert!(c.token_ready());
+    c.sign("MessageSvc.PbSendMsg", &[1], 100, "token-status-regression")
+        .await
+        .unwrap();
+    assert!(
+        c.token_ready(),
+        "signature token bytes are not a lifecycle token status"
+    );
     due(&mut c);
     let p = c.next(4).await.unwrap().unwrap();
     assert_eq!(p.kind, TaskKind::Report);
@@ -266,16 +274,18 @@ async fn lost_http_response_reconciles_exact_key_body_executes_and_writes_once()
     let mut c = open(&f, false).await;
     f.state.lock().unwrap().lost = Some("sign".into());
     login(&mut c, "qr_fetch", 1, json!({"kind":"qr_available"})).await;
-    let s = f.state.lock().unwrap();
-    let calls = s
-        .calls
-        .iter()
-        .filter(|(p, _, _)| p == "/api/sign/request")
-        .collect::<Vec<_>>();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0], calls[1]);
-    assert_eq!(s.calls.len(), s.executions + 1);
-    drop(s);
+    {
+        let s = f.state.lock().unwrap();
+        let calls = s
+            .calls
+            .iter()
+            .filter(|(p, _, _)| p == "/api/sign/request")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(s.calls.len(), s.executions + 1);
+        drop(s);
+    }
     c.close().await;
 }
 
@@ -454,15 +464,17 @@ async fn report_unknown_is_terminal_and_security_before_write_is_cancelled() {
     c.owner.as_mut().unwrap().connected().await.unwrap();
     c.close().await;
     conn.close().await;
-    let s = f.state.lock().unwrap();
-    assert_eq!(
-        s.calls
-            .iter()
-            .filter(|(_, v, _)| v["action"]["outcome"]["kind"] == "unknown")
-            .count(),
-        1
-    );
-    drop(s);
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(
+            s.calls
+                .iter()
+                .filter(|(_, v, _)| v["action"]["outcome"]["kind"] == "unknown")
+                .count(),
+            1
+        );
+        drop(s);
+    }
     let f = fixture().await;
     let mut c = open(&f, true).await;
     account(&mut c).await;
@@ -767,15 +779,17 @@ async fn dispatch_is_observed_before_peer_reply_and_cached_receipt_never_resends
         .is_err()
     );
     assert!(peer_task.await.unwrap().is_err());
-    let s = f.state.lock().unwrap();
-    let receipts = s
-        .calls
-        .iter()
-        .filter(|(_, v, _)| v["action"]["op"] == "complete_report")
-        .collect::<Vec<_>>();
-    assert_eq!(receipts.len(), 2);
-    assert_eq!(receipts[0], receipts[1]);
-    drop(s);
+    {
+        let s = f.state.lock().unwrap();
+        let receipts = s
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["action"]["op"] == "complete_report")
+            .collect::<Vec<_>>();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0], receipts[1]);
+        drop(s);
+    }
     c.close().await;
     conn.close().await;
 }

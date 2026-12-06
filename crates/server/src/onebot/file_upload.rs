@@ -1,11 +1,11 @@
 use super::*;
 use sha2::Digest;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tong_runtime::core::{
     file_upload as wire,
     media::Image,
     message_actions::{nested, scalar},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 pub(super) struct Staged {
     pub file: tokio::fs::File,
     pub path: tempfile::TempPath,
@@ -100,12 +100,18 @@ pub(super) async fn upload(
     let session =
         core::media::session_response(&response.body).map_err(operations::business_error)?;
     let (host, port) = &session.servers[0];
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+    static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    let client = HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+        })
+        .as_ref()
         .map_err(|_| failed(100, "HIGHWAY_HTTP_IO"))?;
     let mut offset = 0;
     let mut sequence = 1;

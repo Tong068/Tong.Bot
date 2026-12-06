@@ -3,6 +3,7 @@ use crate::{
     core::message::Message,
     roster::{Kind, Snapshot},
 };
+#[cfg(test)]
 use std::path::Path;
 
 impl Account {
@@ -50,12 +51,46 @@ impl Account {
         message
     }
 
+    /// History indexing retains ownership until the blocking commit finishes,
+    /// including when the HTTP caller cancels its request.
+    pub async fn index_history(&self, message: Message) -> Result<serde_json::Value> {
+        let store = self.storage_owner.lock().unwrap().clone().ok_or(Error {
+            code: "ONLINE_STATE",
+        })?;
+        let owner = self.expected_uin.read().unwrap().clone().ok_or(Error {
+            code: "SESSION_OWNER_MISMATCH",
+        })?;
+        crate::messages::run(self.root.clone(), move |root| {
+            let _store = store;
+            crate::messages::history_message(root, &owner, &message)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub(super) async fn receive_message(
         &self,
         root: &Path,
         owner: &str,
         generation: u64,
         message: Message,
+        seen: &mut VecDeque<(String, Instant)>,
+    ) {
+        let copy = message.clone();
+        let owner_copy = owner.to_owned();
+        let stored = crate::messages::run(root.to_owned(), move |root| {
+            crate::messages::receive(root, &owner_copy, &copy)
+        })
+        .await;
+        self.publish_received(owner, generation, message, stored, seen)
+            .await;
+    }
+    pub(super) async fn publish_received(
+        &self,
+        owner: &str,
+        generation: u64,
+        message: Message,
+        stored: Result<Option<serde_json::Value>>,
         seen: &mut VecDeque<(String, Instant)>,
     ) {
         let now = Instant::now();
@@ -69,7 +104,7 @@ impl Account {
         if seen.iter().any(|(id, _)| id == &message.event_id) {
             return;
         }
-        match crate::messages::receive(root, owner, &message) {
+        match stored {
             Ok(Some(event)) => {
                 seen.push_back((message.event_id.clone(), now));
                 self.status.lock().await.received_this_generation = true;

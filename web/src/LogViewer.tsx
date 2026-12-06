@@ -1,16 +1,22 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Download, Pause, Play, RefreshCw } from 'lucide-react';
 import { exportJsonLines } from './api';
 import type { DiagnosticEvent, InstanceStatus, QqLog } from './types';
 import type { LiveState } from './stream';
+import { useLiveSelector, type LiveStore } from './stream';
 import { Badge, CopyButton, Empty, Field, Modal, Notice, JsonView, timeLabel } from './ui';
 
 export type LiveData = LiveState & { reloadLogs: () => Promise<void> };
-const directionNames: Record<string, string> = { system: '系统', in: '接收', out: '发送' };
-const kindNames: Record<string, string> = { lifecycle: '生命周期', message: '消息' };
-export function logDirectionName(value: string) { return directionNames[value] ?? value; }
-export function logKindName(value: string) { return kindNames[value] ?? value; }
+const noEvents: DiagnosticEvent[] = [];
+const selectLogState = ({ events: _events, ...state }: LiveState) => ({ ...state, events: noEvents });
+export function LiveLogs({ store, ...props }: { store: LiveStore; instances: InstanceStatus[]; initialAccount?: string }) {
+  const state = useLiveSelector(store, selectLogState);
+  const reloadLogs = useCallback(() => store.reloadLogs(), [store]);
+  return <Logs {...props} live={{ ...state, reloadLogs }} />;
+}
+import { logDirectionName, logKindName } from './display';
+export { logDirectionName, logKindName } from './display';
 export function StreamHealth({ live }: { live: LiveState }) {
   return <><div className="stream-health"><Badge tone={live.status === 'live' ? 'good' : 'warn'}>{({ live: '实时连接', connecting: '连接中', reconnecting: '正在重连', closed: '已断开' })[live.status]}</Badge><span>已确认丢失 {live.serverDropped} 条事件 · 本地淘汰 {live.droppedLogs} 条日志 / {live.droppedEvents} 条事件</span></div><Notice kind="warning">{live.gap}</Notice><Notice kind="error">{live.error}</Notice></>;
 }

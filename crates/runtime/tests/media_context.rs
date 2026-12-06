@@ -16,14 +16,12 @@ fn received_quotes_preserve_wire_identity_without_inventing_local_ids() {
             42,
             "sender",
             789,
-            &[
-                tong_runtime::core::message::OutgoingSegment::QuotedReply {
-                    sequence: 7,
-                    sender: 12,
-                    time: 456,
-                    text: "quoted preview".into(),
-                },
-            ],
+            &[tong_runtime::core::message::OutgoingSegment::QuotedReply {
+                sequence: 7,
+                sender: 12,
+                time: 456,
+                text: "quoted preview".into(),
+            }],
             Some(30),
         )
         .unwrap(),
@@ -65,8 +63,7 @@ fn received_quotes_preserve_wire_identity_without_inventing_local_ids() {
     assert_eq!(other["message"][0]["data"]["id_available"], false);
     let child = node.clone();
     node.sequence = "4".into();
-    if let tong_runtime::core::message::Segment::Source { content, .. } = &mut node.segments[0]
-    {
+    if let tong_runtime::core::message::Segment::Source { content, .. } = &mut node.segments[0] {
         *content = Some(Box::new(child));
     }
     let nested = messages::receive(&root, "999", &node).unwrap().unwrap();
@@ -83,6 +80,7 @@ fn identical_legacy_forward_metadata_retains_only_this_owners_known_context() {
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.private/media-context-tests");
     std::fs::create_dir_all(&base).unwrap();
+    let base = std::fs::canonicalize(base).unwrap();
     let owner = tempfile::tempdir_in(&base).unwrap();
     let other = tempfile::tempdir_in(&base).unwrap();
     let raw = [

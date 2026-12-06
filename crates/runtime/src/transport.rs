@@ -109,6 +109,8 @@ struct Inner {
     final_sequence: AtomicU32,
     paused_sequence: AtomicU32,
     resume_reader: tokio::sync::Notify,
+    decode_key: std::sync::OnceLock<[u8; 16]>,
+    reply_paused: AtomicBool,
 }
 pub struct Connection {
     identity: uuid::Uuid,
@@ -159,6 +161,8 @@ impl Connection {
             final_sequence: AtomicU32::new(0),
             paused_sequence: AtomicU32::new(0),
             resume_reader: tokio::sync::Notify::new(),
+            decode_key: key.map(std::sync::OnceLock::from).unwrap_or_default(),
+            reply_paused: AtomicBool::new(false),
         });
         let task_inner = inner.clone();
         let reader = tokio::spawn(async move {
@@ -170,7 +174,7 @@ impl Connection {
             // Frame completion has a deadline; no unbounded half-frame allocation lifetime.
             tokio::select!{_=task_inner.stop.cancelled()=>break,r=timeout(Duration::from_secs(15),read.read_exact(&mut frame[4..]))=>{r.map_err(|_|Error{code:"FRAME_TIMEOUT"})?.map_err(|_|Error{code:"CONNECTION_CLOSED"})?;}}
             task_inner.traffic.received.fetch_add(1,Ordering::Relaxed);task_inner.traffic.received_bytes.fetch_add(frame.len() as u64,Ordering::Relaxed);
-            *task_inner.last_rx.lock().await=Instant::now();let mut response=core::sso::decode(&frame,key.as_ref())?;received_order+=1;response.received_order=received_order;
+            *task_inner.last_rx.lock().await=Instant::now();let mut response=core::sso::decode(&frame,task_inner.decode_key.get())?;received_order+=1;response.received_order=received_order;
             *task_inner.traffic.last_response.lock().unwrap()=Some(Instant::now());
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
             let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
@@ -180,6 +184,7 @@ impl Connection {
             if pending.get(&response.sequence).is_some_and(|p|p.command==response.command && p.written.load(Ordering::SeqCst)) {
                 let final_reply=task_inner.final_sequence.load(Ordering::SeqCst)==response.sequence;
                 let pause=task_inner.paused_sequence.load(Ordering::SeqCst)==response.sequence;
+                if pause {task_inner.reply_paused.store(true,Ordering::SeqCst);}
                 if let Some(p)=pending.remove(&response.sequence){let _=p.reply.send(Ok(response));}
                 if final_reply{break}
                 pause
@@ -239,13 +244,28 @@ impl Connection {
         self.inner.final_sequence.store(sequence, Ordering::SeqCst);
     }
     /// Hold the cold reader at an NT reply until authenticated decoding decides
-    /// whether to continue a device challenge or close before D2 pushes.
+    /// whether to continue a device challenge or install the new D2 key.
     pub(crate) fn pause_after(&self, sequence: u32) {
         self.inner.paused_sequence.store(sequence, Ordering::SeqCst);
     }
     pub(crate) fn resume_after_reply(&self) {
+        self.inner.reply_paused.store(false, Ordering::SeqCst);
         self.inner.paused_sequence.store(0, Ordering::SeqCst);
         self.inner.resume_reader.notify_one();
+    }
+    /// Only an authenticated login decoder may promote a cold socket. Keep the
+    /// reader paused until the account has installed its observer and queues.
+    pub(crate) fn install_login_key(&self, key: [u8; 16]) -> core::Result<()> {
+        let pending = self.inner.pending.lock().unwrap();
+        core::check(
+            !self.inner.stop.is_cancelled()
+                && self.inner.reply_paused.load(Ordering::SeqCst)
+                && pending.is_empty(),
+            "LOGIN_CONNECTION_NOT_PAUSED",
+        )?;
+        self.inner.decode_key.set(key).map_err(|_| Error {
+            code: "LOGIN_CONNECTION_ALREADY_AUTHENTICATED",
+        })
     }
     pub fn cancelled(&self) -> CancellationToken {
         self.inner.stop.clone()
@@ -671,5 +691,74 @@ mod tests {
             }
             timeout(Duration::from_secs(1), c.close()).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_key_handoff_decodes_coalesced_push_without_a_second_socket() {
+        let (c, mut peer, cancel) = pair().await;
+        assert_eq!(
+            c.install_login_key([5; 16]).unwrap_err().code,
+            "LOGIN_CONNECTION_NOT_PAUSED"
+        );
+        c.pause_after(1);
+        // Merely announcing the next reply must never allow a premature rekey.
+        assert!(c.install_login_key([5; 16]).is_err());
+        let task = tokio::spawn(async move {
+            peer.read_exact(&mut [0; 8]).await.unwrap();
+            let header = [
+                2u32.to_be_bytes().to_vec(),
+                vec![0; 4],
+                sized32([]),
+                sized32(sso::PUSH),
+                sized32([]),
+                vec![0; 4],
+                sized32([]),
+            ]
+            .concat();
+            let encrypted = core::crypto::tea_encrypt(
+                &[sized32(header), sized32(b"after-login")].concat(),
+                &[5; 16],
+            )
+            .unwrap();
+            let push = sized32(
+                [
+                    12u32.to_be_bytes().to_vec(),
+                    vec![1, 0],
+                    sized32("12345678"),
+                    encrypted,
+                ]
+                .concat(),
+            );
+            peer.write_all(&[reply(1, sso::ALIVE), push].concat())
+                .await
+                .unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        });
+        c.exchange(1, sso::ALIVE, vec![0; 8], Duration::from_secs(2), &cancel)
+            .await
+            .unwrap();
+        c.install_login_key([5; 16]).unwrap();
+        assert_eq!(
+            c.install_login_key([6; 16]).unwrap_err().code,
+            "LOGIN_CONNECTION_ALREADY_AUTHENTICATED"
+        );
+        // Installing the key does not release buffered pushes before account setup.
+        assert!(
+            timeout(Duration::from_millis(25), c.next_push())
+                .await
+                .is_err()
+        );
+        c.resume_after_reply();
+        let push = timeout(Duration::from_secs(1), c.next_push())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(push.body, b"after-login");
+        assert_eq!(push.encryption, 1);
+        assert_eq!(push.uin, "12345678");
+        assert_eq!(push.received_order, 2);
+        assert_eq!(c.sequence().unwrap(), 1); // Exchange used an explicit sequence in this fixture.
+        c.close().await;
+        task.await.unwrap();
     }
 }

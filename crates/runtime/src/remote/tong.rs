@@ -85,8 +85,19 @@ pub(super) struct Owner {
 }
 impl Owner {
     pub async fn open(endpoint: Endpoint, device: &str, easy_uin: Option<u32>) -> Result<Context> {
+        Self::open_inner(endpoint, device, easy_uin, false).await
+    }
+    pub async fn open_saved(endpoint: Endpoint, device: &str, uin: u32) -> Result<Context> {
+        Self::open_inner(endpoint, device, Some(uin), true).await
+    }
+    async fn open_inner(
+        endpoint: Endpoint,
+        device: &str,
+        easy_uin: Option<u32>,
+        saved: bool,
+    ) -> Result<Context> {
         let flow = match easy_uin {
-            Some(uin) if uin > 0 => json!({"kind":"easy","uin":uin}),
+            Some(uin) if uin > 0 => json!({"kind":if saved {"saved"} else {"easy"},"uin":uin}),
             Some(_) => {
                 return Err(Error {
                     code: "LOGIN_ACCOUNT_MISMATCH",
@@ -210,7 +221,12 @@ impl Owner {
             let connection = number(v, "connection_generation")?;
             let changes = matches!(
                 op,
-                "initialize_account" | "cancel" | "retry" | "rebuild_same_sdk" | "start_next"
+                "initialize_account"
+                    | "initialize_recovered_account"
+                    | "cancel"
+                    | "retry"
+                    | "rebuild_same_sdk"
+                    | "start_next"
             );
             check(
                 generation
@@ -229,8 +245,13 @@ impl Owner {
             check(connection == expected, "SIGNING_GENERATION_MISMATCH")?;
             if snapshot && op != "close" {
                 let sdk = number(v, "sdk_generation")?;
-                let replaces_sdk =
-                    matches!(op, "initialize_account" | "rebuild_same_sdk" | "start_next");
+                let replaces_sdk = matches!(
+                    op,
+                    "initialize_account"
+                        | "initialize_recovered_account"
+                        | "rebuild_same_sdk"
+                        | "start_next"
+                );
                 check(
                     sdk == if replaces_sdk {
                         self.sdk_generation.saturating_add(1)
@@ -247,10 +268,16 @@ impl Owner {
             self.generation = generation;
             self.connection = connection;
         }
-        if let Some(token) = v["token"].as_str() {
+        if snapshot && v.get("token_valid_until").is_some() {
+            self.token_expiry = v["token_valid_until"].as_u64().unwrap_or(0);
+        } else if snapshot && let Some(token) = v["token"].as_str() {
             self.token_expiry = token
                 .strip_prefix("Valid { expiry: ")
-                .and_then(|s| s.strip_suffix(" }"))
+                .and_then(|s| {
+                    s.split_once(',')
+                        .map(|(expiry, _)| expiry)
+                        .or_else(|| s.strip_suffix(" }"))
+                })
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
         }
@@ -336,7 +363,7 @@ impl Owner {
                 }
                 self.pending = None;
             }
-            "initialize_account" => {
+            "initialize_account" | "initialize_recovered_account" => {
                 self.poll_at = Instant::now();
                 self.idle_delay = Duration::from_secs(5);
             }
@@ -461,6 +488,31 @@ impl Owner {
     }
     pub async fn initialize_account(&mut self) -> Result<()> {
         self.action(json!({"op":"initialize_account"})).await?;
+        Ok(())
+    }
+    pub async fn begin_recovery(
+        &mut self,
+        uid: &str,
+        registration_seq: u32,
+        heartbeat_seq: u32,
+    ) -> Result<Value> {
+        let binding = json!({"connection_generation":self.connection,"uin":self.uin,"uid":uid,
+            "device_id":self.device,"registration_seq":registration_seq,"heartbeat_seq":heartbeat_seq});
+        let reply = self
+            .action(json!({"op":"begin_recovery","binding":binding}))
+            .await?;
+        let attempt = reply["attempt_id"]
+            .as_str()
+            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            .ok_or(Error {
+                code: "SIGNING_RESPONSE_INVALID",
+            })?;
+        Ok(json!({"op":"verify_recovery","attempt_id":attempt,"binding":binding}))
+    }
+    pub async fn verify_recovery(&mut self, proof: Value) -> Result<()> {
+        self.action(proof).await?;
+        self.action(json!({"op":"initialize_recovered_account"}))
+            .await?;
         Ok(())
     }
     pub fn task_ready(&self) -> bool {

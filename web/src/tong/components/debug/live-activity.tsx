@@ -3,7 +3,9 @@
 // accounts. Extracted from the debug page so it can stand alone as a console
 // tab. Filter by kind, keyword-search, pause, clear, and export the buffer as
 // JSON. Rows expand to a JsonTree of the full payload.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { timeLabel } from '@/display';
 import { motion } from 'motion/react';
 import {
     Activity,
@@ -111,10 +113,9 @@ function rowLabel(msg: Extract<DebugStreamMessage, { kind: 'event' | 'action' }>
     };
 }
 
-function StreamRowItem({ row }: { row: StreamRow }) {
-    const [open, setOpen] = useState(false);
+const StreamRowItem = memo(function StreamRowItem({ row, open, toggle }: { row: StreamRow; open: boolean; toggle: (id: number) => void }) {
     const { msg } = row;
-    const time = new Date(row.at).toLocaleTimeString('zh-CN', { hour12: false });
+    const time = timeLabel(row.at);
 
     if (msg.kind === 'dropped') {
         return (
@@ -131,7 +132,7 @@ function StreamRowItem({ row }: { row: StreamRow }) {
                 type="button"
                 aria-expanded={open}
                 className="flex w-full items-center gap-2.5 px-2.5 py-2 text-left text-[13px]"
-                onClick={() => setOpen((v) => !v)}
+                onClick={() => toggle(row.id)}
             >
                 <ChevronRight
                     className={cn(
@@ -174,9 +175,27 @@ function StreamRowItem({ row }: { row: StreamRow }) {
             )}
         </div>
     );
+});
+
+function ActivityRows({ rows, expanded, toggle }: { rows: StreamRow[]; expanded: Set<number>; toggle: (id: number) => void }) {
+    const scroller = useRef<HTMLDivElement>(null);
+    const key = useCallback((index: number) => rows[index].id, [rows]);
+    const windowed = rows.length > 40;
+    const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => scroller.current, getItemKey: key, estimateSize: () => 40, overscan: 6, enabled: windowed });
+    return <div ref={scroller} className="relative overflow-auto" style={{ height: 'min(28rem, 65vh)' }} tabIndex={0} aria-label="实时活动列表">
+        {!windowed ? <div role="list">{rows.map(row => <div key={row.id} role="listitem"><StreamRowItem row={row} open={expanded.has(row.id)} toggle={toggle} /></div>)}</div> : <div role="list" style={{ height: virtual.getTotalSize(), position: 'relative' }}>
+            {virtual.getVirtualItems().map(item => {
+                const row = rows[item.index];
+                return <div key={item.key} data-index={item.index} ref={virtual.measureElement} role="listitem" aria-setsize={rows.length} aria-posinset={item.index + 1}
+                    style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${item.start}px)` }}>
+                    <StreamRowItem row={row} open={expanded.has(row.id)} toggle={toggle} />
+                </div>;
+            })}
+        </div>}
+    </div>;
 }
 
-export function LiveActivity({ redPacketsAvailable = false }: { redPacketsAvailable?: boolean }) {
+export function LiveActivity({ active = true, redPacketsAvailable = false }: { active?: boolean; redPacketsAvailable?: boolean }) {
     const api = useApi();
     const [rows, setRows] = useState<StreamRow[]>([]);
     const [paused, setPaused] = useState(false);
@@ -184,6 +203,34 @@ export function LiveActivity({ redPacketsAvailable = false }: { redPacketsAvaila
     const [kindFilter, setKindFilter] = useState<'all' | 'event' | 'action'>('all');
     const [query, setQuery] = useState('');
     const idRef = useRef(0);
+    const buffer = useRef<StreamRow[]>([]);
+    const visibleRef = useRef(false);
+    const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
+    const toggle = useCallback((id: number) => setExpanded(current => {
+        const next = new Set(current);
+        if (next.has(id)) next.delete(id); else next.add(id);
+        return next;
+    }), []);
+    const publish = useCallback(() => {
+        clearTimeout(timer.current); timer.current = undefined;
+        if (!visibleRef.current) return;
+        setRows(buffer.current);
+        setExpanded(current => {
+            const retained = new Set(buffer.current.map(row => row.id));
+            return [...current].every(id => retained.has(id)) ? current : new Set([...current].filter(id => retained.has(id)));
+        });
+    }, []);
+    useEffect(() => {
+        const changed = () => {
+            visibleRef.current = active && document.visibilityState !== 'hidden';
+            clearTimeout(timer.current); timer.current = undefined;
+            if (visibleRef.current) publish();
+        };
+        changed();
+        document.addEventListener('visibilitychange', changed);
+        return () => { visibleRef.current = false; clearTimeout(timer.current); timer.current = undefined; document.removeEventListener('visibilitychange', changed); };
+    }, [active, publish]);
 
     // Pausing truly drops the live fetch stream instead of connecting-and-discarding:
     // `paused` is an effect dependency, so it closes the stream on pause and
@@ -195,31 +242,21 @@ export function LiveActivity({ redPacketsAvailable = false }: { redPacketsAvaila
             return;
         }
 
+        let stopped = false;
         const off = api.debug.stream(
             (m) => {
-                if (m.kind === 'ready') {
+                if (stopped || m.kind === 'ready') {
                     return;
                 }
 
-                setRows((prev) => {
-                    // Precompute the search haystack once at enqueue, so filtering never
-                    // re-stringifies every row on each keystroke.
-                    const next = [
-                        {
-                            id: idRef.current++,
-                            at: Date.now(),
-                            msg: m,
-                            search: JSON.stringify(m).toLowerCase(),
-                        },
-                        ...prev,
-                    ];
-                    return next.length > STREAM_CAP ? next.slice(0, STREAM_CAP) : next;
-                });
+                // Retain events across tabs without updating a hidden React tree.
+                buffer.current = [{ id: idRef.current++, at: Date.now(), msg: m, search: JSON.stringify(m).toLowerCase() }, ...buffer.current].slice(0, STREAM_CAP);
+                if (visibleRef.current && timer.current === undefined) timer.current = setTimeout(publish, 100);
             },
-            (s) => setStatus(s),
+            (s) => { if (!stopped) setStatus(s); },
         );
-        return off;
-    }, [paused, api]);
+        return () => { stopped = true; off(); publish(); };
+    }, [paused, api, publish]);
 
     const visible = useMemo(() => {
         const q = query.trim().toLowerCase();
@@ -264,6 +301,8 @@ export function LiveActivity({ redPacketsAvailable = false }: { redPacketsAvaila
         );
     };
 
+    if (!active) return null;
+
     return (
         <motion.section
             initial={{ opacity: 0, y: 10 }}
@@ -300,7 +339,7 @@ export function LiveActivity({ redPacketsAvailable = false }: { redPacketsAvaila
                     <IconBtn onClick={exportJson} title="导出 JSON">
                         <Download className="h-4 w-4" />
                     </IconBtn>
-                    <IconBtn onClick={() => setRows([])} title="清空">
+                    <IconBtn onClick={() => { buffer.current = []; setExpanded(new Set()); publish(); }} title="清空">
                         <Trash2 className="h-4 w-4" />
                     </IconBtn>
                 </div>
@@ -331,7 +370,7 @@ export function LiveActivity({ redPacketsAvailable = false }: { redPacketsAvaila
                         </p>
                     </div>
                 ) : (
-                    visible.map((r) => <StreamRowItem key={r.id} row={r} />)
+                    <ActivityRows rows={visible} expanded={expanded} toggle={toggle} />
                 )}
             </div>
         </motion.section>

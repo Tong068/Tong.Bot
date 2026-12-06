@@ -29,7 +29,10 @@ fn main() {
     };
     let bundle = encrypt(&data, "synthetic-transfer-password").unwrap();
     store
-        .write("synthetic.tongaccount", &serde_json::to_vec(&bundle).unwrap())
+        .write(
+            "synthetic.tongaccount",
+            &serde_json::to_vec(&bundle).unwrap(),
+        )
         .unwrap();
     store
         .write("device.json", data.device_json.as_bytes())

@@ -1,11 +1,12 @@
 use crate::{
     account::{Session, Status},
-    core::{self, security as crypto, sso},
+    core::{self, codec, security as crypto, sso},
     remote::Context,
     transport::{Connection, Delivery, RequestError},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 pub type Outcome = Result<core::message::SendResult, RequestError>;
 pub struct Job {
@@ -87,6 +88,72 @@ fn failure(e: core::Error) -> RequestError {
     }
 }
 impl Channel<'_> {
+    /// Called only after the first authenticated D2 heartbeat. Readiness is
+    /// established by real security completion and an ordinary signature.
+    pub(crate) async fn verify_signing_ready(&self) -> Result<(), RequestError> {
+        let started = Instant::now();
+        let mut guard = self.signer.lock().await;
+        let owner = guard.as_mut().ok_or(failure(core::Error {
+            code: "CONTEXT_CLOSED",
+        }))?;
+        let mut tasks = 0u32;
+        let mut reports = 0u32;
+        let disconnected = self.conn.cancelled();
+        // Respect SDK polling/throttle decisions. A successful response may
+        // require a later security task rather than immediately yield a token.
+        let ready = async {
+            while !owner.token_ready() {
+                if owner.task_ready() {
+                    match self.pump_counted(owner, self.stop).await? {
+                        Some(crate::remote::TaskKind::Security) => tasks += 1,
+                        Some(crate::remote::TaskKind::Report) => reports += 1,
+                        None => {}
+                    }
+                }
+                if !owner.token_ready() {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return Err(failure(core::Error { code: "ABORTED" })),
+                        _ = disconnected.cancelled() => return Err(failure(core::Error { code: "CONNECTION_CLOSED" })),
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+                    }
+                }
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(75), ready)
+            .await
+            .map_err(|_| {
+                failure(core::Error {
+                    code: "SIGNING_READY_TIMEOUT",
+                })
+            })??;
+        core::check(
+            owner.token_ready(),
+            "SECURITY_AUTHENTICATED_TOKEN_UNAVAILABLE",
+        )
+        .map_err(failure)?;
+        // No message is transmitted. Exercise the same ordinary signing path
+        // used by business requests before exposing online presence.
+        let seq = self.conn.sequence()?;
+        crate::remote::cancellable(
+            self.stop,
+            owner.sign(sso::SEND, &codec::uint(1, 1), seq, "recovery-readiness"),
+        )
+        .await
+        .map_err(failure)?;
+        self.status.lock().await.token_ready = true;
+        tracing::info!(
+            operation = "login-timing",
+            profile = self.session.profile,
+            phase = "saved_signing_ready",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            security_requests = tasks,
+            report_requests = reports,
+            signature_requests = 1,
+            code = "OK"
+        );
+        Ok(())
+    }
     async fn authenticated(&self) -> core::Result<()> {
         let s = self.status.lock().await;
         core::check(
@@ -219,15 +286,22 @@ impl Channel<'_> {
         owner: &mut Context,
         cancel: &CancellationToken,
     ) -> Result<(), RequestError> {
+        self.pump_counted(owner, cancel).await.map(|_| ())
+    }
+    async fn pump_counted(
+        &self,
+        owner: &mut Context,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::remote::TaskKind>, RequestError> {
         if !owner.task_ready() {
-            return Ok(());
+            return Ok(None);
         }
         let seq = self.conn.sequence()?;
         let Some(p) = crate::remote::cancellable(cancel, owner.next(seq))
             .await
             .map_err(failure)?
         else {
-            return Ok(()); // Idle is not authentication evidence.
+            return Ok(None); // Idle is not authentication evidence.
         };
         let result = async {
             let response = self
@@ -253,7 +327,7 @@ impl Channel<'_> {
                 owner.fail();
             }
         }
-        result
+        result.map(|_| Some(p.kind))
     }
     async fn prepare(
         &self,

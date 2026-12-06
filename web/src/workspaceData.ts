@@ -10,9 +10,17 @@ export function useResource<T>(load: () => Promise<T>, enabled = true, pollMs = 
   const version = useRef(0);
   const pending = useRef<Promise<void> | null>(null);
   const suspended = useRef(0);
-  const refresh = useCallback((): Promise<void> => {
+  const refresh = useCallback((invalidate = false): Promise<void> => {
     if (!active.current || suspended.current) return Promise.resolve();
-    if (pending.current) return pending.current;
+    // An account event may arrive after the current request took its snapshot.
+    // Discard that response and coalesce events into one fresh read afterwards.
+    if (invalidate) version.current++;
+    if (pending.current) {
+      const invalidatedVersion = version.current;
+      return invalidate ? pending.current.then(() => {
+        if (version.current === invalidatedVersion) return refresh();
+      }) : pending.current;
+    }
     const requestVersion = version.current;
     setLoading(true);
     const request: Promise<void> = Promise.resolve().then(load).then(value => {

@@ -10,8 +10,19 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 mod easy;
+mod prepare;
+mod saved;
 pub(crate) use easy::resume;
 pub(crate) use easy::{DeviceUi, resume_device};
+pub(crate) use saved::restore;
+/// A prepared socket with a D2 decoder, held at the EasyLogin or Alive reply
+/// until the account installs its observer. Saved tickets still require
+/// registration and a validated heartbeat; this socket is not online proof.
+pub(crate) struct ReadyConnection {
+    pub conn: Connection,
+    pub started: u64,
+    pub family: u8,
+}
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrImage {
@@ -99,19 +110,28 @@ async fn perform_on(
     } else {
         0
     };
-    let mut signer = if qr_uin == 0 {
-        crate::remote::cancellable(cancel, endpoint.open(&device, "0")).await?
-    } else {
-        crate::remote::cancellable(cancel, endpoint.open_mac_qr_renewal(&device, qr_uin)).await?
-    };
+    let (mut signer, mut conn) = prepare::open_connection(
+        profile,
+        address,
+        cancel,
+        prepare::timed(
+            profile,
+            "signer_open",
+            crate::remote::cancellable(cancel, async {
+                if qr_uin == 0 {
+                    endpoint.open(&device, "0").await
+                } else {
+                    endpoint.open_mac_qr_renewal(&device, qr_uin).await
+                }
+            }),
+        ),
+    )
+    .await?;
     let result=async {
         if let Some(guid)=signer.mac_guid() {device.bind_sdk_guid(store,guid)?;}
         let guid: [u8;16]=hex::decode(&device.device_id).map_err(|_|Error{code:"DEVICE_STATE_INVALID"})?.try_into().map_err(|_|Error{code:"DEVICE_STATE_INVALID"})?;
         let key_source=keys;
         let mut keys = key_source()?;
-        let mut conn = Connection::connect(address, 1, None, cancel)
-            .await
-            .map_err(|e| Error { code: e.code })?;
         signer.connected(&conn).await?;
         let mut started = core::clock_micros()? / 1_000_000;
         let mut oicq_seq = 0u16;
@@ -146,7 +166,7 @@ async fn perform_on(
         check(expected_uin == "0" || uin.to_string()==expected_uin,"LOGIN_ACCOUNT_MISMATCH")?;
         if let Some(existing)=store.read("session-state.json")?{check(Session::parse(&existing)?.uin==uin.to_string(),"SESSION_BINDING_MISMATCH")?;}
         *qr.lock().await=None;login_state(&status,&events,"authenticating","A1_STARTED").await;conn.close().await;keys=key_source()?;oicq_seq=0;
-        conn=Connection::connect(address,2,None,cancel).await.map_err(|e|Error{code:e.code})?;signer.connected(&conn).await?;started=core::clock_micros()?/1_000_000;alive(profile,uin,&conn,&device.device_id,started,&mut mode,cancel).await?;
+        conn=prepare::timed(profile,"a1_tcp_connect",async {Connection::connect(address,2,None,cancel).await.map_err(|e|Error{code:e.code})}).await?;signer.connected(&conn).await?;started=core::clock_micros()?/1_000_000;alive(profile,uin,&conn,&device.device_id,started,&mut mode,cancel).await?;
         let body=login::a1_profile(profile,uin,profile.sub_app_id(),&guid,&device.device_name,&tickets)?;
         let reply=exchange(profile,&conn,&mut signer,&keys,&device.device_id,started,family,uin,0x810,&mut oicq_seq,&mut mode,"a1",&body,cancel).await?;
         let key=tickets.get(&0x1e).unwrap().as_slice().try_into().map_err(|_|Error{code:"A1_KEY_LENGTH"})?;let issued=login::decode_a1(&reply,key)?;
@@ -214,6 +234,7 @@ async fn exchange(
     body: &[u8],
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
+    prepare::timed(profile, operation, async {
     check(!cancel.is_cancelled(), "ABORTED")?;
     if signer.is_mac() {
         ensure_mac_security(profile, c, signer, device, started, family, cancel)
@@ -286,6 +307,7 @@ async fn exchange(
                 response_state=?header.map(|h|h[2]));
         }
     })
+    }).await
 }
 
 /// One serial SDK task on the live cold QQ connection, including anonymous O3.
@@ -453,3 +475,7 @@ pub(crate) async fn ensure_mac_security(
 #[cfg(test)]
 #[path = "login/mac_tests.rs"]
 mod mac_tests;
+
+#[cfg(test)]
+#[path = "login/prepare_tests.rs"]
+mod prepare_tests;

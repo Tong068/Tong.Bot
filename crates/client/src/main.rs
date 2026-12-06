@@ -10,12 +10,12 @@ use axum::{
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use tokio::sync::RwLock;
 use tong_runtime::{
     core::{self, Error},
     store,
 };
-use std::{path::PathBuf, sync::Arc, time::Instant};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -300,8 +300,7 @@ async fn save(
             server_url: url,
             credential,
         };
-        let endpoint =
-            tong_runtime::remote::Endpoint::new_tong(&next.server_url, &token(&next)?)?;
+        let endpoint = tong_runtime::remote::Endpoint::new_tong(&next.server_url, &token(&next)?)?;
         app.control
             .manager
             .as_ref()

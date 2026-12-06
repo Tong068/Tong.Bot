@@ -4,16 +4,8 @@ import { api, ApiError, download, errorText, statusError } from './api';
 import { Badge, Empty, Field, Modal, Notice, useOperation } from './ui';
 import { PROFILES, type InstanceStatus, type MigrationPreview, type NodeStatus, type SignStatus } from './types';
 
-const stateNames: Record<string, string> = {
-  online: '在线', offline: '离线', stopped: '已停止', logged_out: '已退出登录',
-  starting: '启动中', connecting: '连接中', connected: '已连接', disconnected: '连接已断开',
-  qr_pending: '等待扫码', waiting_scan: '等待扫码', waiting_confirm: '等待手机确认',
-  logging_in: '登录中', restoring: '恢复登录态中', reconnecting: '重连中',
-  'fetching-qr': '正在生成二维码', 'waiting-for-scan': '等待扫码', 'waiting-for-confirmation': '等待手机确认',
-  authenticating: '登录认证中', registering: '正在注册上线', 'registered-awaiting-heartbeat': '正在确认上线', 'online-verified': '在线',
-  disabled: '未启用', listening: '监听中 · 可用', error: '运行异常',
-};
-export function stateName(value: string) { return stateNames[value] ?? value; }
+import { stateName } from './display';
+export { stateName } from './display';
 export function deviceEditable(instance: InstanceStatus) {
   return !instance.device.bound && !instance.online && !instance.connected && ['offline', 'stopped', 'logged_out', 'error'].includes(instance.state);
 }
@@ -29,7 +21,7 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
   const filtered = instances.filter(item => (only === 'all' || (only === 'online' ? item.online : !item.online)) && `${item.displayName} ${item.nickname} ${item.uin} ${item.id}`.toLowerCase().includes(search.toLowerCase()));
   const start = (id: string) => void op.run(async () => {
     setStarting(id); setStartError(''); setModal({ mode: 'qr', id });
-    try { await api.command(id, 'start'); await refresh(); }
+    try { await api.command(id, 'start'); setStarting(null); await refresh(); }
     catch (cause) { setStartError(errorText(cause)); throw cause; }
     finally { setStarting(null); }
   });
@@ -76,6 +68,7 @@ function InstanceEditor({ instance, sign, onClose, onDone }: { instance?: Instan
 function QrLogin({ instance, onClose, refresh, onStart, starting = false, startError = '' }: { instance: InstanceStatus; onClose: () => void; refresh: () => Promise<void>; onStart: () => void; starting?: boolean; startError?: string }) {
   const [url, setUrl] = useState(''); const [error, setError] = useState(''); const [retry, setRetry] = useState(0); const [loading, setLoading] = useState(true);
   const qrPhase = ['fetching-qr', 'waiting-for-scan', 'waiting-for-confirmation'].includes(instance.state);
+  const qrReady = ['waiting-for-scan', 'waiting-for-confirmation'].includes(instance.state);
   useEffect(() => {
     setUrl(''); setError('');
     if (starting || startError || instance.online || instance.error || !qrPhase) { setLoading(starting); return; }
@@ -97,7 +90,7 @@ function QrLogin({ instance, onClose, refresh, onStart, starting = false, startE
     }
     setLoading(true); void load();
     return () => { controller.abort(); clearTimeout(timer); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [instance.id, instance.online, instance.error, qrPhase, starting, startError, retry]);
+  }, [instance.id, instance.online, instance.error, qrPhase, qrReady, starting, startError, retry]);
   const failure = startError || (instance.error ? statusError(instance.error) : error);
   const canStart = !instance.online && (!instance.connected || !!startError);
   const instructions = qrPhase ? '使用手机 QQ 扫描，并在手机上确认登录。' : instance.state === 'authenticating' ? '扫码已确认，正在完成登录认证，无需再次扫码。' : instance.hasTickets ? '将使用已保存的登录态恢复登录，无需重新获取二维码。' : '启动后将自动更新登录状态。';

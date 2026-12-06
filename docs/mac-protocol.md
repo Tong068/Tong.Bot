@@ -35,6 +35,7 @@ Mac QR 解析 D1 的 DevInfo/URL/QrSig/GenInfo，按长度读取扩展 TLV，并
 | QR 获取/轮询/确认、A1 | 保留 | 已接线 | 实际 Rust 驱动，回环 peer 检查 SSO/TEA/OICQ、设备字段，返回合成 QR/票据；未知挑战明确失败 |
 | OICQ 回包解密 | 原条件保留 | 共享密钥、随机密钥、嵌套 ECDH | 实际参考解析器交叉验证；缺少 WtSessionTicketKey 的 type=3、ST 加密 QR 及未知类型明确拒绝 |
 | 缓存 KeyExchange/EasyLogin | 保留 | 已接线 | 新 owner、当前账号 identity、安全准备、P256/AES-GCM、A1 请求与新票据保存；不复用 Linux 票据 |
+| 旧 D2 票据直接上线 | 签名 account 阶段要求 EasyLogin | 默认启用 | 绑定原账号 owner，安全 token 准备后直接注册并验证首个 D2 心跳；明确拒绝只回退一次真实 EasyLogin，失败保留票据。已通过合成回环测试，尚无真实 QQ 快路径计时 |
 | 密码、验证码、短信、特殊设备续接 | 未新增 | 未实现 | 不自动回退或伪造成功；保留固定错误与旧数据 |
 | SDK 身份/安全/刷新 | Linux account SDK 初始化及原认证 | 独立 identity、next/complete/security_failed | 客户端按原正文转发，认证由远端验证；合成 HTTP 响应只验证客户端状态，不证明真实 token |
 | O3、安全/报告任务 | 保留 | 已接线 | 扫码等待及在线任务循环均推进 Mac next/report_next、report_complete；严格 handle、socket/seq/command/identity/代次/期限 |
@@ -110,7 +111,7 @@ OICQ 解码失败另记 `decode_layer=oicq` 及三个公开的分支字节 `resp
 
 此入口先按原账号、原 A1 做 KeyExchange/EasyLogin，仅当 AES-GCM 认证、SSO 身份检查通过且 Head.ErrorInfo=140022011 时读取 body.SecProtect.UnusualDeviceCheckSig。挑战只能进入同次 QR 的 TLV 0x11；获取 QR 后继续推进安全/O3，按原账号核对确认结果中的非空 0x3f proof。reference 的特殊确认分支允许额外普通 QR 票据；客户端不安装、不使用这些票据，也不改走普通 A1 登录。proof 连同原 A1、同次 NT 会话密钥提交 `SsoNTLoginEasyLoginUnusualDevice`，只有认证成功的新票据才原子保存，之后仍需实际注册和 D2 心跳才能在线。
 
-二维码有界等待、取消、过期、账号不匹配、重复/越界 TLV、缺失或超长 proof、缺少挑战及服务端拒绝均停止且保留旧票据。挑战/proof/密钥只在本次内存流程中使用，不记录正文。冷连接在 Mac EasyLogin 匹配回包后暂停读取；认证结果要求设备确认时显式恢复，同次成功或失败则关闭，防止提前终止验证连接或误解码紧随其后的 D2 推送。Linux 原来的终包策略保持。
+二维码有界等待、取消、过期、账号不匹配、重复/越界 TLV、缺失或超长 proof、缺少挑战及服务端拒绝均停止且保留旧票据。挑战/proof/密钥只在本次内存流程中使用，不记录正文。冷连接在 EasyLogin 匹配回包后暂停读取；认证结果要求设备确认时显式恢复，失败时关闭。2026-12-06 恢复登录优化后，普通 EasyLogin 或显式设备确认成功时，在认证及票据校验后安装新 D2 密钥，将同一连接交给账号注册/心跳，避免重复 TCP、Alive 和 connection_reset。读取保持暂停直到账号观察器与队列就绪，确保紧随登录回包的 D2 推送按新密钥解码。Linux EasyLogin 同样复用，普通 QR/A1 仍保持原终包策略。
 
 参考工具实际执行含挑战的 WtLogin 构造器、UnusualEasyLoginService 构造器及 TransEmpService proof 解析器。合成跨语言基准和回环测试验证同一连接/会话中的续接以及失败不覆盖票据；它们本身不证明真实特殊验证成功。当前真实结果见 validation.md。
 

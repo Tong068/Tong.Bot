@@ -115,12 +115,18 @@ impl Account {
             }
             // No replay to subscribers: historical messages only populate the
             // owner's index, including verified incoming invitation tuples.
-            for message in messages {
-                crate::messages::history_message(&self.root, &owner, &message)
-                    .map_err(|e| failure(e.code))?;
-            }
-            crate::messages::save_recent_details(&self.root, contacts, unsupported, Some(&skipped))
-                .map_err(|e| failure(e.code))?;
+            let held_store = self
+                .storage_owner
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| failure("SYNC_CONNECTION_CHANGED"))?;
+            crate::messages::run(self.root.clone(), move |root| {
+                let _held_store = held_store;
+                crate::messages::save_sync(root, &owner, &messages, contacts, unsupported, &skipped)
+            })
+            .await
+            .map_err(|e| failure(e.code))?;
             *synced = Some(state.generation);
             Ok(())
         };

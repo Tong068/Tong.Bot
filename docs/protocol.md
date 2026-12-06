@@ -22,7 +22,9 @@ Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 
 
 登录由 Bot 构造 QQ 请求、绑定实际连接和 sequence、调用外部 API 取得签名，然后发送 QQ 请求，再回交真实登录结果。实际生命周期见 `crates/runtime/src/remote.rs`、`remote/tong.rs`、`login.rs` 和 `account.rs`；回环契约测试位于 `crates/server/tests/tong_sign.rs`。
 
-管理启动接口返回 200 表示账号任务已启动，不表示 QQ 已登录。已有票据走 KeyExchange/EasyLogin 恢复，不重新生成二维码；管理台仅在 `fetching-qr`、`waiting-for-scan`、`waiting-for-confirmation` 阶段请求二维码。进入认证、注册、恢复或在线阶段后取消二维码轮询，后端对这些运行阶段返回 204，不返回旧二维码。
+管理启动接口返回 200 表示账号任务已启动，不表示 QQ 已登录。Mac 已有票据默认直接建立绑定原账号的签名 owner 和 D2 连接，完成安全 token 准备、注册和首个有效 D2 心跳，跳过 KeyExchange/EasyLogin；不要求存在 A1，也不重写旧票据。只有首次注册或首个心跳的同账号 D2 回包明确拒绝时，才关闭旧连接和 owner，用原 A1 回退一次真实 KeyExchange/EasyLogin。签名错误、身份不符、畸形响应、取消或上线后错误不触发此回退。Linux 签名服务仍要求真实登录结果及 account 初始化，因此保留 EasyLogin。显式设备确认和二维码续期仍走各自原流程。管理台仅在 `fetching-qr`、`waiting-for-scan`、`waiting-for-confirmation` 阶段请求二维码。进入认证、注册、恢复或在线阶段后取消二维码轮询，后端对这些运行阶段返回 204，不返回旧二维码。
+
+已有票据恢复成功后保留当前 TCP、单调 sequence 和签名 owner 的实际连接绑定，不再关闭并建立第二条连接。Linux/Mac 的 EasyLogin（及显式设备确认续接）回包先暂停读取；只有登录响应认证、账号绑定和新票据格式校验成功后，才一次性安装新的 D2 解密密钥，保存票据，并移交账号任务。账号安装观察器和请求队列后恢复读取，保留紧随登录回包的加密推送。之后仍要成功注册和验证首个 D2 心跳；旧票据存在或新密钥安装不代表在线。失败保持原有关闭/取消语义，普通 QR/A1 的连接边界不变。
 
 签名服务的 `DEVICE_SIGNING_BUSY` / `DEVICE_OWNER_BUSY` 映射为 `SIGNING_DEVICE_BUSY`，表示同一设备仍有未关闭的签名上下文；`SESSION_STORE_BUSY` 映射为 `SIGNING_DEVICE_STORE_BUSY`，与 Bot 本地账号存储锁区分。`sign-http` 日志记录接口类别、HTTP 状态和已知远端错误码，不记录凭据、正文、上下文 ID 或任意远端错误文本。正常结束、停止及登录连接建立失败会等待签名上下文关闭；强制终止后的旧上下文仍需停止旧实例或等待签名服务按其空闲回收配置释放，不通过换设备、重发登录或清除票据绕过占用。
 

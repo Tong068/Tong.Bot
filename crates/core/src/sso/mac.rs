@@ -44,10 +44,15 @@ pub fn registration_response(body: &[u8]) -> Result<()> {
     let r = codec::blob(&f, 7)?.ok_or(crate::Error {
         code: "REGISTER_RESPONSE_EMPTY",
     })?;
-    check(
-        codec::blob(&codec::decode(r, 100)?, 2)? == Some(b"register success".as_slice()),
-        "REGISTER_REJECTED",
-    )
+    let fields = codec::decode(r, 100)?;
+    // An incomplete response does not prove that saved tickets were rejected.
+    // Keep it distinct so callers do not retry authentication on malformed data.
+    let result = codec::blob(&fields, 2)?
+        .filter(|result| !result.is_empty())
+        .ok_or(crate::Error {
+            code: "REGISTER_RESPONSE_EMPTY",
+        })?;
+    check(result == b"register success", "REGISTER_REJECTED")
 }
 pub fn heartbeat() -> Vec<u8> {
     u(1, 1)

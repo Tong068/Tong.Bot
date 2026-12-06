@@ -3,11 +3,11 @@
 use super::*;
 use base64::Engine;
 use sha2::Digest;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tong_runtime::core::{
     codec::{self, bytes as b, uint as u},
     message_actions::{nested, scalar, success, text},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 struct Item {
     staged: file_upload::Staged,
     uuid: String,
@@ -290,12 +290,18 @@ async fn upload(app: &App, r: &Record, item: &mut Item, generation: u64) -> Resu
     let Some(key) = &item.key else {
         return Ok(());
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+    static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    let client = HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+        })
+        .as_ref()
         .map_err(|_| failed(100, "FLASH_HTTP_IO"))?;
     let url = tong_runtime::http_transport::wire_url(
         &reqwest::Url::parse("https://multimedia.qfile.qq.com/sliceupload").unwrap(),

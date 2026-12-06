@@ -240,16 +240,18 @@ async fn mac_http_loss_reuses_original_body_key_and_never_replays_socket() {
         .is_err()
     );
     c.submit(&p, &r).await.unwrap();
-    let s = f.state.lock().unwrap();
-    let calls = s
-        .calls
-        .iter()
-        .filter(|(_, v, _)| v["op"] == "next")
-        .collect::<Vec<_>>();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0], calls[1]);
-    assert_eq!(s.calls.len(), s.executions + 1);
-    drop(s);
+    {
+        let s = f.state.lock().unwrap();
+        let calls = s
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["op"] == "next")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(s.calls.len(), s.executions + 1);
+        drop(s);
+    }
     c.close().await;
 }
 #[tokio::test]

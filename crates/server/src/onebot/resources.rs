@@ -394,11 +394,17 @@ impl Reader {
             .chars()
             .take(200)
             .collect();
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
+        static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+            std::sync::OnceLock::new();
+        let client = HTTP
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .read_timeout(Duration::from_secs(20))
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .build()
+            })
+            .as_ref()
             .map_err(|_| failed(100, "MEDIA_HTTP_IO"))?;
         let mut request = client
             .get(tong_runtime::http_transport::wire_url(&url).map_err(from_error)?)

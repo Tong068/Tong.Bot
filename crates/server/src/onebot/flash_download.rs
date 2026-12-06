@@ -293,11 +293,17 @@ async fn download(app: &App, r: &Record, p: &Value) -> Result<Value, Value> {
 pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Result<Value, Value> {
     if name == "get_fileset_id" {
         let url = code(web::param(p, "share_code")?)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
+        static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+            std::sync::OnceLock::new();
+        let client = HTTP
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .build()
+            })
+            .as_ref()
             .map_err(|_| failed(100, "FLASH_SHARE_HTTP"))?;
         let response = client
             .get(tong_runtime::http_transport::wire_url(&url).map_err(from_error)?)

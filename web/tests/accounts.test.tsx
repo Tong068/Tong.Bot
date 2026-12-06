@@ -14,6 +14,35 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it('fetches a newly ready QR immediately and ignores the superseded request', async () => {
+    vi.useFakeTimers(); const urls = imageUrls();
+    let finish!: (blob: Blob | null) => void;
+    const qr = vi.spyOn(api, 'qr').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue(new Blob(['ready'], { type: 'image/png' }));
+    const refresh = vi.fn();
+    const { rerender } = render(<Accounts instances={[{ ...instance, state: 'fetching-qr', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    fireEvent.click(screen.getByRole('button', { name: '二维码' }));
+    await act(async () => {}); expect(qr).toHaveBeenCalledOnce();
+    rerender(<Accounts instances={[{ ...instance, state: 'waiting-for-scan', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    await act(async () => {});
+    expect(qr).toHaveBeenCalledTimes(2); expect(qr.mock.calls[0][1]?.aborted).toBe(true);
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:qr-image');
+    await act(async () => finish(null));
+    expect(screen.getByRole('img')).toBeInTheDocument(); expect(urls.create).toHaveBeenCalledOnce();
+  });
+  it('shows QR while an unrelated post-start refresh is still pending', async () => {
+    imageUrls(); vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    vi.spyOn(api, 'qr').mockResolvedValue(new Blob(['ready'], { type: 'image/png' }));
+    let finish!: () => void;
+    const refresh = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const { rerender } = render(<Accounts instances={[instance]} nodes={[]} loading={false} refresh={refresh} />);
+    fireEvent.click(screen.getByRole('button', { name: '启动 / 登录' }));
+    await act(async () => {});
+    rerender(<Accounts instances={[{ ...instance, state: 'waiting-for-scan', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(await screen.findByRole('img')).toBeInTheDocument();
+    expect(screen.queryByText('正在启动账号')).not.toBeInTheDocument();
+    await act(async () => finish());
+  });
   it('waits for startup then polls until a PNG is ready and releases it on close', async () => {
     vi.useFakeTimers(); const urls = imageUrls();
     let started!: () => void;

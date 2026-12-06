@@ -1,7 +1,6 @@
 // Resolution and reveal adapted from SnowLuma ThemeContext. See web/licenses/SnowLuma-LICENSE.txt.
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { MotionConfig } from 'motion/react';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 type Point = { x: number; y: number };
@@ -73,6 +72,6 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
       void transition.current.finished.catch(() => {});
     } catch { apply(); }
   };
-  return <Context value={{ appearance, mode: appearance.mode, resolved, setAppearance, setMode: (mode, point) => setAppearance({ mode }, point) }}><MotionConfig reducedMotion="user">{children}</MotionConfig></Context>;
+  return <Context value={{ appearance, mode: appearance.mode, resolved, setAppearance, setMode: (mode, point) => setAppearance({ mode }, point) }}>{children}</Context>;
 }
 export function useTheme() { return useContext(Context); }

@@ -12,6 +12,7 @@ const SENDER: u32 = 3457153885;
 async fn mark_online(account: &Account) {
     let mut status = account.status.lock().await;
     status.running = true;
+    status.state = "online-verified".into();
     status.registered = true;
     status.verified_at = Some(core::clock_micros().unwrap() / 1000);
 }
@@ -289,7 +290,7 @@ async fn private_push_resolves_nickname_before_log_storage_and_onebot_without_bl
     let running = tokio::spawn(async move {
         let store = Store::acquire(&this.root).unwrap();
         this.status.lock().await.running = true;
-        this.run(session, &store, &cancel, None).await
+        this.run(session, &store, &cancel, None, None).await
     });
     let first = timeout(Duration::from_secs(5), output.recv())
         .await

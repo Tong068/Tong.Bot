@@ -2,10 +2,30 @@ import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
+let buildDirectory: string;
 
 export default defineConfig({
   base: '/admin/',
-  plugins: [tailwindcss(), react()],
+  plugins: [tailwindcss(), react(), {
+    name: 'precompressed-static-assets',
+    apply: 'build',
+    enforce: 'post',
+    configResolved(config) { buildDirectory = resolve(config.root, config.build.outDir); },
+    async closeBundle() {
+      // Read final files: Vite rewrites preload dependencies after generateBundle.
+      for (const fileName of await readdir(buildDirectory, { recursive: true })) {
+        if (!/\.(?:js|css|html|svg)$/.test(fileName)) continue;
+        const file = resolve(buildDirectory, fileName);
+        const source = await readFile(file);
+        await writeFile(`${file}.gz`, gzipSync(source, { level: 9 }));
+        await writeFile(`${file}.br`, brotliCompressSync(source, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }));
+      }
+    },
+  }],
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   build: {
     outDir: 'dist',

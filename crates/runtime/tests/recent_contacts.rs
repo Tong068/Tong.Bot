@@ -249,9 +249,10 @@ fn same_second_history_uses_conversation_sequence_and_never_attaches_an_older_bo
             Some(199),
         );
         let rows = messages::recent(&root, 10).unwrap();
+        let peer_text = peer.to_string();
         let row = rows
             .iter()
-            .find(|r| r["peerUin"] == peer.to_string())
+            .find(|r| r["peerUin"] == peer_text.as_str())
             .unwrap();
         assert_eq!(
             row["lastestMsg"][if kind == "group" {
@@ -269,7 +270,7 @@ fn same_second_history_uses_conversation_sequence_and_never_attaches_an_older_bo
         let rows = messages::recent(&root, 10).unwrap();
         let row = rows
             .iter()
-            .find(|r| r["peerUin"] == peer.to_string())
+            .find(|r| r["peerUin"] == peer_text.as_str())
             .unwrap();
         assert!(row.get("lastestMsg").is_none());
         assert_eq!(row["source"], "owner_server_sync");

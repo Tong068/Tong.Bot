@@ -2,6 +2,114 @@
 
 日期：2026-12-06（Asia/Shanghai）。当前后端为仓库根目录的 Rust Cargo workspace。当前签名模式为外部 API。本文下方“目录整理阶段”保留删除内置 sign 前的历史验证；早期其他后端的构建和在线验收不能作为当前 Rust 版本的验收证据。
 
+## Mac 旧票据直接上线（2026-12-06）
+
+继续只读核对本机 Tong.sign 的独立 Mac API、identity/token 缓存和 Linux signing_lifecycle。修正上一轮将所有 Tong.sign 路径都视为必须 EasyLogin 的判断：Linux `Account` 阶段确实要求实际登录结果及 `initialize_account`；Mac 则独立绑定当前账号并验证安全 token，不依赖 Linux 的登录状态机。未修改 Tong.sign 或 Lagrange.Core。
+
+Mac 普通启动已有会话时，签名 owner 初始化与 D2 TCP 并行准备，Alive 后移交同一连接，完成实际安全任务（已有有效 token 时复用）、InfoSync 注册和首个同账号 D2 心跳；不发送 KeyExchange/EasyLogin，不写回旧票据，也不要求 A1。仅首次注册/首个心跳的 D2 回包明确拒绝时，先关闭原连接和 owner，再用原 A1 回退一次实际 KeyExchange/EasyLogin，复用其新票据连接注册。未伪造签名登录成功，也未跳过 token 或心跳验证。显式二维码续期/特殊设备确认及 Linux 恢复流程保留。
+
+合成 HTTP + QQ 回环验证：普通启动无 A1 也可完成上线和签名业务；签名缓存 token 有效时，上线只需 Alive、InfoSync、D2 心跳三个 QQ 请求；首次注册拒绝和首个心跳拒绝分别触发一次实际 P256/AES-GCM EasyLogin；EasyLogin 拒绝不覆盖原文件，换票据后再次注册被拒不重复登录。身份不符、畸形注册回包、安全任务拒绝、取消、上线后踢出，以及上线后断线重连的注册拒绝均不触发这次回退。各分支核对 owner 释放、票据保存和连接复用。
+
+`cargo test --locked -p tong-core -p tong-runtime -p tong-server -p tong-client`：373 项通过，1 个真实探针默认忽略（`artifacts/saved-suite.log`）。追加缓存 token 和上线后重连分支后，`cargo test --locked -p tong-runtime --lib` 最终 93 项全部通过（`artifacts/saved-final-runtime.log`）。本次没有真实 QQ 快路径验收或同账号同网络速度对照；减少请求数不代表已测出实际节省秒数。
+
+续接审查发现注册回包只有外层字段 7、缺失或为空的内层结果字段 2 时，原解析器会误报 `REGISTER_REJECTED`，触发不必要的 EasyLogin。新增测试先复现了该问题；现统一返回 `REGISTER_RESPONSE_EMPTY`。协议解析与账号完整启动回归同时覆盖缺失/空结果，确保不创建第二个 owner、不执行 EasyLogin、不修改原票据；非空的实际拒绝结果仍回退一次。
+
+续接后的完整应用回归 `cargo test --locked -p tong-core -p tong-runtime -p tong-server -p tong-client` 共 **376 项通过，0 失败，1 项原有真实探针忽略**（`artifacts/saved-continuation-suite.log`），包含之前最后补充的缓存 token/重连分支和本轮不完整注册回包回归。Rust 格式检查与 `git diff --check` 通过。
+
+最终 `cargo build --locked --release -p tong-server` 通过（`artifacts/saved-continuation-release.log`），已重新生成包含本轮修复的 `target/release/tong-server.exe`。改动保留在 master，未提交、未部署或重启实际服务；真实 QQ 快路径耗时仍待更新运行服务后测量。
+
+## 对照 Lagrange 的已有登录态恢复（2026-12-06）
+
+只读对照本机 `F:\备份\Lagrange.Core` 的现有源码，未修改参考项目。`WtExchangeLogic.LoginCore` 在非 TongSignProvider/TongMacSignProvider 模式下有 D2/A2 直接 Online 快路；Tong.sign 模式明确执行新签名上下文、KeyExchange、EasyLogin。`Online` 沿用连接，注册成功即标记在线，再启动心跳。Tong.Bot 保留必须的实际 EasyLogin 和首个有效 D2 心跳验证，但原来会在 EasyLogin 成功后关闭连接，再做 TCP、签名 connect/connection_reset 和 Alive。
+
+本次消除这段重复建连：已有登录态的 Linux/Mac EasyLogin 成功后，将已认证的新密钥、原 TCP、原 sequence、连接起始时间及签名绑定一起续接至注册/心跳。传输层在登录回包处暂停，经过账号/票据校验后一次性安装 D2 密钥；账号安装观察器与队列后再恢复读取。签名初始化、真实 KeyExchange/EasyLogin 和注册/首个心跳未跳过，普通扫码 QR/A1 的连接安排不变。日志 `connect_to_online` 新增 `reused_login_connection` 标识复用。
+
+验证重点：实际 Mac EasyLogin/特殊设备验证的最后登录回包与新 D2 加密推送合并写入，仍正确解码推送；只设置暂停序号不能提前安装密钥，重复安装被拒绝；Linux/Mac 账号复用单个回环连接完成注册、心跳和业务/推送；Mac 不发第二个 Alive 或 connection_reset，注册完成但心跳未返回时仍不在线。使用隔离合成票据和本地 peer，未连接真实 QQ。本次没有同账号同网络的 Lagrange/Tong.Bot 计时对照，因此只确认减少的往返，不给出实际节省秒数。
+
+`cargo test --locked -p tong-runtime -p tong-server -p tong-client`：294 项通过，1 个真实探针默认忽略（`artifacts/resume-suite.log`）；Mac 实际登录驱动 8 项专项回归通过（`artifacts/resume-handoff-tests.log`）。`cargo build --locked --release -p tong-server` 通过，产物为 `target/release/tong-server.exe`，日志为 `artifacts/resume-release-build.log`。未部署或重启账号服务。
+
+## QQ 二维码与上线延迟（2026-12-06）
+
+在已有 master 改动上继续优化登录，不连接真实 QQ、不修改现有账号票据。
+
+- 管理页订阅已有 SSE 中的 account 事件，沿用 80 ms 批处理，只刷新账号快照。重连、事件丢失时也重新读取，5 秒轮询保留为兜底；普通请求/消息日志不触发账号列表刷新，隐藏页面恢复可见时再读。
+- 事件到来时若快照请求尚未完成，旧响应作废，并合并为完成后的一次新读取，避免错过上线或让旧状态覆盖新状态。二维码从 fetching-qr 变为就绪后立即取图，取消旧请求；启动成功后的其他资源刷新不再阻止二维码显示。
+- 新扫码和保存票据恢复登录均并行进行签名 owner 初始化与 QQ TCP 建连。附着 owner、安全任务和登录报文仍按协议串行推进；提前建立的连接关闭或空闲超过 10 秒时，在发送任何 QQ 报文前重新建连。失败/取消继续清理连接和签名 owner，真实注册与首个 D2 心跳仍是上线条件。
+- 增加 login-timing 日志：signer_open、tcp_connect、qr_fetch、qr_poll、a1_tcp_connect、a1、key_exchange/easy_login/device_login、connect_to_online。日志只记录 profile、phase、elapsed_ms 和错误码，不记录密钥或原始报文；最后一项从业务建连开始计时，不是整个扫码耗时。
+
+Edge 本地生产网页 + 隔离 API/EventSource 模拟回归：QR_READY 事件到图片可见约 **270 ms**，上线事件到“QQ 已登录”约 **217 ms**。两项都未手动刷新，且在 1.5 秒断言期限内完成。此前固定等待来自账号快照 5 秒轮询和二维码 2 秒轮询；这些代码周期不是线上耗时测量。上述数字只表示本地页面收到就绪通知后的响应，不含 Tong.sign/QQ 耗时，也不是线上 P95。
+
+前端 125 项测试及生产构建通过。浏览器复跑：构建 web 后设置 PLAYWRIGHT_MODULE，执行 `node web/tests/browser-accounts.cjs`。`cargo test --locked -p tong-core -p tong-runtime -p tong-server -p tong-client` 共 367 项通过，1 个真实探针默认忽略。Rust 回归涵盖并行准备、取消、签名失败、TCP 失败、创建中的 owner 对账释放、慢签名导致预连接关闭，以及原 Mac QR/A1/EasyLogin/设备验证和敏感日志检查。完整结果保存在 `artifacts/login-tests.log`。
+
+`cargo build --locked --release -p tong-server` 通过，生成 `target/release/tong-server.exe`；日志为 `artifacts/login-release-build.log`。本轮未部署或重启实际服务；需要同步发布后端与 web/dist 才会生效，真实网络改善幅度待新版本登录计时确认。
+
+## 后端存储与响应性能（2026-12-06）
+
+本轮在原有 master 上优化后端；未部署、未连接真实 QQ。保留 SQLite DELETE journal 与 FULL 同步落盘级别。
+
+- 消息、发送者身份与资源元数据在同一事务中写入；第一视图历史同步的消息与会话元数据批量原子提交。只有提交成功后才发布实时消息事件。
+- 每个账号复用最多 2 个空闲 SQLite 连接；消息接收、最近会话和历史列表的数据库工作移到最多 8 个并行阻塞任务，消息接收仍按顺序提交。任务取消不会提前释放并发许可；推送写入、历史消息索引与第一视图同步持有共享账号文件锁至任务结束。
+- `user_version=1` 一次性迁移增加每会话最新消息表、排序索引及事务内触发器，覆盖历史乱序、同秒序号、内容更新、删除和回滚；历史消息 ID 保持不变。
+- 管理接口在首次序列化时加入 requestId，使用有大小上限的写入器；普通 Axum 错误、鉴权、QR 图片和 SSE 路径保持兼容。
+- 账号状态只缓存已校验的公开存储摘要；每次通过文件大小、创建/修改时间及账号身份检查缓存是否有效，磁盘读取在线程池进行。不会缓存票据内容用于授权。
+- 媒体下载和 Highway 上传复用各自 HTTP 客户端，保持原超时、重定向和代理策略；诊断事件广播共享 Arc，保留原来的序号、订阅边界和缺口处理。
+
+Windows / Rust 1.97.1 / SQLite 3.46.0，Release + thin LTO，本机隔离模拟数据的中位数：
+
+| 场景 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 1 千历史消息、100 会话，取最近 10 会话 | 7.05 ms | 0.53 ms |
+| 1 万历史消息、100 会话，取最近 10 会话 | 63.55 ms | 0.62 ms |
+| 10 万历史消息、100 会话，取最近 10 会话 | 1026.12 ms | 0.53 ms |
+| 单条文本消息落库，无 sender UID | 9.20 ms | 6.72 ms |
+| 单条文本消息落库，含 sender UID | 11.99 ms | 6.69 ms |
+| 32 个模拟账号状态快照，无登录票据 | 10.78 ms | 4.44 ms |
+| 约 4 MB JSON 完整响应构造 | 20.04 ms | 7.44 ms |
+| 约 16 MB 调试 JSON 完整响应构造 | 80.85 ms | 30.45 ms |
+
+最近会话执行计划由全消息扫描及临时排序变成 latest_messages_time 索引遍历与消息主键查找；每组预热一次、测量 9 次。单条落库每组 300 条，优化后按生产账号生命周期持有连接池。另测 300 条历史消息一次同步事务约 21.36 ms；该批量值不等同于实时消息吞吐。状态快照每组预热后测 31 次。
+
+JSON 对比每组 11 次：旧路径为 Axum Json 序列化、收集、解析、补 requestId、再次序列化；新路径直接包含生产 api_json 模块，响应内容逐字节相同。输入克隆不计入计时，计入最终响应字节收集，不含网络。这组完整构造测试与前次只测额外解析/序列化的审计数字口径不同。以上均不是线上 P95 或网络时延承诺。
+
+原始记录：`artifacts/backend-performance/run-01/result.json`、`optimized-01/result.json`、`snapshot-01/snapshot.json`、`snapshot-optimized-01/snapshot.json`、`json-optimized-01/json.json`。隔离测量工具位于同目录的 Cargo.toml/src/main.rs；使用其独立 target 目录构建，运行时传入新的输出目录，避免混用旧样本。
+
+验证：runtime/server 完整回归 285 项通过、1 项原有真实探测跳过；最终取消/关闭逻辑调整后再次完整复跑，同样 285 项通过、1 项跳过；响应封装与 HTTP 鉴权/日志测试额外复测 4 项通过。应用工作区（core/runtime/server/client）所有 target 检查通过；最终 Release 构建和隔离浏览器冒烟通过（初始化、登录、配置保存、离线账号、全部页面、主题与桌面/手机布局）。全 workspace 检查被未改动的 tong-media-tool/silk-codec 构建环境阻断：本机未找到 libclang.dll；未修改媒体编解码依赖或工具链。
+
+本轮未把所有小型数据库查找与通知写入异步化，也未改 OneBot HTTP 上报顺序或推送背压策略。首次打开旧库仍有一次性索引回填开销。
+
+
+## 管理网页性能优化（2026-12-06）
+
+在现有 master 修改，保留用户已有 README 改动。工作台只订阅事件流连接状态，概览和日志按所需快照订阅；普通诊断事件不再复制 QQ 日志数组。账号和节点派生数据复用引用。调试活动继续保留跨标签记录，但隐藏或浏览器后台时不刷新列表；可见时按 100 ms 合批，超过 40 条使用虚拟列表。暂停仍关闭订阅，清空不会被尚未刷新的批次恢复，过期连接回调被忽略；展开状态、筛选和消息草稿保留。时间显示复用 Intl.DateTimeFormat，消息构建的联系人查询推迟到首次打开。
+
+登录、工作台和各功能页面按需加载，共享标签工具从页面模块移出；首次键盘导航等待目标标题挂载后转移焦点。构建最后一步生成 Brotli/gzip 文件，避免 Vite 改写依赖后压缩内容过期。内置服务提供内容协商、Vary、哈希资源 immutable 缓存、HTML 重新校验和缺失资源 404；API 仍为 no-store。
+
+验证结果：
+
+- `npm test --prefix web -- --reporter=dot`：12 个文件、120 项通过，包括新增的订阅隔离、后台缓冲、合批、暂停迟到回调、清空及草稿保留回归。
+- `npm run build --prefix web`：TypeScript 与生产构建通过；入口 JS 从 552.16 kB 降为 244.25 kB，各路由独立加载。构建生成的 54 个压缩副本解压后与原文件逐字节一致。
+- `cargo test --locked -p tong-server --quiet`：178 项通过、1 项既有真实探针忽略。包含编码选择、q=0 禁用压缩、缓存策略、缺失资源以及原管理/OneBot 回归。`cargo build --locked -p tong-server` 通过。
+- `web/tests/browser-smoke.cjs`：临时目录、真实本地 Rust 服务与签名 fixture 通过。实际 HTTP 验证 Brotli/gzip/identity、解压一致、304、HTML/API 缓存隔离及缺失 chunk；首次设置、登录退出、所有路由、主题和移动导航通过。
+- `browser-debug.cjs`、`browser-shell.cjs`、`browser-layout.cjs`：调试台交互、桌面/移动导航与首次懒加载键盘焦点、5 个视口的 58 项弹窗检查通过。
+- `browser-performance.cjs`：生产包、模拟 10 个账号及合成事件；活动缓冲 300 条时可见 DOM 约 17 行，隐藏页无活动行，展开后跨标签恢复、滚动到第 300 条和筛选均通过。
+- `git diff --check`、新增 Rust 模块 rustfmt、浏览器脚本语法检查通过。
+
+性能测量使用本机 Edge 158，无头模式、4 倍 CPU 降速；页面加载另限制 200,000 字节/秒及 150 ms 延迟，三次冷加载取中位数。所有 API 数据为本地合成数据，未接入真实 QQ。
+
+| 指标 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 概览首次数据出现 | 5.42 秒 | 2.49 秒 |
+| 首次内容绘制 FCP | 4.35 秒 | 1.08 秒 |
+| 概览加载的 JS/CSS 编码后大小 | 650,165 字节（无压缩） | 156,409 字节（Brotli） |
+| 活动页隐藏、持续活动更新：约 4 秒内主线程工作 | 4,101 ms | 171 ms |
+| 同场景长任务数量 | 21 | 0 |
+| 两路事件更新、活动页可见：长任务数量 | 10 | 0 |
+| 活动记录挂载行数 | 300 | 17 |
+
+这是不同运行时刻的实验样本，不是线上延迟或固定吞吐保证；事件定时器配置为 10 ms，受浏览器调度影响，各轮实际发出的事件数不同，原始记录保留 emitted 和时长。优化后高负载测试接收了更多事件，仍显著减少主线程工作。原始基线位于 `artifacts/perf-audit/result.json`，优化后交互记录为 `artifacts/web-performance/result.json`，最终压缩加载记录为 `artifacts/web-performance/compressed.json`。最后一轮只调整共享主题样式的加载归属，未改变已测量的事件处理逻辑。
+
+复跑：先构建前后端，设置 `PLAYWRIGHT_MODULE` 指向可用 Playwright，执行 `node web/tests/browser-performance.cjs` 与 `node web/tests/browser-performance.cjs --compressed`。本轮未提交、未部署或重启实际账号服务；需要同步发布新的后端和完整网页产物才能启用服务器压缩与缓存。
+
 ## Mac 真实端到端验收完成（2026-12-06）
 
 用户要求重新生成后，08:31:52 取得真实 QR，08:32:16.821 收到 QR_SCANNED；08:32:19.027 的 Mac `qr_poll / wtlogin.trans_emp / connection_generation=1` 确认回包触发 `MAC_QR_SPECIAL_LOGIN_UNSUPPORTED`。此错误唯一条件为 TLV 0x3f 非空、0x18 缺失；该次没有 A1 登录、注册或 D2 心跳，也没有创建恢复发送意图。旧二维码、原始 Unknown 发送结果和所有账号数据保留，proof 未持久化。

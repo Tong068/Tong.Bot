@@ -1,9 +1,12 @@
 mod admin;
+mod api_json;
+use api_json::ApiJson;
 mod debug;
 mod onebot;
 pub mod onebot_net;
 mod settings;
 mod sign_health;
+mod static_ui;
 /// Executable OneBot registry with the local implementation and evidence boundary.
 pub fn onebot_catalog() -> Value {
     onebot::catalog()
@@ -217,7 +220,7 @@ pub fn router(app: Arc<App>) -> Router {
     let ui_dir = app.config.ui_dir.clone();
     let api = Router::new()
         .merge(admin::routes())
-        .route("/healthz", get(|| async { Json(json!({"alive":true})) }))
+        .route("/healthz", get(|| async { ApiJson(json!({"alive":true})) }))
         .route("/readyz", get(ready))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1", any(admin_not_found))
@@ -236,17 +239,8 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), boundary))
         .layer(middleware::from_fn_with_state(app.clone(), admin::guard))
         .with_state(app.clone());
-    api.nest_service(
-        "/admin",
-        tower_http::services::ServeDir::new(&ui_dir)
-            .append_index_html_on_directories(true)
-            .fallback(tower_http::services::ServeFile::new(
-                ui_dir.join("index.html"),
-            )),
-    )
-    .fallback_service(tower_http::services::ServeFile::new(
-        ui_dir.join("index.html"),
-    ))
+    api.nest_service("/admin", static_ui::router(ui_dir.clone()))
+        .fallback_service(static_ui::router(ui_dir))
 }
 fn route_label(request: &Request) -> String {
     request
@@ -335,6 +329,11 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
         route.as_str(),
         "/admin/api/debug/call" | "/admin/api/debug/call-stream"
     );
+    let response_limit = if action {
+        96 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
     let mut response = match checked {
         Err(e) => e.into_response(),
         Ok(()) => match tokio::time::timeout(
@@ -343,7 +342,7 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
             } else {
                 20
             }),
-            next.run(request),
+            api_json::CONTEXT.scope((id.clone(), response_limit), next.run(request)),
         )
         .await
         {
@@ -357,7 +356,14 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
     } else {
         "HTTP_ERROR".to_string()
     };
-    if known_api && ((!is_stream && !raw_response) || !status.is_success()) {
+    if let Some(serialized) = response.extensions_mut().remove::<api_json::Serialized>() {
+        if !serialized.0.is_empty() {
+            code = serialized.0;
+        }
+        if code == "HTTP_RESPONSE_LIMIT" {
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    } else if known_api && ((!is_stream && !raw_response) || !status.is_success()) {
         let (parts, body) = response.into_parts();
         let data = to_bytes(
             body,
@@ -437,18 +443,18 @@ async fn ready(State(app): State<Arc<App>>) -> Response {
     match result {
         Ok(()) => (
             StatusCode::OK,
-            Json(json!({"ready":true,"code":"EXTERNAL_SIGN_API_READY","qqOnline":false})),
+            ApiJson(json!({"ready":true,"code":"EXTERNAL_SIGN_API_READY","qqOnline":false})),
         )
             .into_response(),
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ready":false,"code":e.code})),
+            ApiJson(json!({"ready":false,"code":e.code})),
         )
             .into_response(),
     }
 }
-async fn capabilities() -> Json<Value> {
-    Json(
+async fn capabilities() -> ApiJson<Value> {
+    ApiJson(
         json!({"backend":"native-rust","role":"protocol-client","profile":core::PROFILE,"profiles":[{"profile":core::profile::Profile::Linux,"version":"3.2.35-54395","implemented":true},{"profile":core::profile::Profile::Mac,"version":"7.0.3-54395","implemented":true,"realQqVerified":false}],
         "hostPlatform":std::env::consts::OS,"hostArchitecture":std::env::consts::ARCH,
         "signing":"external-api-only","coldSigning":false,"postLoginSigning":false,

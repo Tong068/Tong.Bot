@@ -9,6 +9,7 @@ import { fromOneBot, newSeg, toOneBot, messageBuilderSegmentKinds, validateSegs 
 import { createDebugClient, readFrames } from '../src/tong/lib/api';
 import { ParamField } from '../src/tong/components/debug/param-field';
 import { DeliveryNotice } from '../src/tong/components/debug/delivery-notice';
+import { LiveActivity } from '../src/tong/components/debug/live-activity';
 import { Picker } from '../src/tong/components/ui/picker';
 import type { DebugStreamMessage } from '../src/tong/types';
 import type { ActionDescriptor, InstanceStatus } from '../src/types';
@@ -17,7 +18,6 @@ const mock = vi.hoisted(() => ({ invoke: vi.fn(), upload: vi.fn(), invokeStream:
 const client = vi.hoisted(() => ({ debug: mock }));
 vi.mock('../src/tong/lib/api', async original => ({ ...await original<typeof import('../src/tong/lib/api')>(), useApi: () => client }));
 const instance = { id: 'one', displayName: '测试账号', uin: 123456, online: true } as InstanceStatus;
-const live = { epoch: 0, events: [], logs: [], status: 'live' as const, gap: '', droppedEvents: 0, droppedLogs: 0, serverDropped: 0, error: '', reloadLogs: vi.fn() };
 const descriptor: ActionDescriptor = {
   action: 'send_private_msg', description: '发送私聊消息', readOnly: false, category: '消息',
   parameters: { user_id: { type: 'int64', required: true, description: '接收方 QQ 号' }, message: { type: 'message', required: true, description: '文本或消息段数组' } },
@@ -37,6 +37,56 @@ async function choose(user: ReturnType<typeof userEvent.setup>, action = descrip
   await user.click(screen.getByRole('button', { name: '试一下' }));
 }
 describe('Tong workbench', () => {
+  it('buffers hidden activity without mounting rows, batches visible updates and discards stale callbacks after pause', async () => {
+    let incoming!: (message: DebugStreamMessage) => void; const stop = vi.fn();
+    mock.stream.mockImplementation((next, status) => { incoming = next; status('open'); return stop; });
+    const message = (action: string): DebugStreamMessage => ({ kind: 'action', uin: '123456', action, params: {}, response: { status: 'ok' }, ms: 1 });
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const view = render(<LiveActivity active={false} />);
+    try {
+      act(() => incoming(message('hidden_action')));
+      await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+      expect(view.container).toBeEmptyDOMElement();
+      view.rerender(<LiveActivity active />);
+      expect(screen.getByRole('button', { name: /hidden_action/ })).toBeInTheDocument();
+      act(() => { incoming(message('batch_one')); incoming(message('batch_two')); });
+      expect(screen.queryByRole('button', { name: /batch_one/ })).not.toBeInTheDocument();
+      await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+      expect(screen.getByRole('button', { name: /batch_two/ })).toBeInTheDocument();
+      visibility.mockReturnValue('hidden');
+      act(() => document.dispatchEvent(new Event('visibilitychange')));
+      act(() => incoming(message('background_action')));
+      await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+      expect(screen.queryByRole('button', { name: /background_action/ })).not.toBeInTheDocument();
+      visibility.mockReturnValue('visible');
+      act(() => document.dispatchEvent(new Event('visibilitychange')));
+      expect(screen.getByRole('button', { name: /background_action/ })).toBeInTheDocument();
+      act(() => incoming(message('pending_clear')));
+      fireEvent.click(screen.getByRole('button', { name: '清空' }));
+      await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+      expect(screen.queryByRole('button', { name: /pending_clear/ })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '暂停' }));
+      act(() => incoming(message('stale_action')));
+      await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+      expect(screen.queryByRole('button', { name: /stale_action/ })).not.toBeInTheDocument();
+      expect(stop).toHaveBeenCalledOnce();
+    } finally { view.unmount(); }
+  });
+
+  it('loads composer contacts only on first visit and preserves its draft on subsequent visits', async () => {
+    const user = userEvent.setup(); render(<Debug instances={[instance]} />);
+    await screen.findByRole('button', { name: '选择 action' });
+    expect(mock.invoke).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('tab', { name: '消息构建' }));
+    await waitFor(() => expect(mock.invoke).toHaveBeenCalledWith('one', 'get_group_list', expect.anything()));
+    await user.click(screen.getByRole('button', { name: '添加段' }));
+    await user.click(screen.getByRole('button', { name: '文本' }));
+    await user.type(screen.getByPlaceholderText('文本内容'), '保留草稿');
+    await user.click(screen.getByRole('tab', { name: '测试台' }));
+    await user.click(screen.getByRole('tab', { name: '消息构建' }));
+    expect(screen.getByPlaceholderText('文本内容')).toHaveValue('保留草稿');
+  });
+
   it('reopens a picker on the first deliberate click after selecting an option', async () => {
     const user = userEvent.setup(); const onChange = vi.fn();
     render(<Picker ariaLabel="选择项目" value="" onChange={onChange} options={[{ value: 'item', label: '条目' }]} />);
@@ -47,7 +97,7 @@ describe('Tong workbench', () => {
     expect(screen.getByPlaceholderText('搜索名称 / 号码…')).toBeVisible();
   });
   it('shows documentation, form fields and examples without invoking, and preserves drafts across tabs', async () => {
-    const user = userEvent.setup(); render(<Debug instances={[instance]} live={live} />);
+    const user = userEvent.setup(); render(<Debug instances={[instance]} />);
     await choose(user);
     expect(screen.getByRole('tab', { name: '测试台' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText('接收方 QQ 号')).toBeVisible(); expect(screen.getByText('文本或消息段数组')).toBeVisible();
@@ -66,7 +116,7 @@ describe('Tong workbench', () => {
   it('requires confirmation for destructive actions and never retries unknown delivery', async () => {
     const user = userEvent.setup(); vi.mocked(api.catalog).mockResolvedValue([{ ...descriptor, action: 'delete_msg', parameters: {}, example: { params: {} } }]);
     mock.invoke.mockResolvedValue({ status: 'failed', retcode: 100, delivery: 'unknown' });
-    render(<Debug instances={[instance]} live={live} />); await choose(user, 'delete_msg');
+    render(<Debug instances={[instance]} />); await choose(user, 'delete_msg');
     await user.click(screen.getByRole('button', { name: '执行' }));
     expect(mock.invoke.mock.calls.some(([, action]) => action === 'delete_msg')).toBe(false);
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认执行' }));
@@ -74,7 +124,7 @@ describe('Tong workbench', () => {
     expect(mock.invoke.mock.calls.filter(([, action]) => action === 'delete_msg')).toHaveLength(1);
   });
   it('keeps the upstream message segment choices, supports ordering and never sends on edit', async () => {
-    const user = userEvent.setup(); render(<Debug instances={[instance]} live={live} />);
+    const user = userEvent.setup(); render(<Debug instances={[instance]} />);
     await user.click(screen.getByRole('tab', { name: '消息构建' }));
     await user.click(screen.getByRole('button', { name: '添加段' }));
     await user.click(screen.getByRole('button', { name: '文本' }));
@@ -91,13 +141,13 @@ describe('Tong workbench', () => {
   it('uses real event/action payloads, pauses subscriptions, clears locally and preserves filters', async () => {
     const user = userEvent.setup(); const stop = vi.fn(); let incoming!: (message: DebugStreamMessage) => void;
     mock.stream.mockImplementation((next, status) => { incoming = next; status('open'); return stop; });
-    render(<Debug instances={[instance]} live={live} />);
+    render(<Debug instances={[instance]} />);
     await act(async () => incoming({ kind: 'event', uin: '123456', event: { post_type: 'message', message_type: 'group', raw_message: '测试事件' } }));
     await user.click(screen.getByRole('tab', { name: '实时活动' }));
     await user.click(screen.getByRole('button', { name: /message.group/ })); expect(screen.getByText(/测试事件/)).toBeVisible();
     await act(async () => incoming({ kind: 'action', uin: '123456', action: 'get_status', params: {}, response: { status: 'ok' }, ms: 18 }));
     await user.click(screen.getByRole('radio', { name: '调用' }));
-    expect(screen.queryByRole('button', { name: /message.group/ })).not.toBeInTheDocument(); expect(screen.getByRole('button', { name: /get_status/ })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /message.group/ })).not.toBeInTheDocument(); expect(await screen.findByRole('button', { name: /get_status/ })).toBeVisible();
     await user.click(screen.getByRole('button', { name: '暂停' })); expect(stop).toHaveBeenCalledOnce();
     await user.click(screen.getByRole('button', { name: '清空' })); expect(screen.queryByRole('button', { name: /get_status/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '继续' })); expect(mock.stream).toHaveBeenCalledTimes(2);
@@ -139,7 +189,7 @@ describe('Tong workbench', () => {
   it('clears the message target when changing accounts', async () => {
     const user = userEvent.setup();
     mock.invoke.mockResolvedValue({ status: 'ok', data: [{ group_id: '987654', group_name: '原账号的群' }] });
-    render(<Debug instances={[{ ...instance, id: 'switch-one' }, { ...instance, id: 'switch-two', displayName: '另一个账号' }]} live={live} />);
+    render(<Debug instances={[{ ...instance, id: 'switch-one' }, { ...instance, id: 'switch-two', displayName: '另一个账号' }]} />);
     await user.click(screen.getByRole('tab', { name: '消息构建' }));
     await user.click(screen.getByRole('button', { name: '选择群' }));
     await user.click(await screen.findByRole('option', { name: /原账号的群/ }));

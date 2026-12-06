@@ -50,14 +50,21 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             }
             if local_only {
                 return Ok(response(
-                    messages::recent_local(&root, count).map_err(from_error)?,
+                    messages::run(root.clone(), move |root| {
+                        messages::recent_local(root, count)
+                    })
+                    .await
+                    .map_err(from_error)?,
                     "owner_local_index",
                     None,
                     None,
                 ));
             }
-            let (previous, unsupported, skipped) =
-                messages::recent_with_details(&root, count).map_err(from_error)?;
+            let (previous, unsupported, skipped) = messages::run(root.clone(), move |root| {
+                messages::recent_with_details(root, count)
+            })
+            .await
+            .map_err(from_error)?;
             recent_snapshot(
                 response(
                     previous,
@@ -74,7 +81,11 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
                         .await
                         .map_err(request_error)?;
                     let (contacts, unsupported, skipped) =
-                        messages::recent_with_details(&root, count).map_err(from_error)?;
+                        messages::run(root.clone(), move |root| {
+                            messages::recent_with_details(root, count)
+                        })
+                        .await
+                        .map_err(from_error)?;
                     Ok(response(
                         contacts,
                         "server_first_view_and_local_index",
@@ -86,11 +97,11 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             .await
         }
         "request_decrypt_key" => {
+            use tokio::io::AsyncReadExt;
             use tong_runtime::core::{
                 codec::bytes as b,
                 message_actions::{nested, text},
             };
-            use tokio::io::AsyncReadExt;
             let source = operations::string(p, "db_path", None)?;
             let path = tokio::fs::canonicalize(source)
                 .await

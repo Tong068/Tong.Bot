@@ -149,6 +149,25 @@ fn mac_sso_carries_version_and_own_signature_without_linux_reserve() {
     assert!(tong_core::profile::mac_signature::validate(&[0; 28], 28).is_err());
 }
 #[test]
+fn mac_registration_missing_result_is_not_an_explicit_rejection() {
+    for body in [
+        vec![],
+        codec::bytes(7, []),
+        codec::bytes(7, codec::bytes(2, [])),
+    ] {
+        assert_eq!(
+            sso::mac::registration_response(&body).unwrap_err().code,
+            "REGISTER_RESPONSE_EMPTY"
+        );
+    }
+    assert_eq!(
+        sso::mac::registration_response(&codec::bytes(7, codec::bytes(2, "rejected")))
+            .unwrap_err()
+            .code,
+        "REGISTER_REJECTED"
+    );
+}
+#[test]
 fn mac_registration_heartbeat_and_business_platform_are_explicit() {
     let body = sso::mac::registration("0123456789abcdef0123456789abcdef", "Macmini8_1", 7).unwrap();
     let f = codec::decode(&body, 128).unwrap();

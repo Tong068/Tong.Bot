@@ -1,10 +1,10 @@
 use serde_json::{Value, json};
-use tong_server::{Config, open_client, router};
 use std::{
     io::Write,
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tong_server::{Config, open_client, router};
 
 #[derive(Clone)]
 struct Capture(Arc<Mutex<Vec<u8>>>);

@@ -49,6 +49,8 @@ pub struct State {
     used: HashSet<(u64, u32)>,
     pending: Option<(String, String, u32)>,
     pub token: bool,
+    /// Model the service restoring an authenticated token for this identity.
+    pub cached_uin: Option<String>,
     pub security: usize,
     pub reports: usize,
     pub closed: bool,
@@ -130,12 +132,12 @@ impl State {
                     if self.identity != identity {
                         self.generation += 1;
                         self.identity = identity.into();
-                        self.token = false;
-                        self.security = 2;
+                        self.token = self.cached_uin.as_deref() == Some(identity);
+                        self.security = if self.token { 0 } else { 2 };
                         self.pending = None;
                     }
                     if !self.initialized {
-                        self.security = 2;
+                        self.security = if self.token { 0 } else { 2 };
                         self.initialized = true;
                     }
                     json!({"updated":true,"generation":self.generation})

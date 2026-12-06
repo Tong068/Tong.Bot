@@ -120,7 +120,11 @@ async fn both_window_types_preserve_real_index_ids_order_direction_and_endpoints
                     let (a, z) = q.range.unwrap();
                     std::future::ready(decode_window(kind, q, &(a..=z).collect::<Vec<_>>()))
                 },
-                |m| messages::history_message(&root, "123", m).map_err(from_error),
+                |m| {
+                    std::future::ready(
+                        messages::history_message(&root, "123", &m).map_err(from_error),
+                    )
+                },
             )
             .await
             .unwrap();
@@ -152,7 +156,7 @@ async fn both_window_types_preserve_real_index_ids_order_direction_and_endpoints
                 start(kind, 3, true),
                 5,
                 |q| std::future::ready(decode_window(kind, q, &[1, 3])),
-                project,
+                |m| std::future::ready(project(&m)),
             )
             .await
             .unwrap();
@@ -165,7 +169,7 @@ async fn both_window_types_preserve_real_index_ids_order_direction_and_endpoints
         start("group", 0, true),
         20,
         |_| async { panic!("empty group has no history window") },
-        project,
+        |m| std::future::ready(project(&m)),
     )
     .await
     .unwrap();
@@ -186,7 +190,7 @@ async fn empty_windows_exhaust_budget_with_a_usable_continuation() {
                 calls.set(calls.get() + 1);
                 std::future::ready(decode_window(kind, q, &[]))
             },
-            project,
+            |m| std::future::ready(project(&m)),
         )
         .await
         .unwrap();
@@ -203,7 +207,7 @@ async fn empty_windows_exhaust_budget_with_a_usable_continuation() {
                 assert_eq!(q.range, Some((475, 476)));
                 std::future::ready(decode_window(kind, q, &[475, 476]))
             },
-            project,
+            |m| std::future::ready(project(&m)),
         )
         .await
         .unwrap();
@@ -232,7 +236,7 @@ async fn roam_empty_and_overlapping_pages_can_advance_within_one_timestamp() {
                 _ => decode_roam(&[8], (0, 0), 1),
             })
         },
-        project,
+        |m| std::future::ready(project(&m)),
     )
     .await
     .unwrap();
@@ -274,7 +278,7 @@ async fn roam_cycles_and_changed_message_identities_fail_before_indexing_the_bad
                 },
                 |m| {
                     indexed.set(indexed.get() + 1);
-                    project(m)
+                    std::future::ready(project(&m))
                 },
             ),
         )
@@ -325,7 +329,11 @@ async fn second_window_failure_or_cancellation_keeps_stable_ids_and_resumes() {
                         }
                         Err(failed(100, "SYNTHETIC_HISTORY_REJECTED"))
                     },
-                    |m| messages::history_message(&root, "123", m).map_err(from_error),
+                    |m| {
+                        std::future::ready(
+                            messages::history_message(&root, "123", &m).map_err(from_error),
+                        )
+                    },
                 ),
             )
             .await
@@ -348,7 +356,11 @@ async fn second_window_failure_or_cancellation_keeps_stable_ids_and_resumes() {
                 c,
                 33,
                 |q| std::future::ready(decode_window(kind, q, &[1, 10])),
-                |m| messages::history_message(&root, "123", m).map_err(from_error),
+                |m| {
+                    std::future::ready(
+                        messages::history_message(&root, "123", &m).map_err(from_error),
+                    )
+                },
             )
             .await
             .unwrap();

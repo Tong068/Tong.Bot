@@ -525,16 +525,18 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool) {
     );
     signer.as_mut().unwrap().close().await;
     assert!(f.state.lock().unwrap().closed);
-    let state = f.state.lock().unwrap();
-    let reports: Vec<_> = state
-        .calls
-        .iter()
-        .filter(|(_, v, _)| v["op"] == "report_complete")
-        .collect();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].1["outcome"]["response"], "040506");
-    assert_eq!(reports[0].1["outcome"]["kind"], "response");
-    drop(state);
+    {
+        let state = f.state.lock().unwrap();
+        let reports: Vec<_> = state
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["op"] == "report_complete")
+            .collect();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].1["outcome"]["response"], "040506");
+        assert_eq!(reports[0].1["outcome"]["kind"], "response");
+        drop(state);
+    }
     let commands = peer.await.unwrap();
     assert_eq!(
         commands
@@ -770,9 +772,41 @@ async fn easy_driver_case(device_case: u8) {
                     core::security::encrypt(&[9; 32], &[2; 12], &plain).unwrap(),
                 )
             };
-            peer.write_all(&response(seq, &command, fixture::UIN, reply))
-                .await
+            let mut wire = response(seq, &command, fixture::UIN, reply);
+            let successful_login = device_case == 0 && command == core::login::easy::EASY_LOGIN
+                || command == core::login::easy::UNUSUAL_LOGIN;
+            if successful_login {
+                // The first D2 push may be in the same TCP read as EasyLogin.
+                let head = [
+                    999u32.to_be_bytes().to_vec(),
+                    vec![0; 4],
+                    sized32([]),
+                    sized32(sso::sync::PUSH),
+                    sized32([]),
+                    vec![0; 4],
+                    sized32([]),
+                ]
+                .concat();
+                let encrypted = crypto::tea_encrypt(
+                    &[sized32(head), sized32(b"new-key-push")].concat(),
+                    &[5; 16],
+                )
                 .unwrap();
+                wire.extend(sized32(
+                    [
+                        12u32.to_be_bytes().to_vec(),
+                        vec![1, 0],
+                        sized32(fixture::UIN.to_string()),
+                        encrypted,
+                    ]
+                    .concat(),
+                ));
+            }
+            peer.write_all(&wire).await.unwrap();
+            if successful_login {
+                // Only explicit close ends the test socket, not the login reply.
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
             if (device_case == 0 || device_case == 5) && command == core::login::easy::EASY_LOGIN
                 || command == core::login::easy::UNUSUAL_LOGIN
                 || (2..=4).contains(&device_case)
@@ -804,6 +838,7 @@ async fn easy_driver_case(device_case: u8) {
                 status: Arc::new(Mutex::new(crate::account::Status::default())),
             }),
             || login::derive_keys(&[1; 24]),
+            7,
         ),
     )
     .await
@@ -831,7 +866,9 @@ async fn easy_driver_case(device_case: u8) {
         );
         return;
     }
-    let (session, mut signer) = result.unwrap();
+    let (session, mut signer, ready) = result.unwrap();
+    assert_eq!(ready.conn.generation(), 7);
+    assert!(!ready.conn.cancelled().is_cancelled());
     assert_eq!(session.d2, hex::encode("new-D2"));
     assert_eq!(session.ticket_tlvs["262"], hex::encode("new-A1"));
     assert_eq!(session.profile, fixture::PROFILE);
@@ -842,7 +879,24 @@ async fn easy_driver_case(device_case: u8) {
             .d2,
         session.d2
     );
+    ready.conn.resume_after_reply();
+    let push = tokio::time::timeout(Duration::from_secs(1), ready.conn.next_push())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(push.body, b"new-key-push");
+    assert_eq!(push.uin, fixture::UIN.to_string());
+    assert_eq!(push.encryption, 1);
+    assert!(
+        !f.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(_, input, _)| input["op"] == "connection_reset")
+    );
     signer.as_mut().unwrap().close().await;
+    ready.conn.close().await;
     let commands = peer.await.unwrap();
     assert_eq!(
         commands
