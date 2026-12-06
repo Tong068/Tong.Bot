@@ -18,6 +18,9 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+#[cfg(test)]
+#[path = "account/mac_tests.rs"]
+mod mac_tests;
 mod recent;
 #[cfg(test)]
 use crate::core as test_core;
@@ -69,10 +72,11 @@ impl Session {
         check(
             s.schema == 1
                 && s.format == "Tong/session/v1"
-                && s.profile == core::PROFILE
+                && core::profile::Profile::parse(&s.profile).is_ok()
                 && s.phase == "tickets-issued"
                 && core::signing::valid_device(&s.device_id)
-                && s.sso_app_id > 0
+                && core::profile::Profile::parse(&s.profile)
+                    .is_ok_and(|p| s.sso_app_id == p.sub_app_id())
                 && !s.authenticated
                 && !s.registered,
             "SESSION_STATE_FORMAT",
@@ -178,6 +182,7 @@ pub struct Status {
     pub code: String,
     pub generation: u64,
     pub registered: bool,
+    pub token_ready: bool,
     pub heartbeat_count: u64,
     pub transport_heartbeat_count: u64,
     pub heartbeat_interval_seconds: u64,
@@ -199,6 +204,7 @@ impl Default for Status {
             code: "ACCOUNT_STOPPED".into(),
             generation: 0,
             registered: false,
+            token_ready: false,
             heartbeat_count: 0,
             transport_heartbeat_count: 0,
             heartbeat_interval_seconds: 120,
@@ -217,6 +223,7 @@ impl Status {
     }
 }
 pub struct Account {
+    profile: core::profile::Profile,
     owner_pushes: tokio::sync::broadcast::Sender<(u64, OwnerPush)>,
     traffic: std::sync::Mutex<Option<Arc<crate::transport::Traffic>>>,
     created: Instant,
@@ -258,6 +265,7 @@ impl Account {
     }
     pub fn new(root: PathBuf, events: Events, log_messages: bool) -> Arc<Self> {
         Arc::new(Self {
+            profile: core::profile::Profile::Linux,
             owner_pushes: tokio::sync::broadcast::channel(128).0,
             traffic: Default::default(),
             created: Instant::now(),
@@ -312,6 +320,10 @@ impl Account {
         value.endpoint = Some(endpoint.with_events(value.events.clone()));
         account
     }
+    pub fn for_profile(mut account: Arc<Self>, profile: core::profile::Profile) -> Arc<Self> {
+        Arc::get_mut(&mut account).expect("new account").profile = profile;
+        account
+    }
     pub fn uptime(&self) -> u64 {
         self.created.elapsed().as_secs()
     }
@@ -321,17 +333,20 @@ impl Account {
         })?;
         let session = Session::parse(&raw)?;
         check(
-            self.expected_uin
-                .read()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|uin| *uin == session.uin),
+            session.profile == self.profile.id()
+                && self
+                    .expected_uin
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|uin| *uin == session.uin),
             "SESSION_OWNER_MISMATCH",
         )?;
         session.uid()
     }
     pub async fn status(&self) -> Status {
         let mut s = self.status.lock().await.clone();
+        s.token_ready &= s.running && s.registered;
         let now = core::clock_micros().unwrap_or(0) / 1000;
         s.online = s.running
             && s.registered
@@ -356,7 +371,7 @@ impl Account {
         );
     }
     pub async fn start(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(false, false).await
+        self.start_mode(false, false, false).await
     }
     pub async fn send(
         &self,
@@ -502,11 +517,20 @@ impl Account {
         })?
     }
     pub async fn start_qr(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(true, false).await
+        self.start_mode(true, false, false).await
     }
     /// Explicitly renew tickets for this owner; old state remains until A1 succeeds.
     pub async fn renew_qr(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(true, true).await
+        self.start_mode(true, true, false).await
+    }
+    /// Explicit same-attempt Mac EasyLogin device confirmation. Never falls
+    /// back to fresh QR/A1 login or discards the saved owner.
+    pub async fn confirm_device(self: &Arc<Self>) -> Result<()> {
+        check(
+            self.profile == core::profile::Profile::Mac,
+            "LOGIN_PROFILE_UNSUPPORTED",
+        )?;
+        self.start_mode(false, false, true).await
     }
     pub async fn qr(&self) -> Result<crate::login::QrImage> {
         self.qr
@@ -519,7 +543,12 @@ impl Account {
                 code: "QR_UNAVAILABLE",
             })
     }
-    async fn start_mode(self: &Arc<Self>, allow_qr: bool, renew: bool) -> Result<()> {
+    async fn start_mode(
+        self: &Arc<Self>,
+        allow_qr: bool,
+        renew: bool,
+        confirm_device: bool,
+    ) -> Result<()> {
         let mut task = self.task.lock().await;
         check(
             task.as_ref().is_none_or(|t| t.is_finished()),
@@ -536,6 +565,10 @@ impl Account {
         }
         let session = saved.as_ref().map(|b| Session::parse(b)).transpose()?;
         let device = crate::device::Device::load(&store)?;
+        check(
+            device.profile == self.profile.id(),
+            "DEVICE_PROFILE_MISMATCH",
+        )?;
         if let Some(s) = &session {
             check(
                 self.expected_uin
@@ -543,6 +576,7 @@ impl Account {
                     .unwrap()
                     .as_ref()
                     .is_none_or(|uin| *uin == s.uin)
+                    && s.profile == device.profile
                     && s.device_id == device.device_id
                     && s.device_name == device.device_name,
                 "SESSION_BINDING_MISMATCH",
@@ -581,8 +615,28 @@ impl Account {
             let result = async {
                 let (session, signer) = match session.filter(|_| !renew) {
                     Some(s) => {
-                        crate::login::resume(&store, this.endpoint.as_ref().unwrap(), s, &cancel)
+                        if confirm_device {
+                            crate::login::resume_device(
+                                &store,
+                                this.endpoint.as_ref().unwrap(),
+                                s,
+                                &cancel,
+                                crate::login::DeviceUi {
+                                    qr: this.qr.clone(),
+                                    events: this.events.clone(),
+                                    status: this.status.clone(),
+                                },
+                            )
                             .await?
+                        } else {
+                            crate::login::resume(
+                                &store,
+                                this.endpoint.as_ref().unwrap(),
+                                s,
+                                &cancel,
+                            )
+                            .await?
+                        }
                     }
                     None => {
                         this.state("fetching-qr", "QR_FETCH_STARTED").await;
@@ -613,6 +667,7 @@ impl Account {
                 let mut s = this.status.lock().await;
                 s.running = false;
                 s.online = false;
+                s.token_ready = false;
                 s.registered = false;
             }
             this.state(
@@ -703,6 +758,7 @@ impl Account {
             {
                 let mut s = self.status.lock().await;
                 s.online = false;
+                s.token_ready = false;
                 s.registered = false;
                 s.verified_at = None;
             }
@@ -755,9 +811,9 @@ impl Account {
         let (send_tx, mut sends) = tokio::sync::mpsc::channel(1);
         *self.sender.lock().await = Some(send_tx);
         let started = core::clock_micros().map_err(convert)? / 1_000_000;
-        let metadata = Arc::new(std::sync::Mutex::new(crate::business::Metadata::new(
-            s.signing_mode.unwrap(),
-        )));
+        let metadata = Arc::new(std::sync::Mutex::new(
+            crate::business::Metadata::new_profile(s.signing_mode.unwrap(), self.profile),
+        ));
         if let Some(signer) = initial_signer.as_mut() {
             signer.connected(&conn).await.map_err(convert)?;
         }
@@ -794,14 +850,18 @@ impl Account {
         *self.roster_queries.lock().await = Some(roster_tx);
         let (packet_tx, packet_rx) = tokio::sync::mpsc::channel(16);
         *self.packets.lock().await = Some(packet_tx);
-        let result=async {let seq=conn.sequence()?;let wire=sso::alive(seq,&s.device_id,started,None).map_err(convert)?;
-            let r=conn.exchange(seq,sso::ALIVE,wire,Duration::from_secs(3),cancel).await?;sso::check_alive(&r).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;
+        let result=async {let seq=conn.sequence()?;let wire=if self.profile==core::profile::Profile::Mac {sso::alive_mac(seq,&s.device_id,started,None,s.uin.parse().unwrap())} else {sso::alive_for(self.profile,seq,&s.device_id,started,None)}.map_err(convert)?;
+            let r=conn.exchange(seq,sso::ALIVE,wire,Duration::from_secs(3),cancel).await?;(if self.profile==core::profile::Profile::Mac {sso::check_alive_mac(&r,s.uin.parse().unwrap())} else {sso::check_alive(&r)}).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;
             self.state("registering","REGISTER_STARTED").await;
-            let registration=registration(s,store).map_err(convert)?;
+            let mac=s.profile==core::profile::Profile::Mac.id();
+            if mac {let mut owner=signer.lock().await;let owner=owner.as_mut().ok_or(Error{code:"TONG_SIGN_FRESH_QR_REQUIRED"}).map_err(convert)?;crate::login::ensure_mac_security(core::profile::Profile::Mac,&conn,owner,&s.device_id,started,family,cancel).await.map_err(convert)?;}
+            let registration=if mac {sso::mac::registration(&s.device_id,&s.device_name,1).map_err(convert)?} else {registration(s,store).map_err(convert)?};
+            let register_command=if mac {sso::sync::REQUEST} else {sso::REGISTER};
             let (session_id,mode)=metadata.lock().unwrap().snapshot();
-            let r=exchange(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::REGISTER,&registration,cancel).await?;
+            let r=exchange(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,register_command,&registration,cancel).await?;
             sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
-            let interval=sso::registration_interval(&r.body).map_err(|e|RequestError{code:e.code,delivery:if e.code=="REGISTER_REJECTED"{Delivery::ServerRejected}else{Delivery::Unknown}})?;self.status.lock().await.heartbeat_interval_seconds=interval;
+            let interval=(if mac {sso::mac::registration_response(&r.body).map(|_|120)} else {sso::registration_interval(&r.body)}).map_err(|e|RequestError{code:e.code,delivery:if e.code=="REGISTER_REJECTED"{Delivery::ServerRejected}else{Delivery::Unknown}})?;self.status.lock().await.heartbeat_interval_seconds=interval;
+            let token_ready=signer.lock().await.as_ref().is_some_and(|o|o.token_ready());self.status.lock().await.token_ready=token_ready;
             self.status.lock().await.registered=true;self.state("registered-awaiting-heartbeat","REGISTER_OK").await;
             let mut next_d2=Instant::now();let mut trigger=started;let mut tick=tokio::time::interval(Duration::from_secs(5));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_metrics = None;
@@ -812,9 +872,17 @@ impl Account {
             tokio::pin!(roster);
             let packets = crate::business::serve(channel(), packet_rx);
             tokio::pin!(packets);
-            loop {if Instant::now()>=next_d2 {
+            loop {
+                // work/packets/roster are polled by this loop and may hold the
+                // signer while awaiting HTTP or a security response. Awaiting
+                // that lock here would stop polling its owner after a push or
+                // timer wins select, permanently stalling sends and heartbeats.
+                // Readiness is a UI snapshot, never the authorization check.
+                let token_ready=signer.try_lock().ok().map(|o|o.as_ref().is_some_and(|o|o.token_ready()));
+                if let Some(token_ready)=token_ready {self.status.lock().await.token_ready=token_ready;}
+                if Instant::now()>=next_d2 {
                 let (session_id,mode)=metadata.lock().unwrap().snapshot();
-            let r=exchange(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&sso::heartbeat(trigger),cancel).await?;
+            let r=exchange(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&if mac {sso::mac::heartbeat()} else {sso::heartbeat(trigger)},cancel).await?;
                 sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
                 let interval=sso::heartbeat_interval(&r.body,3).map_err(convert)?;let now=core::clock_micros().map_err(convert)?/1000;
                 {let mut st=self.status.lock().await;st.heartbeat_count+=1;st.heartbeat_interval_seconds=interval;st.verified_at=Some(now);st.online=true;}
@@ -834,8 +902,8 @@ impl Account {
                     if job.cancel.is_cancelled(){let _=job.reply.send(Err(RequestError{code:"ABORTED",delivery:Delivery::NotSent}));continue}
                     work=Some(Box::pin(crate::business::work(channel(),Some(job))));
                 },
-                _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){let seq=conn.sequence()?;let r=conn.exchange(seq,sso::ALIVE,sso::alive(seq,&s.device_id,started,Some(&uid)).map_err(convert)?,Duration::from_secs(3),cancel).await?;
-                    sso::check_alive(&r).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
+                _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){let seq=conn.sequence()?;let r=conn.exchange(seq,sso::ALIVE,if self.profile==core::profile::Profile::Mac {sso::alive_mac(seq,&s.device_id,started,Some(&uid),s.uin.parse().unwrap())} else {sso::alive_for(self.profile,seq,&s.device_id,started,Some(&uid))}.map_err(convert)?,Duration::from_secs(3),cancel).await?;
+                    (if self.profile==core::profile::Profile::Mac {sso::check_alive_mac(&r,s.uin.parse().unwrap())} else {sso::check_alive(&r)}).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
                     let status = self.status().await;
                     let metrics = (status.transport_heartbeat_count, status.received_messages, status.online);
                     if last_metrics != Some(metrics) {
@@ -942,7 +1010,14 @@ async fn exchange(
         code: e.code,
         delivery: Delivery::NotSent,
     };
-    let reserve = sso::reserve(&s.device_id, started, Some(uid), true).map_err(convert)?;
+    let reserve = sso::reserve_for(
+        core::profile::Profile::parse(&s.profile).map_err(convert)?,
+        &s.device_id,
+        started,
+        Some(uid),
+        true,
+    )
+    .map_err(convert)?;
     let frame = sso::encode_authenticated(
         &sso::Request {
             command,
@@ -980,21 +1055,23 @@ async fn exchange(
 fn registration(s: &Session, store: &Store) -> Result<Vec<u8>> {
     let device = crate::device::Device::load(store)?;
     check(
-        device.device_id == s.device_id && device.device_name == s.device_name,
+        device.profile == s.profile
+            && device.device_id == s.device_id
+            && device.device_name == s.device_name,
         "SESSION_BINDING_MISMATCH",
     )?;
     let os = device.os_version;
     Ok([
         codec::bytes(1, &s.device_id),
         codec::uint(2, 0),
-        codec::bytes(3, "3.2.35-54395"),
+        codec::bytes(3, core::profile::Profile::parse(&s.profile)?.version()),
         codec::uint(4, 0),
         codec::uint(5, 2052),
         codec::bytes(
             6,
             [
                 codec::bytes(1, &s.device_name),
-                codec::bytes(2, "Linux"),
+                codec::bytes(2, core::profile::Profile::parse(&s.profile)?.os()),
                 codec::bytes(3, os.trim()),
                 codec::bytes(4, []),
                 codec::bytes(5, []),
@@ -1067,7 +1144,8 @@ mod session_tests {
             if cancelled {
                 cancel.cancel();
             }
-            let mut session = Session::parse(&serde_json::to_vec(&session_fixture()).unwrap()).unwrap();
+            let mut session =
+                Session::parse(&serde_json::to_vec(&session_fixture()).unwrap()).unwrap();
             session.device_id = device.device_id.clone();
             let result = account.run(session, &store, &cancel, Some(signer)).await;
             if cancelled {

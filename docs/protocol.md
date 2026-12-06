@@ -1,6 +1,6 @@
 # Tong.Bot 协议运行时
 
-Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 为 `linux-x64-3.2.35-54395`；生产部署目标是 Linux x64，宿主系统与 QQ profile 是不同概念。
+Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 为 `linux-x64-3.2.35-54395` 与 `macos-x64-7.0.3-54395`。`core::profile::Profile` 定义固定身份，每个账号记录及运行实例持有自己的 profile；宿主系统是独立维度。Mac 的完整调用顺序、验证范围和明确限制见 [Mac 协议支持](mac-protocol.md)。
 
 ## 模块职责
 
@@ -18,7 +18,7 @@ Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 
 
 内置签名服务、签名算法、签名状态机、平台采集器及本地 O3 正文生成器已经删除。`core/signing.rs` 仅保留外部响应 DTO 和设备格式校验；TEA、AES-GCM、ECDH 用于 QQ 登录/封包，仍由客户端持有。
 
-启动不需要签名环境变量；通过网页配置 Tong.sign 地址和密钥，并持久化到私有目录。仅支持 Tong.sign 的 `/api/tong/v1` 生命周期及 `/api/sign/request`，旧 `/v1` 签名适配已删除，不再提供协议选择。本地不生成 token 或监听签名端口，外部 API 错误不会触发本地回退。主服务 `/v1/contexts*` 及 `/api/sign/*` 返回 404。
+启动不需要签名环境变量；通过网页配置 Tong.sign 地址和密钥，并持久化到私有目录。仅支持 Tong.sign 的 Linux `/api/tong/v1`、Mac `/api/tong/macos/v1` 生命周期及统一 `/api/sign/request`，旧 `/v1` 签名适配已删除，不再提供协议选择。本地不生成 token 或监听签名端口，外部 API 错误不会触发本地回退。主服务 `/v1/contexts*` 及 `/api/sign/*` 返回 404。
 
 登录由 Bot 构造 QQ 请求、绑定实际连接和 sequence、调用外部 API 取得签名，然后发送 QQ 请求，再回交真实登录结果。实际生命周期见 `crates/runtime/src/remote.rs`、`remote/tong.rs`、`login.rs` 和 `account.rs`；回环契约测试位于 `crates/server/tests/tong_sign.rs`。
 
@@ -26,9 +26,9 @@ Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 
 
 签名服务的 `DEVICE_SIGNING_BUSY` / `DEVICE_OWNER_BUSY` 映射为 `SIGNING_DEVICE_BUSY`，表示同一设备仍有未关闭的签名上下文；`SESSION_STORE_BUSY` 映射为 `SIGNING_DEVICE_STORE_BUSY`，与 Bot 本地账号存储锁区分。`sign-http` 日志记录接口类别、HTTP 状态和已知远端错误码，不记录凭据、正文、上下文 ID 或任意远端错误文本。正常结束、停止及登录连接建立失败会等待签名上下文关闭；强制终止后的旧上下文仍需停止旧实例或等待签名服务按其空闲回收配置释放，不通过换设备、重发登录或清除票据绕过占用。
 
-Tong.sign 能力接口的 `profiles` 数组被转换为客户端内部能力结构，并要求 Linux profile 的 `full_lifecycle=true`。它不提供设备模板；新实例 `osVersion` 使用 `TONG_BOT_DEVICE_OS_VERSION`、本机 Linux kernel release 或非 Linux 宿主默认协议模板 `6.8.0`。该值保存在账号设备中，不声称是远端签名宿主的实际检测结果。已有设备不改写。
+Tong.sign 能力接口的 `profiles` 数组被转换为客户端内部能力结构，按所选 profile 检查 `cold_signing=true`、`full_lifecycle=true`、固定 transport；Mac 另检查固定策略，创建回执必须为 revision 1。它不提供设备模板；Mac 使用固定 Darwin `22.6.0`，GUID 来自独立 Mac SDK owner。Linux 新实例 `osVersion` 使用 `TONG_BOT_DEVICE_OS_VERSION`、本机 Linux kernel release 或非 Linux 宿主默认协议模板 `6.8.0`。该值保存在账号设备中，不声称是远端签名宿主的实际检测结果。已有设备不改写。
 
-## O3 生成与转发边界
+## Linux O3 生成与转发边界
 
 Tong.Bot 不生成或修改“干净报告”。Tong.sign 的 `linux-o3-fixed-healthy-v1` 策略固定四个文件 `wrapper.node/application.asar/major.node/package.json` 的检测字段为字符串 `"1"`，检测列表为 `[]`；这是策略输出，不是实测证明。GUID、签名身份、运行命令行、真实 UI 输入和通道错误不被该策略改写。签名的 `fixed-zero-v1` 是另一项策略。
 
@@ -39,7 +39,7 @@ Bot 通过 `actions next {connection_generation,seq}` 串行取得安全或 O3 �
 - TCP `write` 确认至少写出一个字节后通知 `dispatched`；不等待完整 QQ 回包。回包必须匹配当前 socket、seq、command、账号及加密类型，登录正文继续按原流程解码验证。
 - O3 回包保留实际 `sso_retcode`、正文长度；没有数字传输错误的匹配回包才使用 `transport_error:0`。明确安全 SSO 错误用 `security_failed`，未知网络错误不伪造错误码。报告超时、发送异常和取消回交 `unknown`，该报告不重发、不接受迟到完成。
 - 安全/登录已写出后的未知结果通知 `timed_out`，阻止继续签名或自动重连推进；安全尚未发送时用 `cancel_security`，尚未发送的登录请求保留 Prepared 直到关闭。当前 Bot 超时后退出本次流程，不实现迟到登录回包恢复或自动验证码/短信继续。
-- 尚未接入新的宿主 `ui_report` 事件来源，也未扩展 Mac、密码、验证码或短信交互。保留已有 QR/A1 与 KeyExchange/EasyLogin 流程，不制造这些能力。
+- 尚未接入新的宿主 `ui_report` 事件来源，密码、验证码或短信交互尚未扩展；Mac 已接入独立 QR/A1、KeyExchange/EasyLogin、安全和报告路径（见专页）。保留已有 QR/A1 与 KeyExchange/EasyLogin 流程，不制造这些能力。
 
 生命周期 `generation`、SDK `sdk_generation` 和签名 owner 的 `connection_generation` 分开保存。连接回执还绑定实际 TCP 对象身份，账号在线状态中的连接计数不替代服务端代次。创建及具有状态快照的生命周期回执严格校验代次；`next`、`complete_report` 等服务端不提供快照的回执不会要求 Mac `progress`，也不发起补查 GET。
 

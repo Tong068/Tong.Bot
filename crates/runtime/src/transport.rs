@@ -107,6 +107,8 @@ struct Inner {
     generation: u64,
     write_bytes: Arc<Semaphore>,
     final_sequence: AtomicU32,
+    paused_sequence: AtomicU32,
+    resume_reader: tokio::sync::Notify,
 }
 pub struct Connection {
     identity: uuid::Uuid,
@@ -155,6 +157,8 @@ impl Connection {
             write_bytes: Arc::new(Semaphore::new(8 * 1024 * 1024)),
             generation,
             final_sequence: AtomicU32::new(0),
+            paused_sequence: AtomicU32::new(0),
+            resume_reader: tokio::sync::Notify::new(),
         });
         let task_inner = inner.clone();
         let reader = tokio::spawn(async move {
@@ -171,12 +175,17 @@ impl Connection {
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
             let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
             if is_push {tx.try_send(response).map_err(|_|Error{code:"PUSH_BACKPRESSURE"})?;continue}
+            let pause = {
             let mut pending=task_inner.pending.lock().unwrap();
             if pending.get(&response.sequence).is_some_and(|p|p.command==response.command && p.written.load(Ordering::SeqCst)) {
                 let final_reply=task_inner.final_sequence.load(Ordering::SeqCst)==response.sequence;
+                let pause=task_inner.paused_sequence.load(Ordering::SeqCst)==response.sequence;
                 if let Some(p)=pending.remove(&response.sequence){let _=p.reply.send(Ok(response));}
                 if final_reply{break}
-            } else {tracing::debug!(operation="response-unmatched",code="RESPONSE_UNMATCHED",generation=task_inner.generation);}
+                pause
+            } else {tracing::debug!(operation="response-unmatched",code="RESPONSE_UNMATCHED",generation=task_inner.generation);false}
+            };
+            if pause {tokio::select!{_=task_inner.stop.cancelled()=>break,_=task_inner.resume_reader.notified()=>{}}}
         }Ok(())}.await;
             let code = result.err().map_or("ABORTED", |e| e.code);
             task_inner.stop.cancel();
@@ -228,6 +237,15 @@ impl Connection {
     /// A1 ends this cold connection. Stop parsing before a coalesced D2-encrypted push.
     pub fn finish_after(&self, sequence: u32) {
         self.inner.final_sequence.store(sequence, Ordering::SeqCst);
+    }
+    /// Hold the cold reader at an NT reply until authenticated decoding decides
+    /// whether to continue a device challenge or close before D2 pushes.
+    pub(crate) fn pause_after(&self, sequence: u32) {
+        self.inner.paused_sequence.store(sequence, Ordering::SeqCst);
+    }
+    pub(crate) fn resume_after_reply(&self) {
+        self.inner.paused_sequence.store(0, Ordering::SeqCst);
+        self.inner.resume_reader.notify_one();
     }
     pub fn cancelled(&self) -> CancellationToken {
         self.inner.stop.clone()
@@ -368,6 +386,18 @@ impl Connection {
                 .traffic
                 .sent_bytes
                 .fetch_add(frame.len() as u64, Ordering::Relaxed);
+            if command == core::sso::SEND {
+                // A complete TCP write is evidence of dispatch, never delivery.
+                // Do not log the frame, recipient or message content.
+                tracing::info!(
+                    operation = "message-write",
+                    command,
+                    sequence = seq,
+                    generation = self.generation(),
+                    length = frame.len(),
+                    code = "MESSAGE_FRAME_WRITTEN"
+                );
+            }
             complete.store(true, Ordering::SeqCst);
             drop(bytes_permit);
             drop(writer);
@@ -608,5 +638,38 @@ mod tests {
         );
         c.close().await;
         task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn nt_reply_barrier_waits_for_authenticated_decision_and_is_cancellable() {
+        for resume in [false, true] {
+            let (c, mut peer, cancel) = pair().await;
+            c.pause_after(1);
+            let task = tokio::spawn(async move {
+                let mut b = [0; 8];
+                peer.read_exact(&mut b).await.unwrap();
+                peer.write_all(&[reply(1, sso::ALIVE), sized32(vec![0; 20])].concat())
+                    .await
+                    .unwrap();
+            });
+            c.exchange(1, sso::ALIVE, vec![0; 8], Duration::from_secs(2), &cancel)
+                .await
+                .unwrap();
+            task.await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(30), c.cancelled().cancelled())
+                    .await
+                    .is_err()
+            );
+            if resume {
+                c.resume_after_reply();
+                timeout(Duration::from_secs(1), c.cancelled().cancelled())
+                    .await
+                    .unwrap();
+                assert_eq!(c.inner.traffic.received.load(Ordering::Relaxed), 2);
+            } else {
+                assert_eq!(c.inner.traffic.received.load(Ordering::Relaxed), 1);
+            }
+            timeout(Duration::from_secs(1), c.close()).await.unwrap();
+        }
     }
 }

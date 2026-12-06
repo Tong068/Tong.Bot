@@ -795,7 +795,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
                 let rsp = account
                     .request(
                         core::forward::RECV.into(),
-                        core::forward::download(uid, &resource),
+                        core::forward::download_profile(r.profile, uid, &resource),
                     )
                     .await
                     .map_err(request_error)?;

@@ -59,7 +59,11 @@ impl AccountData {
         })?;
         device.validate()?;
         let session = Session::parse(self.session_json.as_bytes())?;
-        check(session.sso_app_id == 537403759, "SESSION_PROFILE_MISMATCH")?;
+        check(
+            session.profile == device.profile,
+            "SESSION_PROFILE_MISMATCH",
+        )?;
+        check(!device.device_id.is_empty(), "DEVICE_IDENTITY_UNBOUND")?;
         check(session.signing_mode.is_some(), "SIGNING_POLICY_MISSING")?;
         check(
             session.uin == self.uin

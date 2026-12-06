@@ -302,6 +302,9 @@ async fn add(app: &App, r: &Record, os: &str, p: &Value) -> Result<Value, Value>
     Err(e)
 }
 pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Result<Value, Value> {
+    if r.profile == core::profile::Profile::Mac {
+        return Err(failed(100, "MAC_CUSTOM_FACE_UNVERIFIED"));
+    }
     let lock = app
         .face_operations
         .lock()

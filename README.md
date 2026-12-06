@@ -63,6 +63,6 @@ OneBot 连接现在可直接在网页“OneBot 连接”中新增、编辑、启
 
 本机开发和 HTTP 验证使用 Rust `tong-server`；`scripts/start-live.ps1` 从私有配置启动已构建的 Rust 发布版，`scripts/start-test-deployments.ps1` 可启动两个隔离实例验证管理 API。测试凭据保存在忽略的 `.private` 目录中，不要提交或公开。
 
-QQ profile 和宿主 OS 是两个概念。当前 Rust 服务仅创建 Linux profile，并以 Linux x64 作为生产部署目标；在其他宿主上的构建不代表 QQ 登录/签名能力受支持。健康、QQ 在线、签名可用和 OneBot 节点连接分别展示。
+QQ profile 和宿主 OS 是两个概念。实例可选择 LinuxQQ 3.2.35-54395 或 MacQQ 7.0.3-54395；Mac 使用独立 Tong.sign SDK 生命周期，需远端 Linux x64 完整能力。Bot 宿主、QQ 协议和签名宿主分别处理。Mac 当前验收为本地合成测试，范围与限制见 [Mac 协议支持](docs/mac-protocol.md)。健康、QQ 在线、签名可用和 OneBot 节点连接分别展示。
 
 不实现 Milky、OneBot v12、MCP、QQ 注入或 SnowLuma 原生组件。前端迁入并适配 SnowLuma 的主题、基础控件、登录背景及控制台框架；保留其原始许可和来源声明，详见 [前端来源记录](docs/frontend-source.md)。尚未实现的 OneBot action、消息段及字段明确拒绝，不返回伪造成功。

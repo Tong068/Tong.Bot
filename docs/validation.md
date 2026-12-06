@@ -1,6 +1,105 @@
 # 验证记录
 
-日期：2026-12-05（Asia/Shanghai）。当前后端为仓库根目录的 Rust Cargo workspace。当前签名模式为外部 API。本文下方“目录整理阶段”保留删除内置 sign 前的历史验证；早期其他后端的构建和在线验收不能作为当前 Rust 版本的验收证据。
+日期：2026-12-06（Asia/Shanghai）。当前后端为仓库根目录的 Rust Cargo workspace。当前签名模式为外部 API。本文下方“目录整理阶段”保留删除内置 sign 前的历史验证；早期其他后端的构建和在线验收不能作为当前 Rust 版本的验收证据。
+
+## Mac 真实端到端验收完成（2026-12-06）
+
+用户要求重新生成后，08:31:52 取得真实 QR，08:32:16.821 收到 QR_SCANNED；08:32:19.027 的 Mac `qr_poll / wtlogin.trans_emp / connection_generation=1` 确认回包触发 `MAC_QR_SPECIAL_LOGIN_UNSUPPORTED`。此错误唯一条件为 TLV 0x3f 非空、0x18 缺失；该次没有 A1 登录、注册或 D2 心跳，也没有创建恢复发送意图。旧二维码、原始 Unknown 发送结果和所有账号数据保留，proof 未持久化。
+
+补齐显式 Account::confirm_device 入口：原账号 KeyExchange/EasyLogin 的认证回包必须为 140022011 且具有非空设备挑战；保持同次 NT 会话、原 A1、当前 QQ 连接及 SDK owner，通过含 TLV 0x11 的验证 QR 取得匹配账号的 0x3f proof，再调用专用 EasyLoginUnusualDevice。默认启动和普通 QR 不自动切换，Linux 路径不变。失败不替换票据；只有真实新票据、注册及 D2 心跳才可进入验收发送。
+
+- `cargo check --locked -p tong-server -p tong-client --all-targets`：通过。
+- `cargo test --locked -p tong-core -p tong-runtime -p tong-server -p tong-client`：345 通过、0 失败、1 个真实探针默认忽略。随后经实际参考解析器确认 proof 可附带普通票据，保留扩展而不安装这些票据；相关 core 的 10 项 mac_reference/mac_responses 测试复跑通过。
+- `cargo build --locked -p tong-server` 和验收 example：最终源码构建通过。日志 `.private/mac-device-{check,tests,build,driver}.log`。
+- 参考仓库只读，私有副本实际运行带挑战的 WtLogin 构造器、UnusualEasyLoginService 请求构造器及 TransEmpService proof 解析器；分别核对 QR 完整解密字节、NT 解密字段、proof-only 与附带普通票据的确认结构。日志 `.private/mac-device-reference-final.log`。
+- 新回归覆盖认证/身份绑定、错误账号、缺失挑战、空/超长/重复 proof、截断、取消、失败保留旧票据和 SDK 收尾；传输测试覆盖 NT 回包暂停、恢复及取消，避免提前关闭或误解码 coalesced D2 推送。本轮未修改前端。
+
+08:44:52 启动最终构建，只运行原 Mac 实例。此次 KeyExchange 后的普通 EasyLogin 已直接成功，没有再次收到 140022011，因此**新加入的特殊续接分支仅有合成/参考验证，未在最终真实尝试中执行**；未再生成二维码，也不需要用户重复扫码。此次成功不能作为该新增分支已真实验证的证据。
+
+| 最终验收阶段 | 实际证据（Asia/Shanghai） |
+| --- | --- |
+| 真实 QR / 用户扫码 | 08:31:52 QR_READY，08:32:16.821 QR_SCANNED；用户回复“已确认”，08:32:19 确认回包为 proof-only。更早 03:43 的扫码已实际完成 A1 并保存原账号票据 |
+| 真实 QQ 在线 | 08:44:53.480 REGISTER_OK，08:44:53.556 D2_AUTHENTICATED，当前账号连接 generation=1；08:50:53.769 第二次 D2 心跳成功，heartbeatCount=2。管理网页 Mac 行显示在线/已登录/认证就绪，Linux 行仍停止 |
+| 发送前对账 | 指定群远端历史扫描 30 条、覆盖原尝试时间窗口、指定文本匹配 0 条；原未写出的 Unknown 尝试另有计数与死锁路径证据，原结果保留 |
+| 单条发送 | 08:44:54.183 完成唯一 MessageSvc.PbSendMsg 写出，08:44:54.354 QQ 业务回复 server-accepted / businessCode=0 / normal-response，messageSequence=2579。仅一个恢复发送意图，无重发 |
+| 群历史确认 | 认证管理页 get_group_msg_history(group=1043469453,count=1) 返回 source=qq、partial=false，唯一消息的 message_seq=2579、当前 Bot 发送者、raw_message 精确等于 `Tong.Bot Mac 协议验收测试`；qq_message_id=731391180，qq_message_uid=72057594769319116，本地 message_id=1 |
+
+历史解码器仍将字段 9/37/16 记录为 unsupportedFields，completeText=false，所以首次自动 `history-result.json` 的完整文本断言为 false；未删除该结果或放宽解析检查。后续只读群历史核对与 QQ 业务成功回执共同确认目标文本送达，解码完整性仍单独保留为未满足。不得把“发送成功”解释为全部消息扩展字段已实现。
+
+脱敏总证据为 `.private/mac-acceptance/acceptance-final.json`；对应 `pre-send-history.json`、`send-recovery-started.json`、`send-recovery-result.json`、`history-ui-reconciliation.json` 均以 create_new + sync_all 保存，发送防重标记继续保留。实际日志 `.private/mac-live-device-20261206-084452.jsonl` 只出现一次 MESSAGE_FRAME_WRITTEN。服务保留在线，未再重启；未向其他目标发送、未改 Tong.sign、未提交或部署。本次限定的真实 QR、用户确认、QQ 在线和指定群单条文本验收已完成。
+
+## Mac SECURITY_PROTO_FIELDS 与此前真实验收过程（2026-12-06）
+
+在现有 master 和现有 Mac 实例直接修复，保留此前未提交改动及设备/票据；未创建分支、worktree 或提交。Tong.sign 与参考仓库只读。03:34:31 实际重现 `qr_fetch / wtlogin.trans_emp / connection_generation=1 / qr.d1` 的 `SECURITY_PROTO_FIELDS`：D1 的字段 8/wire 0 被客户端白名单拒绝。字段 2/3/8 的类型、长度为 2/68、2/32、0/1；不保存真实 QR 正文作为 fixture。参考生成解析器跳过字段 8，实际 TransEmpService.Parse 已接受脱敏结构重建样本。
+
+修复 Mac D1 对字段 8 的兼容解析，保持其他 schema、类型、长度、重复和必需条件。新增 2 项 core 回归和 1 项实际 Rust QR/A1 回环驱动，覆盖该故障、相邻非法编码与 Linux/Mac 契约分离。普通日志仅有结构化诊断；账号与消息正文日志在真实验收进程关闭。
+
+| 验证阶段 | 当前结果 |
+| --- | --- |
+| Lagrange 实际参考解析器 | 通过；私有副本运行，新增 tag8 合成样本，无真实凭证 |
+| 本地 Rust check/test/build | 最新全套 341 通过、0 失败、1 个真实探针默认忽略；cargo check 全 targets、tong-server debug 构建通过，验收 example 随当前源码构建。先前 D1 修复轮 336、发送死锁修复轮 337、实例隔离轮 340 通过 |
+| 真实二维码取得 | 03:39:51 首次真实 QR 后过期；按用户要求重新生成，03:43:06 第二次 QR_READY，保存为私有目录 qr-attempt-2.png 并展示 |
+| 用户扫码确认 | 用户回复“已确认”；03:43:37 QR_SCANNED，03:43:41.459 A1_STARTED |
+| 真实 QQ 在线 | 03:43:42.009 TICKETS_ISSUED，03:43:42.148 REGISTER_OK，03:43:42.231 当前账号连接 generation=1 的 D2_AUTHENTICATED，heartbeatCount=1；证明该次真实上线，非当前持续在线保证 |
+| 群 1043469453 单条文本 | 03:43:42 已记录一次发送意图；发生签名等待死锁，停止后返回 CONNECTION_CLOSED / Unknown。没有业务成功回执，未宣布发送成功，原始结果保留 |
+| 恢复与实例冲突 | 03:57:31 EasyLogin 被拒绝。04:15:44 修复后的服务已完成原 Mac 身份绑定，两实例 pendingLogin=false；04:15:45 真实恢复诊断为 Head.ErrorInfo.ErrCode=140022011（参考定义 LOGIN_ERROR_UNUSUAL_DEVICE），非字段解码失败。尚未发起恢复发送 |
+
+本地验收工具 `crates/server/examples/mac_acceptance.rs` 显式要求环境开关，调用当前 server/router、Manager 和 Account，不改认证配置、不启动其他实例。`.private/mac-acceptance/send-started.json` 以 create_new + sync_all 在发送前落盘；存在后任何重跑均禁止再次发送。只有确认当前连接注册与 D2 心跳的 online 状态，并存在本地发送触发标记时才调用既有 `Account::send`。结果未知仍保留标记；回执与群历史对账分开保存。它不根据 HTTP 200 或本地入队判定成功。
+
+首次发送的诊断证据：03:50:08 认证管理接口 nc_get_packet_status 显示该连接完成写出 3 包/1151 字节，分别为 Alive、注册和首次 D2 心跳；结合签名 future 持锁且尚未进入业务 dispatch 的路径确认消息未开始写出。03:50:51 连接取消关闭，旧进程退出。`.private/mac-acceptance/not-written-reconciliation.json` 保留该结论及计数局限，`send-result.json` 的 Unknown 原样保留。恢复发送还必须查询指定群历史并覆盖原尝试时间窗口，确认目标文本不存在；使用独立 create_new 的 send-recovery-started.json 防止再次恢复发送。任何对账不完整或出现匹配消息均停止，不盲目重发。
+
+实例修复回归覆盖 Linux/Mac 同 UIN 绑定与重新打开、原票据字节不变、同 profile 重复拒绝、同一次 snapshot 中两个待绑定实例竞争、导入预览/导入一致以及同 QQ 两实例的 OneBot/活动流隔离。仅 UIN 查找遇到多个实例必须显式选 UUID。网页验证使用已有管理员会话，无认证重置。
+
+04:15 恢复失败位于 Mac profile、phase=easy_login、command=trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin、connection_generation=1、decode_layer=nt_login.head.error。认证解密通过，服务端要求异常设备验证；该特殊续接分支仍拒绝。按用户本次真实验收授权显式 renew_qr，原设备和旧票据保留到新 A1 成功；不自动回退、不伪造在线。此时整体验收仍未完成。
+
+04:16 的显式 QR 更新暴露第二个客户端问题：已有 Mac 票据却把 SDK 身份切成匿名。04:20:53 脱敏实际动作回执依次为 identity(token_ready=false, security_ready=true)、配置请求完成(token_installed=false, security_ready=false)、report_next，以及 next(request=null, token_ready=false)。Tong.sign 已有账号 token 不能给匿名签名；客户端更新路径丢失了身份。网页现场确认 Mac 已正确显示绑定 QQ，ACCOUNT_ALREADY_EXISTS 消失，当前停在该安全准备错误。
+
+修正为：仅当同 profile/设备名/GUID 的现存 Mac 票据通过校验，显式 QR 更新保留该账号身份；首次 QR 仍匿名，Linux 路径保持原契约。运行参考仓库的私有副本，实际调用非零合成 UIN 的普通 BuildTransEmp31(null)/BuildTransEmp12 和 SSO 构造器，增加 qr_owned/poll_owned/sso_qr_owned 三个 fixture；完整 Rust 字节对照通过。新增完整 QR/A1 驱动回归验证 SDK identity、code2d、OICQ、SSO 和确认账号一致。未修改服务端、不删除设备或旧票据、不支持未实现的 ST/特殊验证分支。
+
+04:30:47 当前构建成功取得已绑定身份的真实 QR（598 字节 PNG，私有文件 qr-1796502647250475.png），网页扫码弹窗实际显示图像与等待扫码状态，账户冲突消失；04:32:48 未扫码过期，未当作协议失败。需再次展示有效 QR 等待用户操作。最新本地全套 341/0/1、check/debug/example 构建通过，记录在 `.private/mac-owned-{check,tests,build,driver}.log`。本次未修改前端源码，无新增前端构建；浏览器验证连接真实本地后端。恢复发送标记尚未创建，尚无指定群消息成功证据。
+
+原服务无活跃账号，退出后留下的 owner 标记在核实原 PID 已结束、锁无占用后归档到 `.private/mac-live-retired-owner-*.lock`；设备、票据和注册表未删除或重建。后续验收工具通过 shutdown 标记走正常 close 释放 owner。当前日志位于 `.private/mac-live-*`，均不入 Git。
+
+## Mac OICQ 响应分支修复（2026-12-06）
+
+针对用户报告的 `OICQ_RESPONSE_BRANCH`，发现 Mac 回包的 flag、encryptType、state 曾共同套用 Linux 全零断言。现拆分 Mac 响应解密：共享密钥、state=180 的本次随机密钥、type=4 的嵌套 ECDH；保留 Linux 原条件。Mac QR 同时按参考 schema 解析 GenInfo 和非零响应元数据，不依赖 Linux TLV 0x1C；2 秒轮询和 120 秒本地等待窗口分别标明来源和策略。仅凭用户错误码无法判定当次加密类型，也未据此宣称真实二维码恢复。
+
+新增 `mac_responses` 五项测试覆盖实际参考解析器接受的合成回包、压缩/非压缩公钥、跨尝试随机密钥拒绝、错误密钥、非法曲线点、完整截断检查、绑定字段、未知加密类型、Mac QR 元数据、轮询状态和缺失/特殊票据。实际 Rust QR/A1 回环驱动改用该 ECDH 响应基准，验证二维码落盘、扫码等待期间匿名报告、身份更新及后续 A1。回包数据独立合成，不是 QQ 抓包。
+
+| 检查 | 本次结果 |
+| --- | --- |
+| `cargo check --locked -p tong-server -p tong-client --all-targets` | 通过 |
+| `cargo test --locked -p tong-core -p tong-runtime -p tong-server -p tong-client` | 32 个测试目标，333 通过、0 失败、1 个既有真实 QQ 探针默认忽略；包含 Linux 安全/O3、业务、OneBot、管理首次设置和持久化回归 |
+| `cargo build --locked -p tong-server` | 通过；更新 `target/debug/tong-server.exe`，未启动真实账号 |
+| Lagrange 参考运行 | 私有源码副本内 63 项 adapter/contract 检查通过（其中 Mac 40 项）；实际 WtLogin/SSO 构造器及 WtLogin/TransEmpService 响应解析器均执行通过 |
+| 来源与格式 | 39 项只读来源、2 份 fixture 哈希验证通过；本次 Rust 文件 rustfmt、Python 语法和 `git diff --check` 通过 |
+| 前端 | 本次未修改或重跑；前一轮 117 项测试、构建、profile 浏览器验收和首次设置两条浏览器路径的结果见下表 |
+
+OICQ 失败日志仅追加三字节公开分支信息，不记录包、账号或票据。WtSessionTicketKey/ST QR、特殊 proof、验证码和短信流程仍明确不支持，不试解其他密钥或回退 Linux。所有新验证仅使用本地 HTTP fixture、回环 QQ peer 和参考解析器；没有真实 QQ 登录、消息或生产部署。日志位于忽略目录 `.private/mac-response-{check,tests,build,reproduce}.log`；来源和响应 fixture 见 [来源清单](mac-profile-sources.json)，复现见 [参考测试说明](../scripts/mac-reference/README.md)。
+
+## Linux / Mac QQ profile 客户端与 Tong.sign（2026-12-06，前一阶段）
+
+在既有 `master` 直接实施，未建分支、worktree、提交或生产部署。Tong.sign 只读；当时[来源清单](mac-profile-sources.json) 的 35 项 SHA-256 均与本地文件相同，并记录实际参考构造器生成的合成 wire fixture（随后响应解析修复扩充为 39 项）。Mac 固定为 `macos-x64-7.0.3-54395`，签名仍只使用 Tong.sign。现有 Linux 路径与旧 Linux 数据兼容；Mac 设备、票据和账号 profile 必须一致。
+
+严格 Mac HTTP fixture 与 Linux fixture 独立，未知路由、字段、旧动作和错误次序直接拒绝。Mac 单次签名、context/identity、安全/刷新、`report_next`/`report_complete`、重连/close、丢失响应同键同正文对账、取消、未知 QQ 发送、过期 handle、额度及服务端拒绝都有合成测试。回环 TCP peer 验证实际 Mac QR/A1、KeyExchange/EasyLogin、InfoSync 注册、D2 心跳及签名业务的发送与匹配回包；回包是合成数据，不构成真实 QQ 接受证据。管理测试检查首次管理员设置、签名地址/密钥保存、能力测试、创建 Linux/Mac、不可用提示、profile 固定和重启恢复。
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| `cargo check --locked -p tong-server -p tong-client --all-targets` | 通过；当前实际 crate 名是 `tong-*`，用户列出的 `snowluma-*` 为旧名 |
+| `cargo test --locked -p tong-core -p tong-runtime -p tong-server -p tong-client` | 31 个测试目标，328 通过、0 失败、1 个既有真实 QQ 探针按默认忽略；包含封包交叉验证、冷匿名报告及阶段超时 |
+| `cargo build --locked -p tong-server` | 通过；用户关闭运行中的服务后生成最终 debug 可执行文件，未启动真实账号 |
+| Lagrange 参考客户端运行 | 在私有副本运行其 63 项本地 adapter/contract 检查（其中 Mac 40 项），再运行真实 WtLogin/SSO 构造器导出合成字节；复现脚本也再次通过 |
+| `npm test --prefix web` | 12 个文件、117 项通过 |
+| `npm run build --prefix web` | TypeScript 和 Vite 构建通过；保留现有入口 JS 超过 500 kB 的 Vite 提示 |
+| `node web/tests/browser-profiles.cjs` | 本机 Edge 无头浏览器及严格本地 API fixture 通过：Mac 能力不可用提示、显式 Linux/Mac 选择与保存、刷新后 profile 展示、已创建实例不可修改 profile |
+| `node web/tests/browser-smoke.cjs` | 最终 debug 二进制、本地临时数据与能力 fixture 通过；普通与 `TONG_TEST_SKIP_SIGN=1` 两轮覆盖首次管理员设置、签名配置保存/测试、刷新、重登、离线建号、页面导航及密钥不回显 |
+| 参考、格式与隔离 | 35 项只读来源哈希一致、`git diff --check` 通过；无真实 QQ 登录、真实消息发送或生产部署 |
+
+针对用户二维码前 `REQUEST_TIMEOUT`，已追到 C# 字段类型并运行构造器：Mac OICQ 内部 sequence=0，app-client version 为 ushort，位于 22–23，密文偏移 75；QR TLV 0x1D 的 version 为 byte。此前“偏移 77 / 参考测试矛盾”的判断错误，已纠正。参考测试在偏移 20 读取 int32，读到的是 short 0 + ushort 13172。另修正 A1 SSO 账号固定为 0，以及冷 Mac SSO 缺失显式空 UID。`mac_reference` 两项跨语言测试核对完整解密字段、ECDH、QR/轮询/A1、安全/报告 SSO 与 Alive，而非只断言自己构造的常量。
+
+三个新增静默回环测试分别截断 Alive、安全和二维码匹配回包，验证对应 `MAC_*_TIMEOUT`、实际写出 Unknown、禁止重发、正确收尾、close、无会话/二维码落盘及敏感日志。实际 QR/A1 驱动测试额外验证扫码等待阶段的匿名 O3：SDK 原正文通过冷连接发送，匹配回包后只完成一次，再更新账号身份。O3 使用服务的固定检测策略，不宣称执行 macOS 检测扫描。
+
+旧日志不足以确定当次超时阶段；这批本地测试不证明真实 QQ 二维码已经恢复。密码、验证码、短信及特殊设备续接未实现；Mac 收藏表情与旧群语音下载在证据不足时明确拒绝。其他 OneBot 业务未逐项进行 Mac 验证，既有业务矩阵不能据此解释为全部 Mac 已支持；详细范围见 [Mac 协议说明](mac-protocol.md)。
 
 ## 当前：WebUI 初始化、等待反馈与弹窗修复（2026-12-05）
 

@@ -5,6 +5,7 @@ use crate::{
     signing::Signature,
 };
 use std::io::Read;
+pub mod mac;
 pub mod sync;
 pub const ALIVE: &str = "Heartbeat.Alive";
 pub const REGISTER: &str = "trpc.qq_new_tech.status_svc.StatusService.Register";
@@ -194,10 +195,92 @@ pub fn reserve(
     ));
     Ok(b)
 }
+pub fn reserve_for(
+    profile: crate::profile::Profile,
+    device: &str,
+    connection_time: u64,
+    uid: Option<&str>,
+    login: bool,
+) -> Result<Vec<u8>> {
+    if profile == crate::profile::Profile::Linux {
+        return reserve(device, connection_time, uid, login);
+    }
+    check(crate::signing::valid_device(device), "DEVICE_INVALID")?;
+    let ids = crate::random::<24>()?;
+    let mut b = codec::bytes(
+        15,
+        format!(
+            "01-{}-{}-01",
+            hex::encode(&ids[..16]),
+            hex::encode(&ids[16..])
+        ),
+    );
+    if let Some(uid) = uid {
+        check(
+            !uid.is_empty()
+                && uid.len() <= 128
+                && uid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+            "SESSION_UID_INVALID",
+        )?;
+        b.extend(codec::bytes(16, uid));
+    }
+    if uid.is_none() {
+        // Mac's SsoPacker serializes the initial empty Uid explicitly.
+        b.extend(codec::bytes(16, ""));
+    }
+    Ok(b)
+}
 pub fn alive(seq: u32, device: &str, connection_time: u64, uid: Option<&str>) -> Result<Vec<u8>> {
+    alive_for(
+        crate::profile::Profile::Linux,
+        seq,
+        device,
+        connection_time,
+        uid,
+    )
+}
+pub fn alive_for(
+    profile: crate::profile::Profile,
+    seq: u32,
+    device: &str,
+    connection_time: u64,
+    uid: Option<&str>,
+) -> Result<Vec<u8>> {
+    alive_identity(profile, seq, device, connection_time, uid, "")
+}
+pub fn alive_mac(
+    seq: u32,
+    device: &str,
+    connection_time: u64,
+    uid: Option<&str>,
+    uin: u32,
+) -> Result<Vec<u8>> {
+    alive_identity(
+        crate::profile::Profile::Mac,
+        seq,
+        device,
+        connection_time,
+        uid,
+        &uin.to_string(),
+    )
+}
+fn alive_identity(
+    profile: crate::profile::Profile,
+    seq: u32,
+    device: &str,
+    connection_time: u64,
+    uid: Option<&str>,
+    uin: &str,
+) -> Result<Vec<u8>> {
     let reserve = [
-        reserve(device, connection_time, uid, false)?,
-        codec::uint(26, 101),
+        reserve_for(profile, device, connection_time, uid, false)?,
+        if profile == crate::profile::Profile::Linux {
+            codec::uint(26, 101)
+        } else {
+            vec![]
+        },
     ]
     .concat();
     let h = [sized32(ALIVE), sized32([]), sized32(reserve)].concat();
@@ -207,7 +290,7 @@ pub fn alive(seq: u32, device: &str, connection_time: u64, uid: Option<&str>) ->
             vec![0],
             seq.to_be_bytes().to_vec(),
             vec![0],
-            sized32([]),
+            sized32(uin),
             sized32(h),
             sized32(4u32.to_be_bytes()),
         ]
@@ -215,11 +298,19 @@ pub fn alive(seq: u32, device: &str, connection_time: u64, uid: Option<&str>) ->
     ))
 }
 pub fn check_alive(r: &Response) -> Result<()> {
+    check_alive_identity(r, None)
+}
+pub fn check_alive_mac(r: &Response, uin: u32) -> Result<()> {
+    check_alive_identity(r, Some(uin))
+}
+fn check_alive_identity(r: &Response, uin: Option<u32>) -> Result<()> {
     check(
         r.command == ALIVE
             && r.protocol == 13
             && r.encryption == 0
-            && (r.uin.is_empty() || r.uin == "0")
+            && (r.uin.is_empty()
+                || r.uin == "0"
+                || uin.is_some_and(|uin| r.uin == uin.to_string()))
             && r.return_code == 0
             && r.error_message.is_empty()
             && r.error_trailer.is_empty()
@@ -243,7 +334,7 @@ pub struct Tickets<'a> {
     pub tgt: &'a [u8],
     pub session_id: &'a [u8],
 }
-fn security(signature: &Signature) -> Result<Vec<u8>> {
+fn security(r: &Request<'_>, signature: &Signature) -> Result<Vec<u8>> {
     let decode = |s: &str| {
         hex::decode(s).map_err(|_| Error {
             code: "SIGNATURE_INVALID",
@@ -252,7 +343,12 @@ fn security(signature: &Signature) -> Result<Vec<u8>> {
     let sign = decode(&signature.sign_hex)?;
     let extra = decode(&signature.extra_hex)?;
     let token = decode(&signature.token_hex)?;
-    check(sign.len() == 48 && !extra.is_empty(), "SIGNATURE_EMPTY")?;
+    if r.app_id == crate::profile::Profile::Mac.sub_app_id() {
+        crate::profile::mac_signature::validate(&sign, sign.len())?;
+    } else {
+        check(sign.len() == 48, "SIGNATURE_EMPTY")?;
+    }
+    check(!extra.is_empty(), "SIGNATURE_EMPTY")?;
     Ok(codec::bytes(
         24,
         [
@@ -268,11 +364,20 @@ fn security(signature: &Signature) -> Result<Vec<u8>> {
     ))
 }
 pub fn encode_login(r: &Request<'_>, signature: &Signature) -> Result<Vec<u8>> {
+    encode_login_with_uin(r, 0, signature)
+}
+/// Mac QR starts anonymously; after confirmation A1 carries the bound account
+/// in both OICQ and the zero-key SSO envelope. Linux retains its existing envelope.
+pub fn encode_login_with_uin(r: &Request<'_>, uin: u32, signature: &Signature) -> Result<Vec<u8>> {
     check(
         r.command == "wtlogin.login" || r.command == "wtlogin.trans_emp",
         "SIGNATURE_UNSUPPORTED",
     )?;
-    encode_v12(r, None, security(signature)?)
+    if wire_profile(r) == crate::profile::Profile::Mac {
+        encode_v12_identity(r, None, security(r, signature)?, &uin.to_string())
+    } else {
+        encode_v12(r, None, security(r, signature)?)
+    }
 }
 pub fn encode_authenticated(
     r: &Request<'_>,
@@ -280,9 +385,13 @@ pub fn encode_authenticated(
     mode: u8,
     signature: Option<&Signature>,
 ) -> Result<Vec<u8>> {
-    let required = needs_signature(mode, r.command)?;
+    let profile = wire_profile(r);
+    let required = profile.needs_signature(mode, r.command)?;
     check(!required || signature.is_some(), "SIGNATURE_REQUIRED")?;
-    let sec = signature.map(security).transpose()?.unwrap_or_default();
+    let sec = signature
+        .map(|s| security(r, s))
+        .transpose()?
+        .unwrap_or_default();
     check(
         tickets.uin.parse::<u32>().ok().is_some_and(|v| v > 0)
             && !tickets.d2.is_empty()
@@ -290,6 +399,13 @@ pub fn encode_authenticated(
         "SSO_SESSION_INVALID",
     )?;
     encode_v12(r, Some(tickets), sec)
+}
+fn wire_profile(r: &Request<'_>) -> crate::profile::Profile {
+    if r.app_id == crate::profile::Profile::Mac.sub_app_id() {
+        crate::profile::Profile::Mac
+    } else {
+        crate::profile::Profile::Linux
+    }
 }
 fn encode_v12(r: &Request<'_>, t: Option<&Tickets<'_>>, sec: Vec<u8>) -> Result<Vec<u8>> {
     encode_v12_identity(r, t, sec, "")
@@ -305,7 +421,7 @@ pub fn encode_nt_login(r: &Request<'_>, uin: u32, signature: &Signature) -> Resu
             ),
         "SSO_LIFECYCLE_COMMAND",
     )?;
-    encode_v12_identity(r, None, security(signature)?, &uin.to_string())
+    encode_v12_identity(r, None, security(r, signature)?, &uin.to_string())
 }
 /// SDK-generated security/O3 tasks may use the cold connection before QQ login.
 pub fn encode_sign_task(r: &Request<'_>, uin: u32, signature: &Signature) -> Result<Vec<u8>> {
@@ -316,13 +432,42 @@ pub fn encode_sign_task(r: &Request<'_>, uin: u32, signature: &Signature) -> Res
         ),
         "SSO_LIFECYCLE_COMMAND",
     )?;
-    encode_v12_identity(r, None, security(signature)?, &uin.to_string())
+    encode_v12_identity(r, None, security(r, signature)?, &uin.to_string())
+}
+pub fn encode_mac_nt_login(
+    r: &Request<'_>,
+    uin: u32,
+    tgt: &[u8],
+    signature: &Signature,
+) -> Result<Vec<u8>> {
+    check(
+        wire_profile(r) == crate::profile::Profile::Mac
+            && uin > 0
+            && !tgt.is_empty()
+            && matches!(
+                r.command,
+                crate::login::easy::KEY_EXCHANGE
+                    | crate::login::easy::EASY_LOGIN
+                    | crate::login::easy::UNUSUAL_LOGIN
+            ),
+        "SSO_LIFECYCLE_COMMAND",
+    )?;
+    encode_v12_data(r, None, security(r, signature)?, &uin.to_string(), tgt)
 }
 fn encode_v12_identity(
     r: &Request<'_>,
     t: Option<&Tickets<'_>>,
     sec: Vec<u8>,
     login_uin: &str,
+) -> Result<Vec<u8>> {
+    encode_v12_data(r, t, sec, login_uin, &[])
+}
+fn encode_v12_data(
+    r: &Request<'_>,
+    t: Option<&Tickets<'_>>,
+    sec: Vec<u8>,
+    login_uin: &str,
+    login_tgt: &[u8],
 ) -> Result<Vec<u8>> {
     check(
         crate::signing::valid_device(r.device) && r.family <= 3,
@@ -334,20 +479,39 @@ fn encode_v12_identity(
             .any(|f| f.number == 24 || f.number == 26),
         "SSO_RESERVED_FIELD",
     )?;
-    let reserve = [r.reserve, sec.as_slice(), &codec::uint(26, 101)].concat();
+    let profile = wire_profile(r);
+    let reserve = [
+        r.reserve,
+        sec.as_slice(),
+        &if profile == crate::profile::Profile::Linux {
+            codec::uint(26, 101)
+        } else {
+            vec![]
+        },
+    ]
+    .concat();
     let mut family = vec![0; 10];
     family.extend([r.family, 0]);
+    if profile == crate::profile::Profile::Mac {
+        family = vec![0; 12];
+        family[0] = 2;
+    }
     let header = [
         r.sequence.to_be_bytes().to_vec(),
         r.app_id.to_be_bytes().to_vec(),
         2052u32.to_be_bytes().to_vec(),
         family,
-        sized32(t.map_or(&[][..], |v| v.tgt)),
+        sized32(t.map_or(login_tgt, |v| v.tgt)),
         sized32(r.command),
         sized32(t.map_or(&[][..], |v| v.session_id)),
         sized32(r.device),
         sized32([]),
-        vec![0, 2],
+        if profile == crate::profile::Profile::Mac {
+            let v = profile.version().as_bytes();
+            [((v.len() + 2) as u16).to_be_bytes().to_vec(), v.to_vec()].concat()
+        } else {
+            vec![0, 2]
+        },
         sized32(reserve),
     ]
     .concat();

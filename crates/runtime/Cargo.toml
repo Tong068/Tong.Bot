@@ -32,5 +32,6 @@ base64 = "0.22"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 
 [dev-dependencies]
+p256 = { version = "0.13", features = ["ecdh"] }
 tempfile = "3"
 

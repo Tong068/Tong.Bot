@@ -1,0 +1,289 @@
+{
+  "date": "2026-12-06",
+  "profile": "macos-x64-7.0.3-54395",
+  "scope": "Read-only contract and protocol references; no QQ acceptance claim",
+  "sources": [
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "docs/sign-request.md",
+      "sha256": "3a13f7346d8bb9c15d03bc890445de88d86afc3720e0b937cee2c93a0e8dda81"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "docs/macos-sdk-api.md",
+      "sha256": "d5901fa668db64ef4c82c6faa757ef14113d19ee056d1430c27db299d5e7ea2c"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "docs/macos-o3.md",
+      "sha256": "412983a8327c0e6798605d6a2cc40bd6233b95b92a1b36ede3f98b36acae6f0e"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "docs/http-protocol.md",
+      "sha256": "8f14017b636a0586e377f113274bafdb8b8b5748a9a89b1d3716d4f7cd7d3dc6"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "docs/sign-service.md",
+      "sha256": "9ffe30f5e27290c9588dbf36e2d207434ccfb489e90735bf79557ae2e371b3dd"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "docs/linux-o3.md",
+      "sha256": "2349f05f09eee655554127e3cd6081f13fb3f6d32868f16d5b9b291121f996be"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/macos_api.rs",
+      "sha256": "c85faaa6518aaac83152b8803fdc2b10315992ae3e07a5fab151dc529ef97a68"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/dto.rs",
+      "sha256": "185e104205af72517d401819fa49b9141eb95fcd3a5e36d82fa72305a80f8c6a"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/profile.rs",
+      "sha256": "f9a0db85b2e0fa6f02f77d2b14a6b6d35fbcf767e73d31ac86fe49fc338ec5b8"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/management.rs",
+      "sha256": "e3505937ada9d28a62da4dc2697148bb0f970c98ca1df673a8ef5e60731a4c7e"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "docs/tong-mac-profile.md",
+      "sha256": "a15afe76dac020846cf78a87e93b9bd1773fa9eab4b815a3a4e20c3e10f0bfd6"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "docs/tong-mac-sdk.md",
+      "sha256": "6b48699f168d60bb14decbaff76f0ce701454b0c7999f32750abc6fac9d59e4c"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Common/TongMacProfile.cs",
+      "sha256": "8ea407e4419d1aa22f1d10122484771fb39c22ad624229f0419a4d4ab527ce65"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Common/TongMacCommands.cs",
+      "sha256": "38f8b10158985476d27be483e6ecc71ddc5c99401cec1c8764223bcc5aed24e0"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Common/TongMacSignature.cs",
+      "sha256": "967526934b32cdb691f9808f65c1932652ffdd44c2a22fb5809f1c7508a6b7b9"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Struct/SsoPacker.cs",
+      "sha256": "61b298e5471ec6924d4f83c37f7e6f2337279e9310f06149c902e430c5d75ee4"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Struct/ServicePacker.cs",
+      "sha256": "c4f8d27327be20a054c280f248f222ec814153f42d6bda16ad8f929b46f2b8c6"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Login/WtLogin.cs",
+      "sha256": "cc72c0770a93fc37a240179b3a60d65461b584119a5c31e15df02c2d293417db"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/Login/NTLoginCommon.cs",
+      "sha256": "546e0dcf646fb2b5c0e3a2d52068c4d66eb508c1d948848c22ace4021834f106"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/Login/KeyExchangeService.cs",
+      "sha256": "14c3e944a3c1993c2bffc36f7810bd21fabcbc0e32002720128d274dbb7acca8"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/Login/EasyLoginService.cs",
+      "sha256": "5c0d448067876006455ad9deab39ceea98a5b489617baddb03f25c6d2423c135"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/System/InfoSyncService.cs",
+      "sha256": "add2cd55f0874d9fafae386413837f22e8db0f6efd845f540a149f3a6cad01d3"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/System/SsoHeartBeatService.cs",
+      "sha256": "a01d9662d9f4033d1645acd63ebedf5f9d44c67bef565a88e9e6049afb2c35b8"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Common/BotAppInfo.cs",
+      "sha256": "279997318fa2d27f58483b6576b12ec8b5050faae511d5f6a1c431ca955ae8b1"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Common/BotKeystore.cs",
+      "sha256": "bc60ced668785d43585d19faa2641113697e5e8b342549dfed3060f8b645b07e"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Login/TlvQrCode.cs",
+      "sha256": "43735097a07964e140ffc68d6350de40c19fa76f5abc8472e9e42a433a31be62"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Login/Tlv.cs",
+      "sha256": "042c45cfa8bc356be739181f29f9ff11220fdbe33bdfd00fec7d9add0f0c99a3"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Struct/SsoReserveFields.cs",
+      "sha256": "8d68636402f59342fc9f2a9f4ff483c95479476d0e48999f6603853893bcf09e"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Utility/Binary/BinaryPacket.cs",
+      "sha256": "1586baa56292aee574d2623f9cbfc9a45f8795e4074f3d001ca790458930dbe3"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Utility/Cryptography/EcdhProvider.cs",
+      "sha256": "3a0b54ab70ea6bfd3f19fe1ffcf5136e601279bc38b47856ec03b379af4a8105"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Utility/Cryptography/TeaProvider.cs",
+      "sha256": "747468e127ddfc37304d98a8d60f10184a775564648c272c5bc1b92ac7c02996"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "tests/Tong.Adapter.Tests/MacIntegrationChecks.cs",
+      "sha256": "7970e8fd3d44766a1ea57ac6e018bbc2668a168a41229db6d020276c6adee5bc"
+    },
+    {
+      "repository": "lucky-lillia-plugin-ntqq-protocol",
+      "head": "8a06b90e81357214e31d8b77f91431b51cde3b85",
+      "path": "src/qqProtocol/direct-lib/profiles/macos.ts",
+      "sha256": "07948c9902f9128cd2e22c386a3341c2ef80492aa41c42e4094625d2a0de8002"
+    },
+    {
+      "repository": "lucky-lillia-plugin-ntqq-protocol",
+      "head": "8a06b90e81357214e31d8b77f91431b51cde3b85",
+      "path": "src/qqProtocol/direct-lib/packet.ts",
+      "sha256": "b7a1056446abc47c3d3a1bdc0d472207ca0b126e469c0f1509958ba71cbb213f"
+    },
+    {
+      "repository": "lucky-lillia-plugin-ntqq-protocol",
+      "head": "8a06b90e81357214e31d8b77f91431b51cde3b85",
+      "path": "src/qqProtocol/direct-lib/login.ts",
+      "sha256": "364c2adabd32bdb9f9f424c97ec4165ecbab2339793cd8af382bba86ab74a7d8"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/Login/TransEmpService.cs",
+      "sha256": "770bb1cd15eb2b4e451753000f2b52097d0bb9fcea9a520f34914ea7b05319ac"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Login/QrLoginExtInfo.cs",
+      "sha256": "da6a36fa6078436e926fe6ce345be606b51ad280ddd0ad8d5d3d994b9c84f62b"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Events/Login/TransEmpEvent.cs",
+      "sha256": "a787f755175ae31c9a73b37e14c373604f32fbcdbbd29de9353228fb5aac86d3"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Logic/WtExchangeLogic.cs",
+      "sha256": "7369f8cada2109f42431321230f338c51f782338f8ee8ae2de2ffcdc633e99ec"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Proto.Generator/ProtoSourceGenerator.Emitter.Deserialize.cs",
+      "sha256": "6dab3cfdd3e5a7238872fb83a08fcba62897aeef1a244de5d927dee5e2407a22"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/macos/sdk.rs",
+      "sha256": "26b85e65543fb18c88f6f0e6b0859320acd7b56b74ba6c84a2463cc69968e432"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/macos/authenticated_token.rs",
+      "sha256": "39e7ed4a4afb0b862f7b1991144aca1a83aea910389703a17cf99b45c66b89d8"
+    },
+    {
+      "repository": "Tong.sign",
+      "head": "9b938c62c5c66405edabfc49cbef1c22daf4cab7",
+      "path": "src/macos/lifecycle.rs",
+      "sha256": "8bfc02e6bcb8f2ae12af061bf3a8e6cdbd4cb65e6d976e48b623505a14f04b9e"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Packets/Login/NTLogin.cs",
+      "sha256": "b738e8857c5af73a6c2717448c71695225b740d05c1a4b01291073aba3483892"
+    },
+    {
+      "repository": "Lagrange.Core",
+      "head": "b3e4d2152fdeb1add9bc07e61baaccbad6dcb3b3",
+      "path": "Lagrange.Core/Internal/Services/Login/UnusualEasyLoginService.cs",
+      "sha256": "034116393409823c75ef5e444fedf396e9cb2568f716eb03e3106d1f31df5b17"
+    }
+  ],
+  "wire_fixture": {
+    "path": "crates/core/tests/fixtures/mac-lagrange-wire.json",
+    "sha256": "871597ee7ef9bae12d3112b3979e4dc4a71824aa5d5acc58655d0b17a7d8ac18",
+    "generator": "scripts/mac-reference/Program.cs",
+    "scope": "Actual reference builders with synthetic keys; no network or real QQ acceptance"
+  },
+  "response_fixture": {
+    "path": "crates/core/tests/fixtures/mac-lagrange-responses.json",
+    "sha256": "7a93e2ef8e22f012d989c0b160352e7c30100b05248140cb6dbc3ea63a41d785",
+    "generator": "scripts/mac-reference/ResponseVectors.cs",
+    "scope": "Synthetic replies accepted by actual reference parsers; includes redacted tag8 live-failure shape reconstruction, no real packet values"
+  }
+}

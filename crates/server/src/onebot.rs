@@ -1566,7 +1566,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
         if matches!(Handler::for_name(canonical),Handler::Web|Handler::Qzone|Handler::QzonePublic|Handler::GroupWeb|Handler::QzoneFeeds|Handler::Album|Handler::Misc|Handler::Flash|Handler::ProfileLike) {public_result["data"]=json!({"redacted":true});}
         let activity = json!({"kind":"action","uin":record.uin,"action":canonical,"params":public_params,
             "response":public_result,"ms":started.elapsed().as_millis()});
-        app.events.publish_activity(&record.uin, activity);
+        app.events.scoped(&record.id.to_string()).publish_activity(&record.uin, activity);
         yield decorate(result);
     }.boxed()
 }

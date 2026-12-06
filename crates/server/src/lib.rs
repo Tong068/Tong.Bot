@@ -23,12 +23,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tong_runtime::{
-    Events,
-    core::{self, Error},
-    manager::Manager,
-    store,
-};
 use std::{
     convert::Infallible,
     path::PathBuf,
@@ -38,6 +32,12 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tong_runtime::{
+    Events,
+    core::{self, Error},
+    manager::Manager,
+    store,
+};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -449,7 +449,7 @@ async fn ready(State(app): State<Arc<App>>) -> Response {
 }
 async fn capabilities() -> Json<Value> {
     Json(
-        json!({"backend":"native-rust","role":"protocol-client","profile":core::PROFILE,
+        json!({"backend":"native-rust","role":"protocol-client","profile":core::PROFILE,"profiles":[{"profile":core::profile::Profile::Linux,"version":"3.2.35-54395","implemented":true},{"profile":core::profile::Profile::Mac,"version":"7.0.3-54395","implemented":true,"realQqVerified":false}],
         "hostPlatform":std::env::consts::OS,"hostArchitecture":std::env::consts::ARCH,
         "signing":"external-api-only","coldSigning":false,"postLoginSigning":false,
         "qrLogin":true,"restore":true,"messageReception":true,"messageSending":true,

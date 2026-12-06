@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+mod macos;
 mod tong;
 
 #[derive(Clone)]
@@ -64,11 +65,32 @@ impl Endpoint {
         let value = tong::capabilities(self).await?;
         tong_capabilities(&value)
     }
+    pub async fn capabilities_for(&self, profile: core::profile::Profile) -> Result<Value> {
+        let mut caps = self.capabilities("").await?;
+        let selected = caps["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["profile"] == profile.id())
+            .unwrap()
+            .clone();
+        check(selected["available"] == true, "SIGN_PROFILE_UNAVAILABLE")?;
+        caps["profile"] = json!(profile);
+        caps["transport"] = selected["transport"].clone();
+        if profile == core::profile::Profile::Mac {
+            caps["deviceTemplate"] = json!({"protocolOs":"Mac","osVersion":"22.6.0"});
+        }
+        Ok(caps)
+    }
     pub fn transport_path(&self) -> &'static str {
         "/api/tong/v1/contexts"
     }
     pub async fn open(&self, device: &crate::device::Device, uin: &str) -> Result<Context> {
+        device.validate()?;
         check(uin == "0", "TONG_SIGN_FRESH_QR_REQUIRED")?;
+        if device.profile == core::profile::Profile::Mac.id() {
+            return macos::Owner::open(self.clone(), device, 0).await;
+        }
         tong::Owner::open(self.clone(), &device.device_id, None).await
     }
     pub(crate) async fn open_easy(
@@ -76,25 +98,49 @@ impl Endpoint {
         device: &crate::device::Device,
         uin: u32,
     ) -> Result<Context> {
+        device.validate()?;
+        if device.profile == core::profile::Profile::Mac.id() {
+            return macos::Owner::open(self.clone(), device, uin).await;
+        }
         tong::Owner::open(self.clone(), &device.device_id, Some(uin)).await
+    }
+    pub(crate) async fn open_mac_qr_renewal(
+        &self,
+        device: &crate::device::Device,
+        uin: u32,
+    ) -> Result<Context> {
+        device.validate()?;
+        check(
+            device.profile == core::profile::Profile::Mac.id() && uin > 0,
+            "SESSION_BINDING_MISMATCH",
+        )?;
+        macos::Owner::open(self.clone(), device, uin).await
     }
 }
 
 fn tong_capabilities(value: &Value) -> Result<Value> {
-    let profile = value["profiles"]
-        .as_array()
-        .and_then(|profiles| profiles.iter().find(|p| p["profile"] == core::PROFILE))
-        .ok_or(Error {
-            code: "SIGN_PROFILE_UNAVAILABLE",
-        })?;
+    let mut profiles = Vec::new();
+    for p in [core::profile::Profile::Linux, core::profile::Profile::Mac] {
+        let path = if p == core::profile::Profile::Linux {
+            "/api/tong/v1/contexts"
+        } else {
+            "/api/tong/macos/v1/contexts"
+        };
+        let remote = value["profiles"]
+            .as_array()
+            .and_then(|a| a.iter().find(|v| v["profile"] == p.id()));
+        let available = remote.is_some_and(|v| {
+            v["cold_signing"] == true
+                && v["full_lifecycle"] == true
+                && v["transport"] == path
+                && (p == core::profile::Profile::Linux || v["policy"] == "macos-fixed-no-hit-v1")
+        });
+        profiles.push(json!({"profile":p,"version":p.version(),"available":available,"transport":path,"clientImplemented":true,"reason":if available {Value::Null} else {json!("SIGN_PROFILE_UNAVAILABLE")}}));
+    }
     check(
-        profile["cold_signing"] == true
-            && profile["full_lifecycle"] == true
-            && profile["transport"] == "/api/tong/v1/contexts",
+        profiles.iter().any(|p| p["available"] == true),
         "SIGN_PROFILE_UNAVAILABLE",
     )?;
-    // Tong.sign does not publish a device template. This is the client's saved
-    // protocol identity, not a claim about the signing service's host kernel.
     let os = std::env::var("TONG_BOT_DEVICE_OS_VERSION")
         .ok()
         .or_else(|| {
@@ -103,9 +149,9 @@ fn tong_capabilities(value: &Value) -> Result<Value> {
                 .map(|s| s.trim().to_owned())
         })
         .unwrap_or_else(|| "6.8.0".into());
-    Ok(json!({"role":"signing-service","profile":core::PROFILE,
-        "transport":"/api/tong/v1/contexts", "deviceTemplate":{"protocolOs":"Linux","osVersion":os},
-        "source":value}))
+    Ok(
+        json!({"role":"signing-service","profile":core::PROFILE,"profiles":profiles,"transport":"/api/tong/v1/contexts","deviceTemplate":{"protocolOs":"Linux","osVersion":os},"source":value}),
+    )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskKind {
@@ -126,6 +172,7 @@ pub struct Context {
     socket: Option<uuid::Uuid>,
     // None means closed; there is no alternate signing transport.
     owner: Option<tong::Owner>,
+    mac: Option<macos::Owner>,
 }
 impl Context {
     /// Writes each prepared QQ packet once; dispatch is driven by actual TCP writes.
@@ -151,10 +198,14 @@ impl Context {
         )
         .map_err(fail)?;
         let delivery = if let Some(p) = packet {
-            self.owner()
-                .map_err(fail)?
-                .validate_packet(p)
-                .map_err(fail)?;
+            if let Some(mac) = &self.mac {
+                mac.validate_packet(p).map_err(fail)?;
+            } else {
+                self.owner()
+                    .map_err(fail)?
+                    .validate_packet(p)
+                    .map_err(fail)?;
+            }
             check(
                 p.callback["binding"]["seq"] == seq && p.command == command,
                 "SIGNING_CALLBACK_BINDING",
@@ -162,10 +213,14 @@ impl Context {
             .map_err(fail)?;
             p.delivery.clone()
         } else {
-            self.owner()
-                .map_err(fail)?
-                .validate_login(seq, command)
-                .map_err(fail)?;
+            if let Some(mac) = &self.mac {
+                mac.validate_login(seq, command).map_err(fail)?;
+            } else {
+                self.owner()
+                    .map_err(fail)?
+                    .validate_login(seq, command)
+                    .map_err(fail)?;
+            }
             self.login_write_state().map_err(fail)?
         };
         let exchange = conn.exchange_tracked(seq, command, frame, deadline, cancel, &delivery);
@@ -210,11 +265,18 @@ impl Context {
             self.socket != Some(conn.identity()) && !conn.cancelled().is_cancelled(),
             "SIGNING_CONNECTION_MISMATCH",
         )?;
-        self.owner()?.connected().await?;
+        if let Some(mac) = &mut self.mac {
+            mac.connected().await?;
+        } else {
+            self.owner()?.connected().await?;
+        }
         self.socket = Some(conn.identity());
         Ok(())
     }
     pub(crate) fn transport_uin(&mut self) -> Result<u32> {
+        if let Some(mac) = &self.mac {
+            return Ok(mac.uin);
+        }
         Ok(self.owner()?.uin)
     }
     pub async fn sign_login(
@@ -226,32 +288,54 @@ impl Context {
         sequence: u32,
         id: &str,
     ) -> Result<Signature> {
-        let result = self
-            .owner()?
-            .sign(Some(operation), uin, command, body, sequence)
-            .await;
+        let result = if let Some(mac) = &mut self.mac {
+            mac.sign(Some(operation), uin, command, body, sequence)
+                .await
+        } else {
+            self.owner()?
+                .sign(Some(operation), uin, command, body, sequence)
+                .await
+        };
         if let Some(events) = &self.endpoint.events {
             events.signature_result(id, result.as_ref().err().map(|e| e.code));
         }
         result
     }
     pub async fn login_dispatched(&mut self) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            return mac.login_dispatched().await;
+        }
         self.owner()?.login_dispatched().await
     }
     pub(crate) fn login_write_state(&mut self) -> Result<crate::transport::WriteState> {
+        if let Some(mac) = &self.mac {
+            return mac.login_write_state();
+        }
         self.owner()?.login_write_state()
     }
     /// Reconcile an abandoned HTTP operation without granting QQ dispatch permission.
     pub async fn reconcile(&mut self) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            return mac.reconcile().await;
+        }
         self.owner()?.reconcile().await
     }
     pub async fn unresolved(&mut self) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            return mac.unresolved().await;
+        }
         self.owner()?.unresolved().await
     }
     pub async fn login_completed(&mut self, outcome: Value) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            return mac.login_completed(outcome).await;
+        }
         self.owner()?.login_completed(outcome).await
     }
     pub async fn initialize_account(&mut self) -> Result<()> {
+        if self.mac.is_some() {
+            return Ok(());
+        }
         self.owner()?.initialize_account().await
     }
     pub async fn sign(
@@ -261,31 +345,73 @@ impl Context {
         sequence: u32,
         id: &str,
     ) -> Result<Signature> {
-        let owner = self.owner()?;
-        let result = owner.sign(None, owner.uin, command, body, sequence).await;
+        let result = if let Some(mac) = &mut self.mac {
+            mac.sign(None, mac.uin, command, body, sequence).await
+        } else {
+            let owner = self.owner()?;
+            owner.sign(None, owner.uin, command, body, sequence).await
+        };
         if let Some(events) = &self.endpoint.events {
             events.signature_result(id, result.as_ref().err().map(|e| e.code));
         }
         result
     }
     pub async fn next(&mut self, sequence: u32) -> Result<Option<Packet>> {
+        if let Some(mac) = &mut self.mac {
+            return mac.next(sequence).await;
+        }
         self.owner()?.next(sequence).await
     }
     pub async fn dispatched(&mut self, p: &Packet) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            return mac.dispatched(p).await;
+        }
         self.owner()?.dispatched(p).await
     }
     pub async fn submit(&mut self, p: &Packet, response: &core::sso::Response) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            return mac.submit(p, response).await;
+        }
         self.owner()?.submit(p, response).await
     }
     pub fn task_ready(&self) -> bool {
-        self.owner.as_ref().is_some_and(|owner| owner.task_ready())
+        self.mac.as_ref().is_some_and(|owner| owner.task_ready())
+            || self.owner.as_ref().is_some_and(|owner| owner.task_ready())
+    }
+    pub fn mac_guid(&self) -> Option<&str> {
+        self.mac.as_ref().map(|m| m.guid.as_str())
+    }
+    pub fn is_mac(&self) -> bool {
+        self.mac.is_some()
+    }
+    pub fn token_ready(&self) -> bool {
+        self.mac.as_ref().is_some_and(|m| m.token_ready())
+            || self.owner.as_ref().is_some_and(|o| {
+                !o.failed && core::clock_micros().is_ok_and(|n| o.token_expiry > n / 1_000_000)
+            })
+    }
+    pub fn needs_signature(&self, mode: u8, command: &str) -> Result<bool> {
+        if let Some(mac) = &self.mac {
+            mac.needs_signature(mode, command)
+        } else {
+            core::sso::needs_signature(mode, command)
+        }
     }
     pub fn fail(&mut self) {
+        if let Some(mac) = &mut self.mac {
+            mac.failed = true;
+        }
         if let Some(owner) = self.owner.as_mut() {
             owner.failed = true;
         }
     }
     pub async fn close(&mut self) {
+        if let Some(mac) = &mut self.mac {
+            match mac.close().await {
+                Ok(()) => self.mac = None,
+                Err(e) => tracing::warn!(operation = "sign-close", code = e.code),
+            }
+        }
         if let Some(owner) = self.owner.as_mut() {
             match owner.close().await {
                 Ok(()) => {
@@ -298,6 +424,15 @@ impl Context {
 }
 impl Drop for Context {
     fn drop(&mut self) {
+        if let Some(mut mac) = self.mac.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                if let Err(e) = mac.close().await {
+                    tracing::warn!(operation = "sign-close", code = e.code);
+                }
+            });
+        }
         if let Some(mut owner) = self.owner.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {

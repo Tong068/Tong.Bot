@@ -8,6 +8,8 @@ pub(super) struct Health {
     checked: Option<Instant>,
     checked_at: Option<u64>,
     error: Option<&'static str>,
+    profiles: Value,
+    remote_host: Value,
 }
 
 pub(super) async fn status(app: Arc<App>) -> Value {
@@ -43,6 +45,14 @@ pub(super) async fn status(app: Arc<App>) -> Value {
                 _ = app.stop.cancelled() => return,
                 result = tokio::time::timeout(Duration::from_secs(10), endpoint.capabilities(&request_id)) => result,
             };
+            let profiles = match &result {
+                Ok(Ok(v)) => v["profiles"].clone(),
+                _ => Value::Null,
+            };
+            let remote_host = match &result {
+                Ok(Ok(v)) => json!({"os":v["source"]["host_os"],"arch":v["source"]["host_arch"]}),
+                _ => Value::Null,
+            };
             let error = match result {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => Some(error.code),
@@ -61,6 +71,8 @@ pub(super) async fn status(app: Arc<App>) -> Value {
                     .as_millis() as u64,
             );
             health.error = error;
+            health.profiles = profiles;
+            health.remote_host = remote_host;
             app.events.publish(
                 "sign-health",
                 json!({"state":if error.is_none() {"healthy"} else {"unhealthy"}}),
@@ -78,6 +90,6 @@ pub(super) async fn status(app: Arc<App>) -> Value {
         "unhealthy"
     };
     json!({"configured":configured,"healthy":healthy,"state":state,"checkedAt":health.checked_at,
-        "error":health.error,"hostOs":std::env::consts::OS,"hostArch":std::env::consts::ARCH,
-        "profiles":[{"profile":core::PROFILE,"available":healthy,"transport":transport}]})
+        "remoteHostOs":health.remote_host["os"],"remoteHostArch":health.remote_host["arch"],"error":health.error,"hostOs":std::env::consts::OS,"hostArch":std::env::consts::ARCH,
+        "profiles":if health.profiles.is_array() {health.profiles.clone()} else {json!([{"profile":core::PROFILE,"available":false,"transport":transport},{"profile":core::profile::Profile::Mac,"available":false,"reason":"SIGN_PROFILE_UNAVAILABLE","transport":"/api/tong/macos/v1/contexts"}])}})
 }

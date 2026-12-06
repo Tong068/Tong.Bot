@@ -596,11 +596,11 @@ fn instance_rows(value: &Value) -> Vec<Value> {
                 .then_some(code)
         });
         json!({
-            "id":row["id"],"displayName":row["label"],"profile":core::PROFILE,
+            "id":row["id"],"displayName":row["label"],"profile":row["profile"],
             "device":{"name":device["name"].as_str().unwrap_or("Unknown"),"model":device["name"].as_str().unwrap_or("Unknown"),"guidHex":"","androidId":"","qimei":"","signDeviceId":device["fingerprint"],"bound":row["hasSession"]},
         "uin":row["uin"].as_str().and_then(|value|value.parse::<i64>().ok()).unwrap_or(0),"nickname":row["nickname"].as_str().unwrap_or(""),
             "state":status["state"].as_str().unwrap_or("stopped"),"connected":status["running"] == true,
-            "online":status["online"] == true,"tokenReady":row["hasSession"] == true,
+            "online":status["online"] == true,"tokenReady":status["tokenReady"] == true,
             "signHealthy":true,"error":error,"hasTickets":row["hasSession"] == true,
             "transferSuspended":row["transferSuspended"] == true
         })
@@ -620,7 +620,7 @@ struct CreateInstance {
 async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<Json<Value>> {
     let input: CreateInstance =
         serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
-    core::check(input.profile == core::PROFILE, "PROFILE_UNSUPPORTED")?;
+    let profile = core::profile::Profile::parse(&input.profile)?;
     core::check(
         !input.display_name.trim().is_empty() && input.display_name.len() <= 128,
         "INSTANCE_NAME_INVALID",
@@ -632,19 +632,20 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
         .await
         .clone()
         .ok_or(ApiError("SIGN_NOT_CONFIGURED", 503))?;
-    let caps = endpoint.capabilities(&Uuid::new_v4().to_string()).await?;
+    let caps = endpoint.capabilities_for(profile).await?;
     core::check(
-        caps["role"] == "signing-service" && caps["profile"] == core::PROFILE,
+        caps["role"] == "signing-service" && caps["profile"] == profile.id(),
         "SIGN_PROFILE_UNAVAILABLE",
     )?;
     let os = caps["deviceTemplate"]["osVersion"]
         .as_str()
         .ok_or(ApiError("SIGN_PROFILE_UNAVAILABLE", 503))?;
     let id = manager
-        .add_pending(
+        .add_pending_profile(
             input.display_name.trim().into(),
             os,
             (!input.device_name.trim().is_empty()).then(|| input.device_name.trim().to_owned()),
+            profile,
         )
         .await?;
     let status = manager.snapshot().await;
@@ -872,7 +873,7 @@ async fn preview_migration(
         },
     );
     Ok(Json(
-        json!({"previewId":preview_id,"account":preview["uinMasked"],"profile":core::PROFILE,"deviceName":device_name,"conditions":["Tong 账号迁移文件会在目标服务中离线导入，不会自动启动 QQ。","登录票据为敏感信息；启动目标前请先停止源账号。","重复的 QQ 账号或设备身份将被拒绝，避免覆盖正在运行的账号。"]}),
+        json!({"previewId":preview_id,"account":preview["uinMasked"],"profile":preview["device"]["profile"],"deviceName":device_name,"conditions":["Tong 账号迁移文件会在目标服务中离线导入，不会自动启动 QQ。","登录票据为敏感信息；启动目标前请先停止源账号。","重复的 QQ 账号或设备身份将被拒绝，避免覆盖正在运行的账号。"]}),
     ))
 }
 async fn import_migration(

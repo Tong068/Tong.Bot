@@ -19,6 +19,8 @@ pub struct Record {
     pub uin: String,
     pub label: String,
     #[serde(default)]
+    pub profile: crate::core::profile::Profile,
+    #[serde(default)]
     pub pending_login: bool,
     #[serde(default)]
     pub transfer_suspended: bool,
@@ -58,7 +60,8 @@ impl Manager {
             valid_uin(&r.uin)?;
             valid_label(&r.label)?;
             check(
-                uins.insert(r.uin.clone()) && ids.insert(r.id),
+                (r.pending_login || uins.insert((r.profile.id(), r.uin.clone())))
+                    && ids.insert(r.id),
                 "ACCOUNT_REGISTRY_INVALID",
             )?;
         }
@@ -81,16 +84,16 @@ impl Manager {
         self.registry.lock().await.accounts.clone()
     }
     pub async fn record(&self, uin: &str) -> Result<Record> {
-        self.registry
-            .lock()
-            .await
+        let registry = self.registry.lock().await;
+        let mut matches = registry
             .accounts
             .iter()
-            .find(|r| r.uin == uin)
-            .cloned()
-            .ok_or(Error {
-                code: "ACCOUNT_NOT_FOUND",
-            })
+            .filter(|r| !r.pending_login && r.uin == uin);
+        let record = matches.next().ok_or(Error {
+            code: "ACCOUNT_NOT_FOUND",
+        })?;
+        check(matches.next().is_none(), "ACCOUNT_SELECTION_REQUIRED")?;
+        Ok(record.clone())
     }
     pub async fn record_by_id(&self, id: uuid::Uuid) -> Result<Record> {
         self.registry
@@ -170,7 +173,11 @@ impl Manager {
         let mut registry = self.registry.lock().await;
         check(registry.accounts.len() < 32, "ACCOUNT_LIMIT")?;
         check(
-            !registry.accounts.iter().any(|r| r.uin == uin),
+            !registry.accounts.iter().any(|r| {
+                !r.pending_login
+                    && r.profile == crate::core::profile::Profile::Linux
+                    && r.uin == uin
+            }),
             "ACCOUNT_ALREADY_EXISTS",
         )?;
         let id = uuid::Uuid::new_v4();
@@ -181,6 +188,7 @@ impl Manager {
             id,
             uin,
             label,
+            profile: crate::core::profile::Profile::Linux,
             pending_login: false,
             transfer_suspended: false,
         };
@@ -203,12 +211,27 @@ impl Manager {
         os_version: &str,
         device_name: Option<String>,
     ) -> Result<uuid::Uuid> {
+        self.add_pending_profile(
+            label,
+            os_version,
+            device_name,
+            crate::core::profile::Profile::Linux,
+        )
+        .await
+    }
+    pub async fn add_pending_profile(
+        &self,
+        label: String,
+        os_version: &str,
+        device_name: Option<String>,
+        profile: crate::core::profile::Profile,
+    ) -> Result<uuid::Uuid> {
         let _op = self.operation.lock().await;
         valid_label(&label)?;
         let mut registry = self.registry.lock().await;
         check(registry.accounts.len() < 32, "ACCOUNT_LIMIT")?;
         let id = uuid::Uuid::new_v4();
-        let mut device = Device::generate(os_version)?;
+        let mut device = Device::generate_profile(profile, os_version)?;
         if let Some(name) = device_name {
             check(
                 !name.is_empty()
@@ -230,6 +253,7 @@ impl Manager {
             id,
             uin: placeholder,
             label,
+            profile,
             pending_login: true,
             transfer_suspended: false,
         };
@@ -368,6 +392,18 @@ impl Manager {
         let record = r.accounts.iter().find(|a| a.id == id).ok_or(Error {
             code: "ACCOUNT_NOT_FOUND",
         })?;
+        let bytes =
+            crate::store::read_private(&self.root_for(record), "device.json")?.ok_or(Error {
+                code: "ACCOUNT_DEVICE_MISSING",
+            })?;
+        let device: Device = serde_json::from_slice(&bytes).map_err(|_| Error {
+            code: "DEVICE_STATE_INVALID",
+        })?;
+        device.validate()?;
+        check(
+            device.profile == record.profile.id(),
+            "DEVICE_PROFILE_MISMATCH",
+        )?;
         let mut accounts = self.accounts.lock().await;
         if let Some(a) = accounts.get(&id) {
             return Ok(a.clone());
@@ -391,6 +427,7 @@ impl Manager {
                 record.uin.clone(),
             )
         };
+        let a = Account::for_profile(a, record.profile);
         accounts.insert(id, a.clone());
         Ok(a)
     }
@@ -519,7 +556,10 @@ impl Manager {
         let mut registry = self.registry.lock().await;
         check(registry.accounts.len() < 32, "ACCOUNT_LIMIT")?;
         check(
-            !registry.accounts.iter().any(|r| r.uin == data.uin),
+            !registry
+                .accounts
+                .iter()
+                .any(|r| !r.pending_login && r.profile.id() == device.profile && r.uin == data.uin),
             "ACCOUNT_ALREADY_EXISTS",
         )?;
         for r in &registry.accounts {
@@ -543,6 +583,7 @@ impl Manager {
             id,
             uin: data.uin.clone(),
             label: data.label.clone(),
+            profile: crate::core::profile::Profile::parse(&device.profile)?,
             pending_login: false,
             transfer_suspended: false,
         };
@@ -588,11 +629,11 @@ impl Manager {
         let existing = registry
             .accounts
             .iter()
-            .find(|r| r.uin == data.uin)
+            .find(|r| !r.pending_login && r.profile.id() == device.profile && r.uin == data.uin)
             .map(|r| r.id);
         let fingerprint = hex::encode(Sha256::digest(device.device_id.as_bytes()));
         Ok(
-            json!({"uinMasked":format!("{}***{}",&data.uin[..2],&data.uin[data.uin.len()-2..]),"label":data.label,"exportedAt":data.exported_at,"device":{"name":device.device_name,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version},"hasSession":true,"existingAccountId":existing}),
+            json!({"uinMasked":format!("{}***{}",&data.uin[..2],&data.uin[data.uin.len()-2..]),"label":data.label,"exportedAt":data.exported_at,"device":{"profile":device.profile,"name":device.device_name,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version},"hasSession":true,"existingAccountId":existing}),
         )
     }
     pub async fn resume_local(&self, id: uuid::Uuid, confirm_stopped: bool) -> Result<()> {
@@ -617,6 +658,7 @@ impl Manager {
     }
     pub async fn snapshot(&self) -> Value {
         let mut registry = self.registry.lock().await;
+        let mut next = registry.clone();
         let mut bound = Vec::new();
         for (index, record) in registry.accounts.iter().enumerate() {
             if !record.pending_login {
@@ -633,30 +675,31 @@ impl Manager {
                 .and_then(|bytes| serde_json::from_slice::<Device>(&bytes).ok());
             if let (Some(session), Some(device)) = (session, device)
                 && device.validate().is_ok()
+                && session.profile == device.profile
+                && device.profile == record.profile.id()
                 && session.device_id == device.device_id
                 && session.device_name == device.device_name
-                && !registry.accounts.iter().any(|other| {
-                    other.id != record.id && !other.pending_login && other.uin == session.uin
+                && !next.accounts.iter().any(|other| {
+                    other.id != record.id
+                        && !other.pending_login
+                        && other.profile == record.profile
+                        && other.uin == session.uin
                 })
             {
-                bound.push((index, session.uin));
+                next.accounts[index].uin = session.uin;
+                next.accounts[index].pending_login = false;
+                bound.push(index);
             }
-        }
-        for (index, uin) in &bound {
-            registry.accounts[*index].uin.clone_from(uin);
-            registry.accounts[*index].pending_login = false;
         }
         if !bound.is_empty() {
             if let Err(error) = self
                 .store
-                .write("accounts.json", &serde_json::to_vec(&*registry).unwrap())
+                .write("accounts.json", &serde_json::to_vec(&next).unwrap())
             {
                 tracing::error!(operation = "account-identity", code = error.code);
-                for (index, _) in bound {
-                    registry.accounts[index].pending_login = true;
-                }
             } else {
-                for (index, _) in &bound {
+                *registry = next;
+                for index in &bound {
                     self.events.publish(
                         "accounts-changed",
                         json!({"accountId":registry.accounts[*index].id,"code":"ACCOUNT_IDENTITY_BOUND"}),
@@ -693,16 +736,24 @@ impl Manager {
                 let bytes=crate::store::read_private(&root,"device.json")?.ok_or(Error {code:"ACCOUNT_DEVICE_MISSING"})?;
                 let device:Device=serde_json::from_slice(&bytes).map_err(|_|Error{code:"DEVICE_STATE_INVALID"})?;
                 device.validate()?;
+                check(device.profile==r.profile.id(),"DEVICE_PROFILE_MISMATCH")?;
                 if let Some(bytes)=crate::store::read_private(&root,"session-state.json")? {
                     let s=crate::account::Session::parse(&bytes)?;
-                    check(s.uin==r.uin && s.device_id==device.device_id && s.device_name==device.device_name,"SESSION_BINDING_MISMATCH")?;
+                    // Pending records keep a placeholder UIN until registry
+                    // binding succeeds. A same-account collision must not make
+                    // valid profile/device-bound tickets disappear or force QR
+                    // over an existing session on the next start.
+                    check(s.profile==device.profile && device.profile==r.profile.id() && (r.pending_login || s.uin==r.uin) && s.device_id==device.device_id && s.device_name==device.device_name,"SESSION_BINDING_MISMATCH")?;
                     check(s.signing_mode.is_some(),"SIGNING_POLICY_MISSING")?;
                     has_session=true;
+                    if r.pending_login && records.iter().any(|other|other.id!=r.id && !other.pending_login && other.profile==r.profile && other.uin==s.uin) {
+                        storage_code=Some("ACCOUNT_ALREADY_EXISTS");
+                    }
                 }
                 let fingerprint=hex::encode(Sha256::digest(device.device_id.as_bytes()));
                 Ok(json!({"name":device.device_name,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version}))
             })().unwrap_or_else(|e|{storage_code=Some(e.code);Value::Null});
-            rows.push(json!({"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)} ,"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended}));
+            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)} ,"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended}));
         }
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }

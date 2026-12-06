@@ -60,7 +60,11 @@ pub(super) fn load(root: &std::path::Path) -> core::Result<Option<SignConfig>> {
         let saved: SignConfig = serde_json::from_slice(&bytes).map_err(|_| Error {
             code: "SIGN_STORE_INVALID",
         })?;
-        if saved.protocol.as_deref().is_some_and(|protocol| protocol != "tong-v1") {
+        if saved
+            .protocol
+            .as_deref()
+            .is_some_and(|protocol| protocol != "tong-v1")
+        {
             // Do not send credentials from the removed API to Tong.sign.
             // Keep the original file until the administrator explicitly saves.
             tracing::warn!(
@@ -204,7 +208,9 @@ async fn test(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<Json<Value>
         caps["role"] == "signing-service" && caps["profile"] == core::PROFILE,
         "SIGN_PROFILE_UNAVAILABLE",
     )?;
-    Ok(Json(json!({"healthy":true,"profile":core::PROFILE})))
+    Ok(Json(
+        json!({"healthy":true,"profile":core::PROFILE,"profiles":caps["profiles"]}),
+    ))
 }
 
 #[cfg(test)]

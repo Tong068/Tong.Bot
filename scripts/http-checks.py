@@ -76,7 +76,7 @@ def main():
     status, catalog = source.request('/admin/api/catalog')
     assert status == 200 and any(action['name'] == 'send_private_msg' for action in catalog), status
     status, _ = source.request('/admin/api/instances', {
-        'displayName': 'Unsupported profile', 'profile': 'macos-x64-7.0.3-54395'})
+        'displayName': 'Unsupported profile', 'profile': 'macos-arm64-7.0.3-54395'})
     assert status == 422
     for path in ('/api', '/api/', '/api/accounts', '/api/admin/session', '/v1/contexts', '/v1/contexts/id/sign', '/v1/contexts/id/security', '/api/sign/sec-sign', '/api/sign/request'):
         for method in ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'):

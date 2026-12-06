@@ -77,6 +77,7 @@ pub(super) struct Owner {
     connection: u64,
     pub uin: u32,
     pub failed: bool,
+    pub token_expiry: u64,
     pending: Option<Pending>,
     journal: Option<Journal>,
     poll_at: Instant,
@@ -141,6 +142,7 @@ impl Owner {
                     connection,
                     uin: easy_uin.unwrap_or(0),
                     failed: false,
+                    token_expiry: 0,
                     pending: None,
                     journal: None,
                     poll_at: Instant::now(),
@@ -150,6 +152,7 @@ impl Owner {
                 Ok(Context {
                     endpoint,
                     owner: Some(owner),
+                    mac: None,
                     socket: None,
                 })
             }
@@ -243,6 +246,13 @@ impl Owner {
             }
             self.generation = generation;
             self.connection = connection;
+        }
+        if let Some(token) = v["token"].as_str() {
+            self.token_expiry = token
+                .strip_prefix("Valid { expiry: ")
+                .and_then(|s| s.strip_suffix(" }"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
         }
         match op {
             "sign" => {

@@ -18,6 +18,7 @@ pub struct Job {
 /// Shared per-connection metadata. Completion of a slow security request cannot
 /// overwrite the session/policy from a newer response received by a heartbeat.
 pub struct Metadata {
+    mac: bool,
     sid: Vec<u8>,
     mode: u8,
     sid_order: u64,
@@ -26,18 +27,24 @@ pub struct Metadata {
 impl Metadata {
     pub fn new(mode: u8) -> Self {
         Self {
+            mac: false,
             sid: vec![],
             mode,
             sid_order: 0,
             policy_order: 0,
         }
     }
+    pub fn new_profile(mode: u8, profile: core::profile::Profile) -> Self {
+        let mut metadata = Self::new(mode);
+        metadata.mac = profile == core::profile::Profile::Mac;
+        metadata
+    }
     pub fn snapshot(&self) -> (Vec<u8>, u8) {
         (self.sid.clone(), self.mode)
     }
     pub fn observe(&mut self, response: &sso::Response, session: bool) -> core::Result<()> {
         // The caller must establish the D2/account binding before applying this.
-        if response.received_order > self.policy_order {
+        if !self.mac && response.received_order > self.policy_order {
             if let Err(e) = sso::observe_policy(&mut self.mode, &response.reserve) {
                 self.mode = u8::MAX;
                 self.policy_order = response.received_order;
@@ -118,8 +125,14 @@ impl Channel<'_> {
     ) -> Result<sso::Response, RequestError> {
         self.authenticated().await.map_err(failure)?;
         let is_task = task.is_some();
-        let reserve = sso::reserve(&self.session.device_id, self.started, Some(self.uid), true)
-            .map_err(failure)?;
+        let reserve = sso::reserve_for(
+            core::profile::Profile::parse(&self.session.profile).map_err(failure)?,
+            &self.session.device_id,
+            self.started,
+            Some(self.uid),
+            true,
+        )
+        .map_err(failure)?;
         let (sid, mode) = self.metadata.lock().unwrap().snapshot();
         let wire = sso::encode_authenticated(
             &sso::Request {
@@ -280,11 +293,28 @@ impl Channel<'_> {
         core::check(body.len() <= 1024 * 1024, "SSO_BODY_LIMIT").map_err(failure)?;
         core::check(!cancel.is_cancelled(), "ABORTED").map_err(failure)?;
         self.authenticated().await.map_err(failure)?;
-        let needs = sso::needs_signature(self.metadata.lock().unwrap().snapshot().1, command)
-            .map_err(failure)?;
+        let mode = self.metadata.lock().unwrap().snapshot().1;
+        let needs = {
+            let owner = self.signer.lock().await;
+            match owner.as_ref() {
+                Some(o) => o.needs_signature(mode, command),
+                None => core::profile::Profile::parse(&self.session.profile)
+                    .and_then(|p| p.needs_signature(mode, command)),
+            }
+            .map_err(failure)?
+        };
         let (seq, sig) = if needs {
             let mut owner = tokio::select! {biased; _=cancel.cancelled()=>return Err(failure(core::Error {code:"ABORTED"})), o=self.signer.lock()=>o};
             self.prepare(&mut owner, cancel, id).await?;
+            if self.session.profile == core::profile::Profile::Mac.id() {
+                for _ in 0..3 {
+                    let o = owner.as_mut().unwrap();
+                    if o.token_ready() || !o.task_ready() {
+                        break;
+                    }
+                    self.pump_once(o, cancel).await?;
+                }
+            }
             let seq = self.conn.sequence()?;
             let sig = crate::remote::cancellable(
                 cancel,

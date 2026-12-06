@@ -65,3 +65,19 @@ Linux 发布二进制位于 `target/release/tong-server`。将 `web/dist` 与二
 签名服务管理台的请求活跃账号数量仅表示活动窗口，不是 Bot 的 QQ 在线状态。Bot 在线证据继续来自本账号注册、经过验证的 D2 心跳和当前真实连接。
 
 本次只完成 Linux 客户端适配和本地合成回归，不包含生产部署、Docker 验证、真实 QQ 登录或收发验证。详细回执、错误与未知结果规则见 [协议说明](protocol.md)。
+
+## Linux / Mac QQ profile 与宿主
+
+网页“创建实例 → 协议版本”选择模拟的 QQ 客户端。LinuxQQ 为 3.2.35-54395，MacQQ 为 7.0.3-54395；该选择与 Bot 的操作系统无关。已有实例显示保存的协议，不能通过配置编辑切换。
+
+Bot 继续采用上面的 Rust/Linux 容器部署；Mac profile 不需要 macOS 宿主或官方 QQ 进程。本次在 Windows x64 构建并用隔离 HTTP/回环 QQ peer 验证了客户端；没有在 Linux/Docker 进行本次运行验收。Tong.sign 的 Mac SDK 必须运行在 Linux x64，其他签名宿主明确拒绝。网页分别显示 Bot 宿主与签名服务报告的宿主，后者是能力声明。
+
+签名配置仍只有地址和密钥。测试仅调用能力 GET，不创建上下文、登录态或 QQ 连接；Mac 仅在 Bot 实现、远端固定 profile/full_lifecycle/transport/policy 同时符合时可选。创建实例本身仅保存本地设备模板，首次登录创建 Mac owner 后检查策略，再将 SDK GUID 原子保存到设备文件。
+
+同时备份 Bot 账号目录和配对 Tong.sign 的 Mac 持久缓存。SDK 设备标签保持稳定；重启重新创建上下文并同步身份，GUID 必须与本地保存值相同。GUID 不匹配、设备/会话跨 profile 或旧连接代次均拒绝，保留文件供恢复。迁移完整流程、支持范围和 unknown/close 规则见 [Mac 协议支持](mac-protocol.md)。本次未执行生产部署、真实 QQ 登录或真实消息收发。
+
+更新 Mac 二维码封包修复后，停止自己启动的服务，再在现有目录执行 `cargo run --locked -p tong-server`。不需要重建实例、删除设备/票据或修改签名服务。若仍未取得二维码，查看新的 `MAC_ALIVE_TIMEOUT` / `MAC_SECURITY_TIMEOUT` / `MAC_QR_FETCH_TIMEOUT` 与相邻 `mac-login` 阶段记录；无需打开原始包或敏感票据日志。普通启动日志已分别列出 QQ 默认 profile、客户端实现列表和 Bot 宿主，不再用全局 `profile=linux...` 代表当前账号。
+
+`OICQ_RESPONSE_BRANCH` 的 Mac 解析修复也需要重启到新构建：现在按 Mac 的共享密钥、随机密钥或嵌套 ECDH 分支解包，并独立解析 Mac QR 元数据。若出现 `MAC_OICQ_SESSION_KEY_UNAVAILABLE`、`MAC_QR_ST_KEY_UNAVAILABLE` 或 `MAC_QR_SPECIAL_LOGIN_UNSUPPORTED`，表示遇到尚未实现的票据/挑战流程，不能解释为已登录；解码日志仅增加三个公开分支字节供定位。二维码轮询间隔为 2 秒，本地等待窗口为 120 秒，过期后由用户重新开始。
+
+Mac O3 上报使用 Tong.sign 的固定策略及实际任务，扫码等待和在线阶段均有任务推进；这不代表 Bot 或 Tong.sign 执行了真实 macOS 检测扫描。完整限制见 [Mac 协议支持](mac-protocol.md)。

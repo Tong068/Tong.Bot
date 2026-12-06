@@ -566,7 +566,7 @@ where
     M: Frame,
 {
     let (mut sink, mut source) = socket.split();
-    let mut events = ep.app.events.onebot_events(&ep.record.uin);
+    let mut events = ep.app.events.scoped(&ep.record.id.to_string()).onebot_events(&ep.record.uin);
     let self_id = ep.record.uin.parse::<u64>().unwrap();
     ep.stats.clients.fetch_add(1, Ordering::Relaxed);
     let drive = async {
@@ -702,7 +702,7 @@ async fn report(ep: Endpoint) {
         .timeout(Duration::from_secs(6))
         .build()
         .unwrap();
-    let mut events = ep.app.events.onebot_events(&ep.record.uin);
+    let mut events = ep.app.events.scoped(&ep.record.id.to_string()).onebot_events(&ep.record.uin);
     let drive = async {
         loop {
             let v = match events.recv().await {

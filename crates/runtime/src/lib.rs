@@ -14,9 +14,9 @@ pub mod transfer;
 pub mod transport;
 pub mod web;
 use serde::Serialize;
-pub use tong_core as core;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+pub use tong_core as core;
 
 /// Bounded fan-out. Slow clients receive a gap and reconnect to a snapshot.
 #[derive(Clone)]
@@ -99,7 +99,7 @@ impl Events {
         self.owners
             .lock()
             .unwrap()
-            .entry(uin.to_owned())
+            .entry(self.owner_key(uin))
             .or_default()
             .activity
             .clone()
@@ -108,7 +108,18 @@ impl Events {
     pub fn subscribe_activity(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
         self.activity_all.subscribe()
     }
-    pub fn publish_activity(&self, uin: &str, value: serde_json::Value) {
+    fn owner_key(&self, uin: &str) -> String {
+        match &self.account_id {
+            Some(id) => format!("instance:{id}"),
+            None => format!("uin:{uin}"),
+        }
+    }
+    pub fn publish_activity(&self, uin: &str, mut value: serde_json::Value) {
+        if let Some(id) = &self.account_id
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert("accountId".into(), serde_json::json!(id));
+        }
         let value = Arc::new(value);
         let _ = self.activity(uin).send(value.clone());
         let _ = self.activity_all.send(value);
@@ -117,15 +128,18 @@ impl Events {
         self.owners
             .lock()
             .unwrap()
-            .entry(uin.to_owned())
+            .entry(self.owner_key(uin))
             .or_default()
             .events
             .subscribe()
     }
     pub fn publish_onebot(&self, uin: &str, event: serde_json::Value) {
-        self.publish_activity(uin, serde_json::json!({"kind":"event","uin":uin,"event":event}));
+        self.publish_activity(
+            uin,
+            serde_json::json!({"kind":"event","uin":uin,"event":event}),
+        );
         let mut owners = self.owners.lock().unwrap();
-        let owner = owners.entry(uin.to_owned()).or_default();
+        let owner = owners.entry(self.owner_key(uin)).or_default();
         let _ = owner.events.send(Arc::new(event));
     }
     pub fn signature_result(&self, request_id: &str, error: Option<&'static str>) {

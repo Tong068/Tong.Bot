@@ -68,8 +68,10 @@ export interface ConnectionInput extends ConnectionFields {
 export interface SignStatus {
   state?: 'unconfigured' | 'checking' | 'healthy' | 'unhealthy'; checkedAt?: number | null;
   configured: boolean; healthy: boolean; error: string | null; hostOs?: string | null; hostArch?: string | null;
-  profiles: { profile: string; available: boolean; transport: string }[];
+  remoteHostOs?: string | null; remoteHostArch?: string | null;
+  profiles: { profile: string; available: boolean; transport?: string; version?: string; reason?: string | null; clientImplemented?: boolean }[];
 }
 export const PROFILES = [
-  { value: 'linux-x64-3.2.35-54395', label: 'Linux · 3.2.35 (54395)' },
+  { value: 'linux-x64-3.2.35-54395', label: 'Linux QQ · 3.2.35 (54395)' },
+  { value: 'macos-x64-7.0.3-54395', label: 'Mac QQ · 7.0.3 (54395)' },
 ];

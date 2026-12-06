@@ -1,6 +1,7 @@
 //! Explicitly opted-in, bounded read-only evidence. No adapters or message logging.
 //! Credentials arrive only through process environment; stdout contains aggregates.
 use serde_json::json;
+use std::{path::PathBuf, time::Duration};
 use tong_runtime::{
     Events,
     manager::Manager,
@@ -8,7 +9,6 @@ use tong_runtime::{
     remote::Endpoint,
     roster::{Kind, Snapshot},
 };
-use std::{path::PathBuf, time::Duration};
 
 #[tokio::main]
 async fn main() {
@@ -34,6 +34,8 @@ async fn run() -> tong_runtime::core::Result<()> {
         tong_runtime::core::check(records.len() == 1, "PROBE_SINGLE_OWNER_REQUIRED")?;
         let record = &records[0];
         tong_runtime::core::check(!record.pending_login && !record.transfer_suspended, "PROBE_SAVED_OWNER_REQUIRED")?;
+        endpoint.capabilities_for(record.profile).await?;
+        println!("{}",json!({"operation":"profile","profile":record.profile,"hostOs":std::env::consts::OS,"hostArch":std::env::consts::ARCH}));
         manager.set_endpoint(endpoint).await?;
         let account = manager.account(Some(record.id)).await?;
         if renew { account.renew_qr().await?; } else { manager.start(Some(record.id), false).await?; }

@@ -188,6 +188,9 @@ pub fn upload_response(data: &[u8]) -> Result<String> {
     Ok(id)
 }
 pub fn download(uid: &str, id: &str) -> Vec<u8> {
+    download_profile(crate::profile::Profile::Linux, uid, id)
+}
+pub fn download_profile(profile: crate::profile::Profile, uid: &str, id: &str) -> Vec<u8> {
     [
         bytes(
             1,
@@ -195,7 +198,27 @@ pub fn download(uid: &str, id: &str) -> Vec<u8> {
         ),
         bytes(
             15,
-            [uint(1, 2), uint(2, 0), uint(3, 0), uint(4, 0)].concat(),
+            [
+                uint(1, 2),
+                uint(
+                    2,
+                    if profile == crate::profile::Profile::Mac {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+                uint(
+                    3,
+                    if profile == crate::profile::Profile::Mac {
+                        7
+                    } else {
+                        0
+                    },
+                ),
+                uint(4, 0),
+            ]
+            .concat(),
         ),
     ]
     .concat()

@@ -86,6 +86,9 @@ pub(super) async fn info(
         messages::save_resource(&root, &resource).map_err(from_error)?;
     }
     if resource.index.is_empty() && resource.kind == "record" {
+        if r.profile == core::profile::Profile::Mac {
+            return Err(failed(100, "MAC_LEGACY_PTT_UNVERIFIED"));
+        }
         let account = manager.account(Some(r.id)).await.map_err(from_error)?;
         let (command, body) =
             core::media::legacy_ptt::download_request(&resource, r.uin.parse().unwrap())

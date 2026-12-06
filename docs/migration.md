@@ -42,3 +42,9 @@ Envelope 使用 `Tong/account-transfer/v1`，字段为 `format`、`kdf`、`saltH
 ## 旧网页 API 已移除
 
 旧管理网页及其浏览器管理 API 没有迁入。旧 `/api` 地址不再注册管理处理器；所有 HTTP 方法返回 404，GET 等有响应体的方法返回 `ROUTE_NOT_FOUND` JSON，且不会回退为管理 SPA 页面。Tong.Bot React 管理页面使用自己的 `/admin/api`。本地签名接口已移除，签名仅通过外部 API 调用，OneBot API 仍由配置的 OneBot 连接提供。
+
+## QQ profile 绑定
+
+账号注册表新增类型化 `profile`；缺失该字段的旧注册表只按既有 Linux 格式解释，并在使用和展示时检查保存的设备确为 Linux。旧 Linux device v2/session v1 的 GUID、票据与格式继续保留。未知格式不会猜测为 Linux。Mac 使用 device v3、独立 SDK 标签和 SDK 生成 GUID；session v1 另含显式 Mac profile、固定 sub app ID。跨 profile 设备、会话及 sub app ID 不匹配会拒绝。
+
+`.tongaccount` 沿用加密格式 v1，内部设备 JSON 保留 profile/标签/GUID，导入从已校验设备恢复注册表 profile，不启动 QQ。Mac 迁移还要求目标 Tong.sign 具有与原 SDK 标签/GUID 配对的持久缓存；Bot 迁移文件不含服务端 SDK 私有认证缓存。普通备份或导出不能把 Linux 票据转换成 Mac。切换协议应创建独立实例并重新登录，当前服务仍禁止重复 QQ 账号，不自动清理或覆盖原实例数据。

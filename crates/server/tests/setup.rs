@@ -1,16 +1,10 @@
 use axum::{Json, Router, routing::get};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
-use tong_server::{Config, open_client, router};
 use std::{path::Path, sync::Arc, time::Duration};
+use tong_server::{Config, open_client, router};
 
-async fn launch(
-    root: &Path,
-) -> (
-    Arc<tong_server::App>,
-    String,
-    tokio::task::JoinHandle<()>,
-) {
+async fn launch(root: &Path) -> (Arc<tong_server::App>, String, tokio::task::JoinHandle<()>) {
     let app = open_client(Config {
         private_dir: root.join(".private/client"),
         ui_dir: root.join("ui"),
@@ -69,6 +63,161 @@ async fn login(http: &Client, base: &str, password: &str) -> (String, String) {
         .to_owned();
     let data: Value = response.json().await.unwrap();
     (cookie, data["csrf"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_signing_contexts() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let password = "synthetic".repeat(3);
+    let root = tempfile::tempdir().unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let mac_available = Arc::new(AtomicBool::new(true));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sign_url = format!("http://{}", listener.local_addr().unwrap());
+    let available = mac_available.clone();
+    let unexpected = writes.clone();
+    let sign_task = tokio::spawn(async move {
+        axum::serve(listener,Router::new().route("/api/tong/v1/capabilities",get(move |headers:axum::http::HeaderMap| {let available=available.clone();async move {assert_eq!(headers["authorization"],"Bearer fixture");Json(json!({"code":0,"value":{"host_os":"linux","host_arch":"x86_64","profiles":[{"profile":tong_runtime::core::PROFILE,"cold_signing":true,"full_lifecycle":true,"transport":"/api/tong/v1/contexts"},{"profile":"macos-x64-7.0.3-54395","cold_signing":available.load(Ordering::SeqCst),"full_lifecycle":available.load(Ordering::SeqCst),"transport":"/api/tong/macos/v1/contexts","policy":"macos-fixed-no-hit-v1"}]}}))}})).fallback(move ||{let writes=unexpected.clone();async move {writes.fetch_add(1,Ordering::SeqCst);StatusCode::NOT_FOUND}})).await.unwrap();
+    });
+    let (app, base, task) = launch(root.path()).await;
+    let response = write(
+        &http,
+        &base,
+        Method::POST,
+        "/setup",
+        "",
+        "",
+        json!({"username":"operator","password":password}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let value: Value = response.json().await.unwrap();
+    let csrf = value["csrf"].as_str().unwrap();
+    let config = json!({"url":sign_url,"token":"fixture","revision":0});
+    let test = write(
+        &http,
+        &base,
+        Method::POST,
+        "/settings/sign/test",
+        &cookie,
+        csrf,
+        config.clone(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(test.status(), 200);
+    let value: Value = test.json().await.unwrap();
+    assert_eq!(value["profiles"][1]["available"], true);
+    assert_eq!(app.manager.as_ref().unwrap().records().await.len(), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        write(
+            &http,
+            &base,
+            Method::PUT,
+            "/settings/sign",
+            &cookie,
+            csrf,
+            config
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let mut ids = Vec::new();
+    for (profile, name) in [
+        (tong_runtime::core::PROFILE, "Linux synthetic"),
+        ("macos-x64-7.0.3-54395", "Mac synthetic"),
+    ] {
+        let created = write(
+            &http,
+            &base,
+            Method::POST,
+            "/instances",
+            &cookie,
+            csrf,
+            json!({"displayName":name,"profile":profile,"deviceName":"Synthetic"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        let status = created.status();
+        let value: Value = created.json().await.unwrap();
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["profile"], profile);
+        assert_eq!(value["online"], false);
+        assert_eq!(value["tokenReady"], false);
+        ids.push(value["id"].as_str().unwrap().to_owned());
+    }
+    mac_available.store(false, Ordering::SeqCst);
+    let rejected = write(
+        &http,
+        &base,
+        Method::POST,
+        "/instances",
+        &cookie,
+        csrf,
+        json!({"displayName":"unsupported","profile":"macos-x64-7.0.3-54395"}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), 503);
+    assert!(
+        rejected
+            .text()
+            .await
+            .unwrap()
+            .contains("SIGN_PROFILE_UNAVAILABLE")
+    );
+    assert_eq!(
+        write(
+            &http,
+            &base,
+            Method::PATCH,
+            &format!("/instances/{}", ids[1]),
+            &cookie,
+            csrf,
+            json!({"profile":tong_runtime::core::PROFILE})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        400
+    );
+    app.close().await.unwrap();
+    task.await.unwrap();
+    drop(app);
+    let (app, base, task) = launch(root.path()).await;
+    let (cookie, _) = login(&http, &base, &password).await;
+    let response = http
+        .get(format!("{base}/admin/api/instances"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let rows: Value = response.json().await.unwrap();
+    assert_eq!(rows[0]["profile"], tong_runtime::core::PROFILE);
+    assert_eq!(rows[1]["profile"], "macos-x64-7.0.3-54395");
+    assert_eq!(rows[1]["online"], false);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    app.close().await.unwrap();
+    task.await.unwrap();
+    sign_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

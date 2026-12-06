@@ -40,7 +40,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
   const nodes = (connections.data ?? []).flatMap(c => c.status ? [c.status] : []);
   const instances = (accounts.data ?? []).map(instance => {
     const status = instanceOneBotStatus(instance.id, nodes);
-    return { ...instance, signConfigured: sign.data?.configured, signState: sign.data?.state, signHealthy: sign.data?.healthy ?? false, oneBotAvailable: status.available, oneBotState: connections.data === null ? '未报告' : status.state };
+    return { ...instance, signConfigured: sign.data?.configured, signState: sign.data?.state, signHealthy: (sign.data?.healthy ?? false) && !!sign.data?.profiles.find(p => p.profile === instance.profile)?.available, oneBotAvailable: status.available, oneBotState: connections.data === null ? '未报告' : status.state };
   });
   useEffect(() => {
     const changed = () => { setRoute(readRoute()); };
@@ -54,7 +54,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
       {page !== 'settings' && sign.data && !sign.data.configured && <Notice kind="warning">尚未配置签名服务。<a href="#settings">前往系统设置</a>，填写签名 API 后即可启动账号。</Notice>}
       {page === 'settings' && <Settings username={username} onPasswordChanged={onLogout} onSignSaved={() => void sign.refresh()} />}
       {page === 'overview' && <Overview instances={accounts.data === null ? null : instances} connections={connections.data} accountsError={accounts.error} connectionsError={connections.error} sign={sign.data} signError={sign.error} live={live} />}
-      {page === 'accounts' && <Accounts key={route.account} initialAccount={route.account} instances={instances} nodes={nodes} loading={accounts.loading} unavailable={accounts.data === null} refresh={async () => { await Promise.all([accounts.refresh(), connections.refresh()]); }} />}
+      {page === 'accounts' && <Accounts key={route.account} initialAccount={route.account} sign={sign.data} instances={instances} nodes={nodes} loading={accounts.loading} unavailable={accounts.data === null} refresh={async () => { await Promise.all([accounts.refresh(), connections.refresh()]); }} />}
       {page === 'nodes' && <Connections key={route.account} initialAccount={route.account} instances={instances} resource={connections} />}
       {page === 'debug' && <Suspense fallback={<p role="status">正在加载调试工作台…</p>}><Debug instances={instances} live={live} /></Suspense>}
       {page === 'logs' && <Logs key={route.account} initialAccount={route.account} instances={instances} live={live} />}

@@ -1,11 +1,15 @@
 //! Fixed 54395 V1 login ECDH and QR/OICQ/A1 codecs.
 pub mod easy;
+mod mac;
 use crate::{
     Error, Result, check,
     codec::{self, Reader, sized16},
     crypto::{tea_decrypt, tea_encrypt},
 };
-use crypto_bigint::{Encoding, U192, impl_modulus, modular::constant_mod::Residue};
+use crypto_bigint::{
+    Encoding, U192, impl_modulus,
+    modular::constant_mod::{Residue, ResidueParams},
+};
 use md5::{Digest, Md5};
 use std::collections::BTreeMap;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -106,10 +110,48 @@ fn point(x: &str, y: &str) -> Point {
 pub struct LoginKeys {
     pub public: [u8; 25],
     pub shared: [u8; 16],
+    scalar: [u8; 24],
+    random_key: [u8; 16],
 }
 impl Drop for LoginKeys {
     fn drop(&mut self) {
         self.shared.zeroize();
+        self.scalar.zeroize();
+        self.random_key.zeroize();
+    }
+}
+impl LoginKeys {
+    /// Mac encryptType=4 returns a new SEC1 peer inside the shared-key layer.
+    /// secp192k1 has cofactor 1; require canonical on-curve, non-infinity points.
+    fn shared_with(&self, encoded: &[u8]) -> Result<[u8; 16]> {
+        check(
+            matches!(
+                (encoded.first(), encoded.len()),
+                (Some(2 | 3), 25) | (Some(4), 49)
+            ),
+            "LOGIN_ECDH_PEER_INVALID",
+        )?;
+        let x = U192::from_be_slice(&encoded[1..25]);
+        check(x < Prime::MODULUS, "LOGIN_ECDH_PEER_INVALID")?;
+        let x = F::new(&x);
+        let rhs = x * x * x + F::new(&U192::from(3u8));
+        let y = if encoded[0] == 4 {
+            let y = U192::from_be_slice(&encoded[25..]);
+            check(y < Prime::MODULUS, "LOGIN_ECDH_PEER_INVALID")?;
+            F::new(&y)
+        } else {
+            // p = 3 mod 4, so sqrt(x^3 + 3) = (x^3 + 3)^((p + 1)/4).
+            let mut y = rhs.pow(&Prime::MODULUS.wrapping_add(&U192::ONE).shr_vartime(2));
+            if y.retrieve().to_be_bytes()[23] & 1 != encoded[0] & 1 {
+                y = -y;
+            }
+            y
+        };
+        check(y * y == rhs, "LOGIN_ECDH_PEER_INVALID")?;
+        let (mut shared, _) = Point { x, y, z: F::ONE }.multiply(&self.scalar).affine()?;
+        let key = Md5::digest(shared).into();
+        shared.zeroize();
+        Ok(key)
     }
 }
 pub fn derive_keys(scalar: &[u8; 24]) -> Result<LoginKeys> {
@@ -133,6 +175,8 @@ pub fn derive_keys(scalar: &[u8; 24]) -> Result<LoginKeys> {
     Ok(LoginKeys {
         public,
         shared: key,
+        scalar: *scalar,
+        random_key: crate::random::<16>()?,
     })
 }
 pub fn fresh_keys() -> Result<LoginKeys> {
@@ -148,7 +192,7 @@ pub fn fresh_keys() -> Result<LoginKeys> {
         code: "LOGIN_ENTROPY_REJECTION_LIMIT",
     })
 }
-const APP: u32 = 1600001615;
+use crate::profile::Profile;
 fn word(v: u16) -> Vec<u8> {
     v.to_be_bytes().to_vec()
 }
@@ -161,7 +205,7 @@ fn tlv(n: u16, b: impl AsRef<[u8]>) -> Result<Vec<u8>> {
 fn tlvs(f: Vec<Vec<u8>>) -> Vec<u8> {
     [word(f.len() as u16), f.concat()].concat()
 }
-fn db(command: u16, body: &[u8]) -> Result<Vec<u8>> {
+fn db(command: u16, body: &[u8], uin: u32) -> Result<Vec<u8>> {
     check(body.len() + 44 <= u16::MAX as usize, "QR_LENGTH")?;
     let mut h = vec![0; 43];
     h[0] = 2;
@@ -169,20 +213,71 @@ fn db(command: u16, body: &[u8]) -> Result<Vec<u8>> {
     h[3..5].copy_from_slice(&command.to_be_bytes());
     h[26] = 3;
     h[29..31].copy_from_slice(&50u16.to_be_bytes());
+    h[35..43].copy_from_slice(&u64::from(uin).to_be_bytes());
     Ok([h, body.to_vec(), vec![3]].concat())
 }
 pub fn qr_fetch(guid: &[u8; 16], name: &str, sso_app: u32) -> Result<Vec<u8>> {
+    qr_fetch_profile(Profile::Linux, guid, name, sso_app)
+}
+pub fn qr_fetch_profile(
+    profile: Profile,
+    guid: &[u8; 16],
+    name: &str,
+    sso_app: u32,
+) -> Result<Vec<u8>> {
+    qr_fetch_for_account(profile, guid, name, sso_app, 0)
+}
+/// Explicit QR renewal keeps the saved Mac owner's identity in the code2d,
+/// OICQ and SSO envelopes, as WtLogin.BuildCode2dPacket does. Cold QR uses zero.
+pub fn qr_fetch_for_account(
+    profile: Profile,
+    guid: &[u8; 16],
+    name: &str,
+    sso_app: u32,
+    uin: u32,
+) -> Result<Vec<u8>> {
+    qr_fetch_inner(profile, guid, name, sso_app, uin, None)
+}
+pub fn mac_device_qr_fetch(
+    guid: &[u8; 16],
+    name: &str,
+    uin: u32,
+    challenge: &[u8],
+) -> Result<Vec<u8>> {
+    check(
+        uin > 0 && !challenge.is_empty() && challenge.len() <= 32768,
+        "MAC_DEVICE_CHALLENGE_REQUIRED",
+    )?;
+    qr_fetch_inner(
+        Profile::Mac,
+        guid,
+        name,
+        Profile::Mac.sub_app_id(),
+        uin,
+        Some(challenge),
+    )
+}
+fn qr_fetch_inner(
+    profile: Profile,
+    guid: &[u8; 16],
+    name: &str,
+    sso_app: u32,
+    uin: u32,
+    challenge: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    check(profile == Profile::Mac || uin == 0, "QR_ACCOUNT_PROFILE")?;
+    let app = profile.app_id();
     check(
         !name.is_empty() && name.len() <= 255 && !name.contains('\0'),
         "DEVICE_NAME_INVALID",
     )?;
-    let device = [codec::bytes(1, "Linux"), codec::bytes(2, name)].concat();
-    let f = vec![
+    let device = [codec::bytes(1, profile.os()), codec::bytes(2, name)].concat();
+    let mut f = vec![
         tlv(
             0x16,
             [
                 dword(0),
-                dword(APP),
+                dword(app),
                 dword(sso_app),
                 guid.to_vec(),
                 sized16("com.tencent.qq")?,
@@ -204,25 +299,36 @@ pub fn qr_fetch(guid: &[u8; 16], name: &str, sso_app: u32) -> Result<Vec<u8>> {
         )?,
         tlv(0x1d, [vec![0], dword(32764), dword(0), vec![0]].concat())?,
         tlv(0x33, guid)?,
-        tlv(0x35, dword(19))?,
-        tlv(0x66, dword(19))?,
+        tlv(0x35, dword(profile.sso_version()))?,
+        tlv(0x66, dword(profile.sso_version()))?,
         tlv(
             0xd1,
             [codec::bytes(1, device), codec::bytes(4, codec::uint(6, 1))].concat(),
         )?,
     ];
+    if let Some(challenge) = challenge {
+        f.insert(0, tlv(0x11, challenge)?);
+    }
     db(
         0x31,
-        &[word(0), dword(APP), vec![0; 8], vec![0], word(0), tlvs(f)].concat(),
+        &[word(0), dword(app), vec![0; 8], vec![0], word(0), tlvs(f)].concat(),
+        uin,
     )
 }
 pub fn qr_poll(signature: &[u8]) -> Result<Vec<u8>> {
+    qr_poll_profile(Profile::Linux, signature)
+}
+pub fn qr_poll_profile(profile: Profile, signature: &[u8]) -> Result<Vec<u8>> {
+    qr_poll_for_account(profile, signature, 0)
+}
+pub fn qr_poll_for_account(profile: Profile, signature: &[u8], uin: u32) -> Result<Vec<u8>> {
+    check(profile == Profile::Mac || uin == 0, "QR_ACCOUNT_PROFILE")?;
     check(!signature.is_empty(), "QR_SIGNATURE_MISSING")?;
     db(
         0x12,
         &[
             word(0),
-            dword(APP),
+            dword(profile.app_id()),
             sized16(signature)?,
             vec![0; 8],
             vec![0],
@@ -230,14 +336,18 @@ pub fn qr_poll(signature: &[u8]) -> Result<Vec<u8>> {
             word(0),
         ]
         .concat(),
+        uin,
     )
 }
 pub fn qr_transport(body: &[u8], seconds: u32) -> Result<Vec<u8>> {
+    qr_transport_profile(Profile::Linux, body, seconds)
+}
+pub fn qr_transport_profile(profile: Profile, body: &[u8], seconds: u32) -> Result<Vec<u8>> {
     check(body.len() + 4 <= u16::MAX as usize, "QR_LENGTH")?;
     Ok([
         vec![0],
         word((body.len() + 4) as u16),
-        dword(APP),
+        dword(profile.app_id()),
         dword(114),
         word(0),
         vec![0],
@@ -247,23 +357,61 @@ pub fn qr_transport(body: &[u8], seconds: u32) -> Result<Vec<u8>> {
     .concat())
 }
 pub fn oicq(body: &[u8], command: u16, seq: u16, uin: u32, keys: &LoginKeys) -> Result<Vec<u8>> {
+    oicq_profile(Profile::Linux, body, command, seq, uin, keys)
+}
+pub fn oicq_profile(
+    profile: Profile,
+    body: &[u8],
+    command: u16,
+    seq: u16,
+    uin: u32,
+    keys: &LoginKeys,
+) -> Result<Vec<u8>> {
     check(command == 0x812 || command == 0x810, "OICQ_COMMAND")?;
     let cipher = tea_encrypt(body, &keys.shared)?;
-    let len = 28 + 47 + cipher.len() + 1;
+    let (inner_seq, profile_header) = match profile {
+        Profile::Linux => (
+            seq,
+            [
+                vec![3, 135, 0],
+                dword(profile.sso_version()),
+                dword(u32::from(profile.app_client_version())),
+                dword(0),
+            ]
+            .concat(),
+        ),
+        // The Mac WtLogin builder uses sequence zero and a separate 0/2/0
+        // envelope here. SsoVersion=5 belongs to the QR/login TLVs, not this
+        // outer OICQ header.
+        Profile::Mac => (
+            0,
+            [
+                vec![3, 135],
+                dword(0),
+                vec![2],
+                word(0),
+                word(profile.app_client_version()),
+                dword(0),
+            ]
+            .concat(),
+        ),
+    };
+    let len = 13 + profile_header.len() + 47 + cipher.len() + 1;
     check(len <= 65535, "OICQ_LENGTH")?;
     Ok([
         vec![2],
         word(len as u16),
         word(8001),
         word(command),
-        word(seq),
+        word(inner_seq),
         dword(uin),
-        vec![3, 135, 0],
-        dword(19),
-        dword(13172),
-        dword(0),
+        profile_header,
         vec![1, 1],
-        crate::random::<16>()?.to_vec(),
+        if profile == Profile::Mac {
+            keys.random_key.to_vec()
+        } else {
+            crate::random::<16>()?.to_vec()
+        },
         word(0x102),
         word(25),
         keys.public.to_vec(),
@@ -279,22 +427,46 @@ pub fn decode_oicq(
     uin: u32,
     keys: &LoginKeys,
 ) -> Result<Vec<u8>> {
+    decode_oicq_profile(Profile::Linux, body, command, seq, uin, keys)
+}
+pub fn decode_oicq_profile(
+    profile: Profile,
+    body: &[u8],
+    command: u16,
+    seq: u16,
+    uin: u32,
+    keys: &LoginKeys,
+) -> Result<Vec<u8>> {
     let mut r = Reader::new(body);
     check(
         r.u8()? == 2 && r.u16()? as usize == body.len() && r.u16()? == 8001,
         "OICQ_HEADER",
     )?;
     check(
-        r.u16()? == command && r.u16()? == seq && r.u32()? == uin,
+        r.u16()? == command
+            && r.u16()? == if profile == Profile::Mac { 0 } else { seq }
+            && r.u32()? == uin,
         "OICQ_CORRELATION",
     )?;
-    check(r.u16()? == 0 && r.u8()? == 0, "OICQ_RESPONSE_BRANCH")?;
+    let flag = r.u8()?;
+    let encryption = r.u8()?;
+    let state = r.u8()?;
+    if profile == Profile::Linux {
+        check(
+            flag == 0 && encryption == 0 && state == 0,
+            "OICQ_RESPONSE_BRANCH",
+        )?;
+    }
     check(r.remaining() > 0, "OICQ_LENGTH")?;
     let cipher = r.bytes(r.remaining() - 1)?;
     check(r.u8()? == 3, "OICQ_MARKER")?;
-    tea_decrypt(cipher, &keys.shared)
+    if profile == Profile::Mac {
+        mac::decrypt_oicq(cipher, encryption, state, keys)
+    } else {
+        tea_decrypt(cipher, &keys.shared)
+    }
 }
-fn qr_response(data: &[u8], command: u16) -> Result<Reader<'_>> {
+fn qr_response(profile: Profile, data: &[u8], command: u16) -> Result<Reader<'_>> {
     let mut r = Reader::new(data);
     check(r.u8()? == 0 && r.u8()? == 0, "QR_TRANSPORT_BRANCH")?;
     let len = r.u16()? as usize;
@@ -317,7 +489,7 @@ fn qr_response(data: &[u8], command: u16) -> Result<Reader<'_>> {
     let body = d.bytes(d.remaining() - 1)?;
     check(d.u8()? == 3, "QR_MARKER")?;
     let mut b = Reader::new(body);
-    check(b.u16()? == 0 && b.u32()? == APP, "QR_APP_ID")?;
+    check(b.u16()? == 0 && b.u32()? == profile.app_id(), "QR_APP_ID")?;
     Ok(b)
 }
 fn read_tlvs(
@@ -360,7 +532,22 @@ pub struct Qr {
     pub interval: u16,
 }
 pub fn decode_qr(data: &[u8]) -> Result<Qr> {
-    let mut r = qr_response(data, 0x31)?;
+    decode_qr_profile(Profile::Linux, data)
+}
+pub struct QrMetadataShape {
+    pub layer: &'static str,
+    pub number: u32,
+    pub wire: u8,
+    pub length: usize,
+}
+pub fn mac_qr_metadata_shape(data: &[u8]) -> Result<Vec<QrMetadataShape>> {
+    mac::qr_metadata_shape(data)
+}
+pub fn decode_qr_profile(profile: Profile, data: &[u8]) -> Result<Qr> {
+    if profile == Profile::Mac {
+        return mac::decode_qr(data);
+    }
+    let mut r = qr_response(profile, data, 0x31)?;
     check(r.u8()? == 0, "QR_FETCH_RESULT")?;
     let signature = r.sized16()?.to_vec();
     check(!signature.is_empty(), "QR_SIGNATURE_MISSING")?;
@@ -410,8 +597,26 @@ pub enum Poll {
         tickets: BTreeMap<u16, Vec<u8>>,
     },
 }
+/// Dedicated to an outstanding authenticated EasyLogin device challenge.
+/// Ordinary QR login deliberately continues to reject proof-only responses.
+pub enum MacDevicePoll {
+    Waiting,
+    Confirmation,
+    Expired,
+    Cancelled,
+    Confirmed(zeroize::Zeroizing<Vec<u8>>),
+}
+pub fn decode_mac_device_poll(data: &[u8], expected_uin: u32) -> Result<MacDevicePoll> {
+    mac::decode_device_poll(data, expected_uin)
+}
 pub fn decode_poll(data: &[u8]) -> Result<Poll> {
-    let mut r = qr_response(data, 0x12)?;
+    decode_poll_profile(Profile::Linux, data)
+}
+pub fn decode_poll_profile(profile: Profile, data: &[u8]) -> Result<Poll> {
+    if profile == Profile::Mac {
+        return mac::decode_poll(data);
+    }
+    let mut r = qr_response(profile, data, 0x12)?;
     let result = r.u8()?;
     check(
         [0, 0x11, 0x30, 0x35, 0x36].contains(&result),
@@ -480,6 +685,16 @@ pub fn a1(
     name: &str,
     t: &BTreeMap<u16, Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    a1_profile(Profile::Linux, uin, app, guid, name, t)
+}
+pub fn a1_profile(
+    profile: Profile,
+    uin: u32,
+    app: u32,
+    guid: &[u8; 16],
+    name: &str,
+    t: &BTreeMap<u16, Vec<u8>>,
+) -> Result<Vec<u8>> {
     check(
         uin != 0 && app != 0 && !name.is_empty() && name.len() <= 255 && !name.contains('\0'),
         "A1_REQUEST_INVALID",
@@ -491,11 +706,16 @@ pub fn a1(
         tlv(0x16e, name)?,
         tlv(
             0x147,
-            [dword(APP), sized16("2.0.0")?, sized16("com.tencent.qq")?].concat(),
+            [
+                dword(profile.app_id()),
+                sized16("2.0.0")?,
+                sized16("com.tencent.qq")?,
+            ]
+            .concat(),
         )?,
         tlv(
             0x128,
-            [vec![0; 9], sized16("Linux")?, sized16(guid)?, word(0)].concat(),
+            [vec![0; 9], sized16(profile.os())?, sized16(guid)?, word(0)].concat(),
         )?,
         tlv(0x124, [0; 12])?,
     ]);
@@ -535,7 +755,7 @@ pub fn a1(
             [
                 word(0),
                 dword(5),
-                dword(APP),
+                dword(profile.app_id()),
                 dword(app),
                 dword(13172),
                 dword(169742560),

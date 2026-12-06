@@ -27,3 +27,9 @@ Rust 工具链、容器基础镜像和 Linux 系统组件另受各自许可证�
 ## 私有运行数据
 
 Tong.sign 默认作为必需的外部 HTTP 签名服务接入，适配器位于 `crates/runtime/src/remote/tong.rs`。服务端部署配置、sign token、QQ 登录态、二维码、聊天日志和实机测试产物不属于源代码交付。
+
+## Mac 协议参考（2026-12-06）
+
+Mac 固定 profile、命令集合与签名封套校验参考本地 Lagrange.Core 的 Tong Mac 适配；QQ 编码由本仓库 Rust 实现，未新增 Lagrange 运行依赖或复制其客户端程序集。Mac HTTP owner 根据 Tong.sign 当前路由/DTO/实现与文档独立编写。读取时的逐文件哈希及参考仓库 HEAD 见 [Mac 来源记录](docs/mac-profile-sources.json)；HEAD 不替代工作区文件哈希。命令名是协议数据，短/长签名校验仅验证结构，不实现签名算法或绕过安全认证。本说明不重新授予上游或官方客户端资产的权利。
+
+可选的 `scripts/mac-reference` 在私有临时目录编译用户提供的 Lagrange.Core 副本，运行其构造器和合成测试；不进入 Tong.Bot 生产构建或分发。提交的 wire fixture 为合成输入生成的协议字节，包含可公开复现的测试密钥，不是实际账号材料。另只读比较了 LuckyLilliaBot 的协议插件，因其本机 Mac profile 版本不同，没有复用其版本常量。

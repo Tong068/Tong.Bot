@@ -12,6 +12,7 @@ pub mod media;
 pub mod message;
 pub mod message_actions;
 pub mod oidb;
+pub mod profile;
 pub mod security;
 pub mod signing;
 pub mod sso;

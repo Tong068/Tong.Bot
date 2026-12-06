@@ -19,6 +19,7 @@ fn record() -> Record {
         id: Uuid::nil(),
         uin: "123".into(),
         label: String::new(),
+        profile: Default::default(),
         pending_login: false,
         transfer_suspended: false,
     }

@@ -1,13 +1,66 @@
 //! Reauthenticate a saved owner for Tong.sign without inventing restored SDK state.
 use super::*;
 use crate::core::login::easy::Exchange;
-use crate::core::login::easy::{EASY_LOGIN, KEY_EXCHANGE};
+use crate::core::login::easy::{EASY_LOGIN, KEY_EXCHANGE, UNUSUAL_DEVICE, UNUSUAL_LOGIN};
+
+pub(crate) struct DeviceUi {
+    pub qr: Arc<Mutex<Option<QrImage>>>,
+    pub events: crate::Events,
+    pub status: Arc<Mutex<crate::account::Status>>,
+}
+pub(crate) async fn resume_device(
+    store: &Store,
+    endpoint: &crate::remote::Endpoint,
+    session: Session,
+    cancel: &CancellationToken,
+    ui: DeviceUi,
+) -> Result<(Session, Option<crate::remote::Context>)> {
+    resume_inner(
+        store,
+        endpoint,
+        session,
+        cancel,
+        "msfwifi.3g.qq.com:8080",
+        Some(ui),
+        login::fresh_keys,
+    )
+    .await
+}
 
 pub(crate) async fn resume(
     store: &Store,
     endpoint: &crate::remote::Endpoint,
+    session: Session,
+    cancel: &CancellationToken,
+) -> Result<(Session, Option<crate::remote::Context>)> {
+    resume_on(store, endpoint, session, cancel, "msfwifi.3g.qq.com:8080").await
+}
+pub(super) async fn resume_on(
+    store: &Store,
+    endpoint: &crate::remote::Endpoint,
+    session: Session,
+    cancel: &CancellationToken,
+    address: &str,
+) -> Result<(Session, Option<crate::remote::Context>)> {
+    resume_inner(
+        store,
+        endpoint,
+        session,
+        cancel,
+        address,
+        None,
+        login::fresh_keys,
+    )
+    .await
+}
+pub(super) async fn resume_inner(
+    store: &Store,
+    endpoint: &crate::remote::Endpoint,
     mut session: Session,
     cancel: &CancellationToken,
+    address: &str,
+    ui: Option<DeviceUi>,
+    keys: fn() -> Result<login::LoginKeys>,
 ) -> Result<(Session, Option<crate::remote::Context>)> {
     check(
         !cfg!(feature = "synthetic-peer"),
@@ -23,8 +76,15 @@ pub(crate) async fn resume(
     );
     check(!a1.is_empty(), "EASY_LOGIN_A1_MISSING")?;
     let device = crate::device::Device::load(store)?;
+    let profile = core::profile::Profile::parse(&session.profile)?;
     check(
-        session.device_id == device.device_id && session.device_name == device.device_name,
+        ui.is_none() || profile == core::profile::Profile::Mac,
+        "LOGIN_PROFILE_UNSUPPORTED",
+    )?;
+    check(
+        session.profile == device.profile
+            && session.device_id == device.device_id
+            && session.device_name == device.device_name,
         "SESSION_BINDING_MISMATCH",
     )?;
     let uin = session.uin.parse::<u32>().map_err(|_| Error {
@@ -32,9 +92,12 @@ pub(crate) async fn resume(
     })?;
     let guid = hex::decode(&device.device_id).unwrap().try_into().unwrap();
     let uid = session.uid()?;
+    let tgt = zeroize::Zeroizing::new(hex::decode(&session.tgt).map_err(|_| Error {
+        code: "SESSION_STATE_FORMAT",
+    })?);
     let exchange = Exchange::new()?;
     let mut signer = crate::remote::cancellable(cancel, endpoint.open_easy(&device, uin)).await?;
-    let conn = match Connection::connect("msfwifi.3g.qq.com:8080", 1, None, cancel).await {
+    let conn = match Connection::connect(address, 1, None, cancel).await {
         Ok(conn) => conn,
         Err(error) => {
             signer.close().await;
@@ -46,9 +109,20 @@ pub(crate) async fn resume(
         let started = core::clock_micros()? / 1_000_000;
         let family = family().await?;
         let mut mode = session.signing_mode.unwrap_or(2);
-        alive(&conn, &device.device_id, started, &mut mode, cancel).await?;
+        alive(
+            profile,
+            uin,
+            &conn,
+            &device.device_id,
+            started,
+            &mut mode,
+            cancel,
+        )
+        .await?;
         let request = exchange.request(uin, &guid, started as u32)?;
         let response = send(
+            profile,
+            &tgt,
             &conn,
             &mut signer,
             &device.device_id,
@@ -66,8 +140,10 @@ pub(crate) async fn resume(
         signer
             .login_completed(json!({"kind":"key_exchange_ready"}))
             .await?;
-        let request = key.request(uin, &guid, &device.device_name, &a1)?;
+        let request = key.request_profile(profile, uin, &guid, &device.device_name, &a1)?;
         let response = send(
+            profile,
+            &tgt,
             &conn,
             &mut signer,
             &device.device_id,
@@ -83,8 +159,99 @@ pub(crate) async fn resume(
         .await?;
         let tickets = match key.response(&response, uin) {
             Ok(t) => t,
+            Err(e)
+                if e.code == "EASY_LOGIN_REJECTED"
+                    && ui.is_some()
+                    && key.rejection_code(&response, uin)? == Some(UNUSUAL_DEVICE) =>
+            {
+                let challenge = key.mac_device_challenge(&response, uin)?;
+                tracing::info!(
+                    operation = "mac-login",
+                    phase = "easy_login",
+                    command = EASY_LOGIN,
+                    profile = profile.id(),
+                    connection_generation = conn.generation(),
+                    server_code = UNUSUAL_DEVICE,
+                    code = "MAC_DEVICE_CONFIRMATION_REQUIRED"
+                );
+                signer
+                    .login_completed(json!({"kind":"device_confirmation_required"}))
+                    .await?;
+                conn.resume_after_reply();
+                let ui = ui.as_ref().unwrap();
+                let proof = confirm_device(
+                    &conn,
+                    &mut signer,
+                    &device,
+                    uin,
+                    started,
+                    family,
+                    &mut mode,
+                    &challenge,
+                    ui,
+                    cancel,
+                    keys,
+                )
+                .await?;
+                let request =
+                    key.mac_device_request(uin, &guid, &device.device_name, &a1, &proof)?;
+                login_state(
+                    &ui.status,
+                    &ui.events,
+                    "authenticating",
+                    "MAC_DEVICE_LOGIN_STARTED",
+                )
+                .await;
+                let response = send(
+                    profile,
+                    &tgt,
+                    &conn,
+                    &mut signer,
+                    &device.device_id,
+                    started,
+                    family,
+                    uin,
+                    &mut mode,
+                    "device_login",
+                    UNUSUAL_LOGIN,
+                    &request,
+                    cancel,
+                )
+                .await?;
+                match key.response(&response, uin) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if let Some(server_code) = key.rejection_code(&response, uin)? {
+                            tracing::warn!(
+                                operation = "login-decode",
+                                phase = "device_login",
+                                command = UNUSUAL_LOGIN,
+                                profile = profile.id(),
+                                connection_generation = conn.generation(),
+                                decode_layer = "nt_login.head.error",
+                                server_code,
+                                code = e.code
+                            );
+                        }
+                        signer.login_completed(json!({"kind":"rejected"})).await?;
+                        return Err(e);
+                    }
+                }
+            }
             Err(e) => {
                 if e.code == "EASY_LOGIN_REJECTED" {
+                    if let Some(server_code) = key.rejection_code(&response, uin)? {
+                        tracing::warn!(
+                            operation = "login-decode",
+                            phase = "easy_login",
+                            command = EASY_LOGIN,
+                            profile = profile.id(),
+                            connection_generation = conn.generation(),
+                            decode_layer = "nt_login.head.error",
+                            server_code,
+                            code = e.code
+                        );
+                    }
                     signer.login_completed(json!({"kind":"rejected"})).await?;
                 }
                 return Err(e);
@@ -103,12 +270,143 @@ pub(crate) async fn resume(
         Ok(())
     }
     .await;
+    if let Some(ui) = ui {
+        *ui.qr.lock().await = None;
+    }
     conn.close().await;
     if let Err(e) = result {
         signer.close().await;
         return Err(e);
     }
     Ok((session, Some(signer)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn confirm_device(
+    conn: &Connection,
+    signer: &mut crate::remote::Context,
+    device: &crate::device::Device,
+    uin: u32,
+    started: u64,
+    family: u8,
+    mode: &mut u8,
+    challenge: &[u8],
+    ui: &DeviceUi,
+    cancel: &CancellationToken,
+    keys: fn() -> Result<login::LoginKeys>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let profile = core::profile::Profile::Mac;
+    let guid = hex::decode(&device.device_id).unwrap().try_into().unwrap();
+    let keys = keys()?;
+    let mut oicq_seq = 0;
+    let begin = tokio::time::Instant::now();
+    let epoch = core::clock_micros()? / 1000;
+    let body = login::qr_transport_profile(
+        profile,
+        &login::mac_device_qr_fetch(&guid, &device.device_name, uin, challenge)?,
+        started as u32,
+    )?;
+    let reply = exchange(
+        profile,
+        conn,
+        signer,
+        &keys,
+        &device.device_id,
+        started,
+        family,
+        uin,
+        0x812,
+        &mut oicq_seq,
+        mode,
+        "qr_fetch",
+        &body,
+        cancel,
+    )
+    .await?;
+    let qr = login::decode_qr_profile(profile, &reply)?;
+    signer
+        .login_completed(json!({"kind":"qr_available"}))
+        .await?;
+    *ui.qr.lock().await = Some(QrImage {
+        image: qr.image,
+        expires_at: epoch + u64::from(qr.expires) * 1000,
+    });
+    login_state(&ui.status, &ui.events, "waiting-for-scan", "QR_READY").await;
+    loop {
+        tokio::select! { _=cancel.cancelled()=>return Err(Error{code:"ABORTED"}),
+        _=tokio::time::sleep(Duration::from_secs(u64::from(qr.interval)))=>{} }
+        check(
+            begin.elapsed() < Duration::from_secs(u64::from(qr.expires)),
+            "QR_EXPIRED",
+        )?;
+        pump(
+            profile,
+            conn,
+            signer,
+            &device.device_id,
+            started,
+            family,
+            cancel,
+        )
+        .await?;
+        if conn.idle().await > Duration::from_secs(10) {
+            alive(profile, uin, conn, &device.device_id, started, mode, cancel).await?;
+        }
+        let body = login::qr_transport_profile(
+            profile,
+            &login::qr_poll_for_account(profile, &qr.signature, uin)?,
+            (core::clock_micros()? / 1_000_000) as u32,
+        )?;
+        let reply = exchange(
+            profile,
+            conn,
+            signer,
+            &keys,
+            &device.device_id,
+            started,
+            family,
+            uin,
+            0x812,
+            &mut oicq_seq,
+            mode,
+            "qr_poll",
+            &body,
+            cancel,
+        )
+        .await?;
+        match login::decode_mac_device_poll(&reply, uin)? {
+            login::MacDevicePoll::Confirmed(proof) => {
+                signer
+                    .login_completed(json!({"kind":"device_confirmed"}))
+                    .await?;
+                *ui.qr.lock().await = None;
+                return Ok(proof);
+            }
+            login::MacDevicePoll::Waiting => {
+                signer.login_completed(json!({"kind":"qr_waiting"})).await?
+            }
+            login::MacDevicePoll::Confirmation => {
+                signer.login_completed(json!({"kind":"qr_waiting"})).await?;
+                login_state(
+                    &ui.status,
+                    &ui.events,
+                    "waiting-for-confirmation",
+                    "QR_SCANNED",
+                )
+                .await;
+            }
+            login::MacDevicePoll::Expired => {
+                signer.login_completed(json!({"kind":"rejected"})).await?;
+                return Err(Error { code: "QR_EXPIRED" });
+            }
+            login::MacDevicePoll::Cancelled => {
+                signer.login_completed(json!({"kind":"rejected"})).await?;
+                return Err(Error {
+                    code: "QR_CANCELLED",
+                });
+            }
+        }
+    }
 }
 fn apply_tickets(session: &mut Session, t: core::login::easy::Tickets, mode: u8) -> Result<()> {
     session.d2 = hex::encode(&*t.d2);
@@ -135,6 +433,8 @@ fn apply_tickets(session: &mut Session, t: core::login::easy::Tickets, mode: u8)
 }
 #[allow(clippy::too_many_arguments)]
 async fn send(
+    profile: core::profile::Profile,
+    tgt: &[u8],
     conn: &Connection,
     signer: &mut crate::remote::Context,
     device: &str,
@@ -147,7 +447,11 @@ async fn send(
     body: &[u8],
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    pump(conn, signer, device, started, family, cancel).await?;
+    if signer.is_mac() {
+        ensure_mac_security(profile, conn, signer, device, started, family, cancel).await?;
+    } else {
+        pump(profile, conn, signer, device, started, family, cancel).await?;
+    }
     let seq = conn.sequence().map_err(|e| Error { code: e.code })?;
     let signature = crate::remote::cancellable(
         cancel,
@@ -161,23 +465,27 @@ async fn send(
         ),
     )
     .await?;
-    let reserve = sso::reserve(device, started, None, true)?;
-    let wire = sso::encode_nt_login(
-        &sso::Request {
-            command,
-            sequence: seq,
-            body,
-            app_id: 537403759,
-            device,
-            reserve: &reserve,
-            family,
-        },
-        uin,
-        &signature,
-    )?;
-    if command == EASY_LOGIN {
+    let reserve = sso::reserve_for(profile, device, started, None, true)?;
+    let request = sso::Request {
+        command,
+        sequence: seq,
+        body,
+        app_id: profile.sub_app_id(),
+        device,
+        reserve: &reserve,
+        family,
+    };
+    let wire = if profile == core::profile::Profile::Mac {
+        sso::encode_mac_nt_login(&request, uin, tgt, &signature)
+    } else {
+        sso::encode_nt_login(&request, uin, &signature)
+    }?;
+    if command == EASY_LOGIN && profile == core::profile::Profile::Mac {
+        conn.pause_after(seq);
+    } else if command == EASY_LOGIN || command == UNUSUAL_LOGIN {
         conn.finish_after(seq);
     }
+    mac_phase_started(profile, operation, command, conn, seq);
     let response = signer
         .exchange_signed(
             conn,
@@ -189,7 +497,7 @@ async fn send(
             cancel,
         )
         .await
-        .map_err(|e| Error { code: e.code })?;
+        .map_err(|e| mac_transport_error(profile, operation, command, conn, seq, e))?;
     check(
         response.uin == uin.to_string() && response.encryption == 2,
         "LOGIN_ACCOUNT_MISMATCH",
@@ -200,6 +508,8 @@ async fn send(
             && response.error_trailer.is_empty(),
         "LOGIN_SSO_REJECTED",
     )?;
-    sso::observe_policy(mode, &response.reserve)?;
+    if profile == core::profile::Profile::Linux {
+        sso::observe_policy(mode, &response.reserve)?;
+    }
     Ok(response.body)
 }
