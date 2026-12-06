@@ -66,6 +66,7 @@ pub struct App {
     pub manager: Option<Arc<Manager>>,
     admin: Option<Arc<admin::AdminAuth>>,
     pub stop: CancellationToken,
+    reaper: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 #[derive(Clone)]
 pub struct RequestId(pub String);
@@ -141,14 +142,16 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
         manager,
         admin,
         stop: CancellationToken::new(),
+        reaper: std::sync::Mutex::new(None),
     });
     let weak = Arc::downgrade(&app);
     let stop = app.stop.clone();
-    tokio::spawn(async move {
+    let reaper = tokio::spawn(async move {
         loop {
             tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(30))=>{let Some(app)=weak.upgrade()else{break};app.uploads.reap();}}
         }
     });
+    *app.reaper.lock().unwrap() = Some(reaper);
     Ok(app)
 }
 impl App {
@@ -197,6 +200,10 @@ impl App {
 
     pub async fn close(&self) -> core::Result<()> {
         self.stop.cancel();
+        let reaper = self.reaper.lock().unwrap().take();
+        if let Some(reaper) = reaper {
+            let _ = reaper.await;
+        }
         self.adapters.close().await;
         tracing::info!(
             operation = "shutdown",
