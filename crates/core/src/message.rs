@@ -1517,7 +1517,8 @@ pub struct SendResult {
     #[serde(skip)]
     pub random: Option<u32>,
 }
-/// A business receipt never proves display at the recipient. Unknown fields stay unknown.
+/// A successful business receipt proves server acceptance, not recipient display.
+/// Extra fields are compatibility data and must not override an otherwise valid receipt.
 pub fn send_result(r: &crate::sso::Response, uin: &str, sequence: u32) -> Result<SendResult> {
     send_result_for(r, uin, sequence, false)
 }
@@ -1570,8 +1571,6 @@ pub fn send_result_for(
     }
     let code = word(&f, 1)?.unwrap_or(0);
     let six = word(&f, 6)?.unwrap_or(0);
-    let ten = word(&f, 10)?;
-    let twelve = word(&f, 12)?;
     let time = word(&f, 3)?;
     let seq = word(&f, if private { 14 } else { 11 })?;
     codec::scalar(&f, 14)?;
@@ -1581,7 +1580,6 @@ pub fn send_result_for(
     out.message_sequence = seq.map(|v| v.to_string());
     let mut detail_type = 0;
     let mut detail_code = 0i32;
-    let mut detail_unknown = false;
     if let Some(b) = codec::blob(&f, 7)? {
         let d = fields(b)?;
         detail_type = word(&d, 1)?.unwrap_or(0);
@@ -1597,7 +1595,6 @@ pub fn send_result_for(
         if let Some(b) = codec::blob(&d, 3)? {
             check(std::str::from_utf8(b).is_ok(), "SEND_RESPONSE_FORMAT")?;
         }
-        detail_unknown = d.iter().any(|f| f.number > 4);
     }
     let special = code == 241 || (code == 46 && six == 77);
     let (delivery, reason) = if code != 0 && !special {
@@ -1606,17 +1603,7 @@ pub fn send_result_for(
         ("server-rejected", "server-dropped")
     } else if special {
         ("unknown", "special-result")
-    } else if six != 0
-        || ten.is_some_and(|v| v != 0)
-        || twelve.is_some_and(|v| Some(v) != time)
-        || detail_unknown
-        || detail_code != 0
-        || !matches!(detail_type, 0 | 2)
-        || f.iter()
-            .any(|f| ![1, 2, 3, 6, 7, 10, 11, 12, 13, 14, 15, 16].contains(&f.number))
-    {
-        ("unknown", "unsupported-fields")
-    } else if time.unwrap_or(0) == 0 || seq.unwrap_or(0) == 0 {
+    } else if seq.unwrap_or(0) == 0 {
         ("unknown", "missing-message-identity")
     } else {
         ("server-accepted", "normal-response")

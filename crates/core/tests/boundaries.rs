@@ -66,15 +66,50 @@ fn message_receipt_does_not_invent_success() {
             .reason,
         "missing-message-identity"
     );
+    for extra in [
+        codec::uint(6, 1),
+        codec::uint(10, 1),
+        codec::uint(12, 1795943501),
+        codec::uint(17, 1),
+    ] {
+        assert_eq!(
+            message::send_result(&response([accepted.clone(), extra].concat()), "12345678", 1)
+                .unwrap()
+                .delivery,
+            "server-accepted"
+        );
+    }
     assert_eq!(
         message::send_result(
-            &response([accepted.clone(), codec::uint(17, 1)].concat()),
+            &response([codec::uint(3, 1795943500), codec::uint(11, 0)].concat()),
+            "12345678",
+            1
+        )
+        .unwrap()
+        .reason,
+        "missing-message-identity"
+    );
+    assert_eq!(
+        message::send_result(&response(codec::uint(11, 42)), "12345678", 1)
+            .unwrap()
+            .delivery,
+        "server-accepted"
+    );
+    assert_eq!(
+        message::send_result(
+            &response(
+                [
+                    accepted.clone(),
+                    codec::bytes(7, [codec::uint(1, 2), codec::uint(2, 1)].concat()),
+                ]
+                .concat()
+            ),
             "12345678",
             1
         )
         .unwrap()
         .delivery,
-        "unknown"
+        "server-rejected"
     );
     assert_eq!(
         message::send_result(&response(codec::uint(1, 123)), "12345678", 1)

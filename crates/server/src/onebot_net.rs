@@ -574,6 +574,13 @@ where
         let time = || core::clock_micros().unwrap_or(0) / 1_000_000;
         let meta = ep.settings.event_types.contains("meta_event");
         if meta {
+            let manager = ep.app.manager.as_ref()?;
+            while !manager.online(&ep.record).await {
+                tokio::select! {
+                    _ = ep.stop.cancelled() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
             sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"lifecycle","sub_type":"connect"}))).await.ok()?;
         }
         let mut tick = tokio::time::interval(Duration::from_secs(30));
