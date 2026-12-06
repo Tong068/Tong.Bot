@@ -42,6 +42,6 @@ cargo run --locked --release -p tong-server
 
 ## 来源与许可
 
-管理网页使用了 (SnowLuma)[https://github.com/SnowLuma/SnowLuma] 的大部分组件与资源。
-项目参考了 [LagrangeV2](https://github.com/LagrangeDev/Lagrange.Core)和(LuckyLilliaBot)[https://github.com/LLOneBot/LuckyLilliaBot] 的协议定义与实现思路
+管理网页使用了 [SnowLuma](https://github.com/SnowLuma/SnowLuma) 的大部分组件与资源。
+项目参考了 [LagrangeV2](https://github.com/LagrangeDev/Lagrange.Core)和[LuckyLilliaBot](https://github.com/LLOneBot/LuckyLilliaBot) 的协议定义与实现思路
 项目未声明统一许可证，第三方内容保留各自的版权和许可，详见 [来源与第三方声明](THIRD_PARTY_NOTICES.md)。
