@@ -95,6 +95,8 @@ struct Pending {
     command: String,
     reply: oneshot::Sender<Reply>,
     written: Arc<AtomicBool>,
+    delivery: WriteState,
+    settled: CancellationToken,
 }
 struct Inner {
     traffic: Arc<Traffic>,
@@ -179,6 +181,23 @@ impl Connection {
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
             let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
             if is_push {tx.try_send(response).map_err(|_|Error{code:"PUSH_BACKPRESSURE"})?;continue}
+            // A loopback response can arrive after the kernel accepts the write
+            // but before the writer resumes to record it. Retain that response
+            // until dispatch is proven or the pending exchange is abandoned.
+            let receipt = {
+                let pending = task_inner.pending.lock().unwrap();
+                pending.get(&response.sequence)
+                    .filter(|p| p.command == response.command && !p.written.load(Ordering::SeqCst))
+                    .map(|p| (p.delivery.clone(), p.settled.clone()))
+            };
+            if let Some((delivery, settled)) = receipt {
+                tokio::select! {
+                    biased;
+                    _ = task_inner.stop.cancelled() => break,
+                    _ = settled.cancelled() => continue,
+                    _ = delivery.wait() => {},
+                }
+            }
             let pause = {
             let mut pending=task_inner.pending.lock().unwrap();
             if pending.get(&response.sequence).is_some_and(|p|p.command==response.command && p.written.load(Ordering::SeqCst)) {
@@ -341,6 +360,7 @@ impl Connection {
             });
         }
         let written = Arc::new(AtomicBool::new(false));
+        let settled = CancellationToken::new();
         {
             let mut map = self.inner.pending.lock().unwrap();
             if map.contains_key(&seq) {
@@ -355,6 +375,8 @@ impl Connection {
                     command: command.into(),
                     reply: tx,
                     written: written.clone(),
+                    delivery: delivery.clone(),
+                    settled: settled.clone(),
                 },
             );
         }
@@ -364,6 +386,7 @@ impl Connection {
             seq,
             written: written.clone(),
             complete: complete.clone(),
+            settled,
         };
         let operation = async {
             let mut writer = self.writer.lock().await;
@@ -452,10 +475,12 @@ struct PendingGuard {
     seq: u32,
     written: Arc<AtomicBool>,
     complete: Arc<AtomicBool>,
+    settled: CancellationToken,
 }
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         self.inner.pending.lock().unwrap().remove(&self.seq);
+        self.settled.cancel();
         if self.written.load(Ordering::SeqCst) && !self.complete.load(Ordering::SeqCst) {
             self.inner.stop.cancel();
         }
@@ -505,6 +530,87 @@ mod tests {
         let addr = l.local_addr().unwrap().to_string();
         let (c, s) = tokio::join!(Connection::connect(&addr, 1, None, &cancel), l.accept());
         (c.unwrap(), s.unwrap().0, cancel)
+    }
+    #[tokio::test]
+    async fn early_response_waits_for_write_receipt() {
+        let (c, mut peer, _cancel) = pair().await;
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let received = observed.clone();
+        c.observe(move |_| received.notify_one());
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let written = Arc::new(AtomicBool::new(false));
+        let delivery = WriteState::default();
+        c.inner.pending.lock().unwrap().insert(
+            1,
+            Pending {
+                command: sso::ALIVE.into(),
+                reply: reply_tx,
+                written: written.clone(),
+                delivery: delivery.clone(),
+                settled: CancellationToken::new(),
+            },
+        );
+        // Model the reader winning the scheduling race after the kernel accepts
+        // a write, before the writing task can record its dispatch evidence.
+        peer.write_all(&reply(1, sso::ALIVE)).await.unwrap();
+        timeout(Duration::from_secs(1), observed.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        written.store(true, Ordering::SeqCst);
+        delivery.record(8);
+        let response = timeout(Duration::from_secs(1), reply_rx)
+            .await
+            .expect("an early response must be retained until its write is recorded")
+            .unwrap()
+            .unwrap();
+        sso::check_alive(&response).unwrap();
+        c.close().await;
+    }
+    #[tokio::test]
+    async fn abandoned_early_response_does_not_block_the_reader() {
+        let (c, mut peer, _cancel) = pair().await;
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let received = observed.clone();
+        c.observe(move |_| received.notify_one());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let written = Arc::new(AtomicBool::new(false));
+        let settled = CancellationToken::new();
+        c.inner.pending.lock().unwrap().insert(
+            1,
+            Pending {
+                command: sso::ALIVE.into(),
+                reply: reply_tx,
+                written: written.clone(),
+                delivery: WriteState::default(),
+                settled: settled.clone(),
+            },
+        );
+        let guard = PendingGuard {
+            inner: c.inner.clone(),
+            seq: 1,
+            written,
+            complete: Arc::new(AtomicBool::new(false)),
+            settled,
+        };
+        peer.write_all(&reply(1, sso::ALIVE)).await.unwrap();
+        timeout(Duration::from_secs(1), observed.notified())
+            .await
+            .unwrap();
+        drop(guard);
+        assert!(reply_rx.await.is_err());
+        // A dropped, not-yet-recorded exchange must release the reader without
+        // falsely claiming a dispatch or blocking the next complete response.
+        peer.write_all(&reply(2, sso::ALIVE)).await.unwrap();
+        timeout(Duration::from_secs(1), observed.notified())
+            .await
+            .unwrap();
+        assert!(!c.cancelled().is_cancelled());
+        assert!(c.inner.pending.lock().unwrap().is_empty());
+        c.close().await;
     }
     #[tokio::test]
     async fn receive_health_requires_complete_current_generation_frames() {
