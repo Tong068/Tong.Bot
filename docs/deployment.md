@@ -66,6 +66,8 @@ Linux 发布二进制位于 `target/release/tong-server`。将 `web/dist` 与二
 
 每 owner 的空闲任务拉取从 10 秒逐步退避到最多 60 秒，取到任务后至少间隔 5 秒再拉取。按账号数量和运行时间规划 Tong.sign 请求台账；429 明确停止推进，保留 close。HTTP 结果未知最多原键对账 3 次、45 秒，仍未知则保留内存记录并阻止同设备自动重建。需要运维排查或有计划地停止客户端和签名服务；重启不导入旧 pending/token，不宣称恢复未知结果。
 
+创建签名上下文时若报 `SIGNING_SERVER_DISCONNECTED`，修复 DNS、TCP 或 TLS 连接问题后可直接重新启动实例，无需重启整个 Bot。该分类仅适用于确定未发出的请求。若报 `SIGNING_HTTP_OUTCOME_UNKNOWN`，先检查相邻 `operation=sign-http` 日志的 `stage`、`attempt`、`http_status` 和 `timeout`：`connect` 为建连/握手失败，`request` 为请求或等待响应失败，`response-body` 为响应读取失败，`response-json` / `response-envelope` 为回执格式异常。对账过程中的连接失败不会抹掉此前的未知结果。
+
 签名服务管理台的请求活跃账号数量仅表示活动窗口，不是 Bot 的 QQ 在线状态。Bot 在线证据继续来自本账号注册、经过验证的 D2 心跳和当前真实连接。
 
 本次只完成 Linux 客户端适配和本地合成回归，不包含生产部署、Docker 验证、真实 QQ 登录或收发验证。详细回执、错误与未知结果规则见 [协议说明](protocol.md)。

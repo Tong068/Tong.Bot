@@ -324,6 +324,9 @@ fn fields(v: &Value, names: &[&str]) {
 }
 pub async fn fixture() -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture_on(listener).await
+}
+pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(Mutex::new(State::default()));
     let shared = state.clone();

@@ -10,6 +10,7 @@ pub(super) async fn capabilities(endpoint: &Endpoint) -> Result<Value> {
         reqwest::Method::GET,
         "/api/tong/v1/capabilities",
         None,
+        1,
     )
     .await
 }

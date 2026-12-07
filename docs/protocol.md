@@ -47,6 +47,8 @@ Bot 通过 `actions next {connection_generation,seq}` 串行取得安全或 O3 �
 
 每个逻辑 HTTP 变更持有固定 Idempotency-Key、路径和原始 JSON 字节。响应丢失只用原键、原正文对账，最多 3 次 HTTP 传输、总期限 45 秒；首次收到确定的拒绝不重试；已经出现未知结果后，对账期间的限流或接入拒绝不能证明原操作未执行，仍保留未知状态。等待 future 被取消后，有限对账仍继续，回执用于收尾而不授权再次发送 QQ 包。新逻辑操作才生成新键。对账仍无法确认时保留内存台账并禁止同 endpoint/device 新建 owner，返回 `SIGNING_HTTP_OUTCOME_UNKNOWN` / `SIGNING_OWNER_UNRESOLVED`；不自动 retry/cancel/rebuild 掩盖未知结果。进程退出后不恢复此内存台账或旧安全 token。
 
+DNS/TCP 建连或 TLS 握手失败由 HTTP 库的连接错误分类确认，返回 `SIGNING_SERVER_DISCONNECTED`。若此前没有任何一次结果未知，则创建失败释放设备占用，网络恢复后可在同一 Bot 进程内重新启动实例。普通请求超时、响应体截断、无效 JSON 和缺失回执仍按未知结果处理；此前已出现未知结果时，后续连接失败也不能解除占用。`sign-http` 日志记录固定接口类别、尝试次数、失败阶段、可用的 HTTP 状态及超时标记，不记录原始错误文本、URL、设备身份、幂等键、请求或响应正文。
+
 关闭先对账可能变更代次的请求，再收尾待决任务并调用 close；额度耗尽返回 `SIGNING_RESOURCE_EXHAUSTED`，仍保留服务端预留的 close 通道。无法确认代次时不会猜测 close 请求，日志保留固定错误码供运维处理。HTTP 幂等冲突、代次冲突、失效上下文分别映射为 `SIGNING_IDEMPOTENCY_CONFLICT`、`SIGNING_GENERATION_MISMATCH`、`SIGNING_CONTEXT_EXPIRED`，不输出请求正文、密钥、签名或票据。
 
 对照契约为独立 Tong.sign 仓库 `docs/linux-o3.md`；报告格式策略由该服务维护。

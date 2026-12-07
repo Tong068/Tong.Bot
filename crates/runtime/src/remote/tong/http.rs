@@ -33,6 +33,7 @@ impl LogicalRequest {
                         reqwest::Method::POST,
                         &pending.path,
                         Some((&pending.key, &pending.body)),
+                        attempt + 1,
                     )
                     .await;
                     if result
@@ -80,6 +81,7 @@ pub(super) async fn send(
     method: reqwest::Method,
     path: &str,
     mutation: Option<(&str, &[u8])>,
+    attempt: u8,
 ) -> Result<Value> {
     let mut request = endpoint
         .http
@@ -98,20 +100,50 @@ pub(super) async fn send(
             "SIGNING_SERVER_DISCONNECTED"
         },
     };
-    let response = request.send().await.map_err(|_| unknown())?;
+    let failed = |stage, status, code, timeout| {
+        // Only fixed categories: reqwest errors can contain URLs, and response
+        // bodies can contain credentials, signatures or untrusted remote text.
+        tracing::warn!(
+            operation = "sign-http",
+            route = route(path),
+            attempt,
+            stage,
+            http_status = status,
+            timeout,
+            code,
+        );
+        Error { code }
+    };
+    let response = request.send().await.map_err(|error| {
+        // Connector failures (DNS/TCP/TLS) happen before the HTTP request can
+        // reach the service. A timeout alone is NOT proof of non-delivery.
+        // LogicalRequest still preserves ambiguity from any earlier attempt.
+        let (stage, code) = if error.is_connect() {
+            ("connect", "SIGNING_SERVER_DISCONNECTED")
+        } else {
+            ("request", unknown().code)
+        };
+        failed(stage, None, code, error.is_timeout())
+    })?;
     let status = response.status();
+    let response_failed =
+        |stage, timeout| failed(stage, Some(status.as_u16()), unknown().code, timeout);
     let mut stream = response.bytes_stream();
     let mut bytes = Zeroizing::new(Vec::new());
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| unknown())?;
+        let chunk = chunk.map_err(|error| response_failed("response-body", error.is_timeout()))?;
         if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-            return Err(unknown());
+            return Err(response_failed("response-limit", false));
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| response_failed("response-json", false))?;
     if status.is_success() && value["code"].as_i64() == Some(0) {
-        return value.get("value").cloned().ok_or_else(unknown);
+        return value
+            .get("value")
+            .cloned()
+            .ok_or_else(|| response_failed("response-envelope", false));
     }
     let message = value["message"].as_str().unwrap_or("");
     let code = match message {
@@ -197,16 +229,11 @@ pub(super) async fn send(
         | "JSON_INVALID") => known,
         _ => "UNRECOGNIZED_REMOTE_ERROR",
     };
-    let route = match path {
-        "/api/tong/v1/contexts" => "create-context",
-        "/api/tong/macos/v1/contexts" => "create-mac-context",
-        "/api/tong/v1/capabilities" => "capabilities",
-        "/api/sign/request" => "sign",
-        _ => "context-action",
-    };
     tracing::warn!(
         operation = "sign-http",
-        route,
+        route = route(path),
+        attempt,
+        stage = "remote-rejection",
         http_status = status.as_u16(),
         remote_api_code = value["code"].as_i64(),
         remote_code,
@@ -214,3 +241,16 @@ pub(super) async fn send(
     );
     Err(Error { code })
 }
+
+fn route(path: &str) -> &'static str {
+    match path {
+        "/api/tong/v1/contexts" => "create-context",
+        "/api/tong/macos/v1/contexts" => "create-mac-context",
+        "/api/tong/v1/capabilities" => "capabilities",
+        "/api/sign/request" => "sign",
+        _ => "context-action",
+    }
+}
+
+#[cfg(test)]
+mod tests;
