@@ -79,6 +79,9 @@ pub fn hint(code: &str) -> Option<&'static str> {
         "QR_EXPIRED" | "QR_UNAVAILABLE" => Some("重新获取二维码并完成扫码确认。"),
         "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => Some("在账号页面重新扫码登录。"),
         "ACCOUNT_OFFLINE" | "ONLINE_STATE" => Some("等待账号上线后再执行此操作。"),
+        "WEB_DOMAIN_DENIED" => {
+            Some("QQ 拒绝签发该域名票据（1003: domain no permission），其他域名不受影响。")
+        }
         "CONNECT_FAILED" | "CONNECT_TIMEOUT" => Some("检查 QQ 服务器连接和网络状态。"),
         "REQUEST_TIMEOUT" => Some("请求未及时返回；发送结果未知时先核实消息，避免重复发送。"),
         _ => None,
@@ -344,6 +347,7 @@ impl LogRecord {
             "stage",
             "httpStatus",
             "remoteCode",
+            "domain",
             "remoteApiCode",
             "command",
             "sequence",
@@ -380,6 +384,8 @@ impl LogRecord {
                 chat_type = %self.chat_type, chat_id = self.chat_id, chat_name = %self.chat_name,
                 sender_id = self.sender_id, sender_name = %self.sender_name,
                 duration_ms = self.duration_ms, repeat_count = self.repeat_count,
+                domain = self.details.get("domain").and_then(serde_json::Value::as_str).unwrap_or(""),
+                remote_code = self.details.get("remoteCode").and_then(serde_json::Value::as_u64),
                 details = %serde_json::Value::Object(self.details.clone()), content = self.content.as_deref().unwrap_or(""), message = %self.summary) };
         }
         match self.level {

@@ -183,6 +183,8 @@ where
         )?;
         for key in [
             "code",
+            "domain",
+            "remote_code",
             "request_id",
             "parent_request_id",
             "duration_ms",

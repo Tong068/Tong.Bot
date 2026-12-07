@@ -30,6 +30,22 @@ fn after(e: core::Error) -> RequestError {
         },
     )
 }
+fn web_oidb_response(data: &[u8], method: u32) -> Result<Vec<codec::Field>> {
+    core::oidb::response(data, 0x102a, method, true).map_err(|e| {
+        // 0x102a_0 explicitly refuses domains outside this client's permissions.
+        // Keep other OIDB failures distinct, including client-key failures.
+        if method == 0 && e.code == "OIDB_REJECTED" {
+            if let Ok(env) = codec::decode(data, 128) {
+                if codec::scalar(&env, 3).ok().flatten() == Some(1003)
+                    && codec::blob(&env, 5).ok().flatten() == Some(b"domain no permission")
+                {
+                    return fail("WEB_DOMAIN_DENIED", Delivery::ServerRejected);
+                }
+            }
+        }
+        after(e)
+    })
+}
 pub fn bkn(key: &str) -> u32 {
     key.encode_utf16()
         .fold(5381u32, |h, c| h.wrapping_mul(33).wrapping_add(c.into()))
@@ -73,6 +89,8 @@ pub struct Session {
     domain: String,
     client: Client,
     cookies: BTreeMap<(String, String), String>,
+    #[cfg(test)]
+    pub(crate) http_origin: Option<Url>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -103,6 +121,8 @@ impl Session {
             domain: cookie_domain.into(),
             client,
             cookies: BTreeMap::new(),
+            #[cfg(test)]
+            http_origin: None,
         })
     }
     async fn valid(&self) -> bool {
@@ -142,7 +162,7 @@ impl Session {
             )
             .await?;
         self.check(true).await?;
-        core::oidb::response(&r.body, 0x102a, method, true).map_err(after)
+        web_oidb_response(&r.body, method)
     }
     pub async fn client_key(&self) -> Result<Value> {
         let f = self.oidb(1, vec![]).await?;
@@ -177,6 +197,13 @@ impl Session {
     // This substitution is compiled only into the explicit synthetic-peer binary.
     fn wire_url(&self, url: &Url) -> Result<Url> {
         allowed_url(url).map_err(before)?;
+        #[cfg(test)]
+        if let Some(origin) = &self.http_origin {
+            let mut wire = origin.clone();
+            wire.set_path(&format!("/{}{}", url.host_str().unwrap(), url.path()));
+            wire.set_query(url.query());
+            return Ok(wire);
+        }
         #[cfg(feature = "synthetic-peer")]
         {
             let port = std::env::var("TONG_SYNTHETIC_WEB_PORT")
@@ -199,6 +226,65 @@ impl Session {
         }
     }
     pub async fn login(&mut self) -> Result<()> {
+        self.login_with_ticket_requirement(true).await
+    }
+    /// OneBot cookie exports can use shared skey/uin even when QQ declines to
+    /// issue an optional p_skey. Business sessions still require a domain ticket.
+    pub async fn login_cookies(&mut self) -> Result<()> {
+        self.login_with_ticket_requirement(false).await
+    }
+    async fn login_with_ticket_requirement(&mut self, require_ticket: bool) -> Result<()> {
+        self.login_jump(&self.domain.clone()).await?;
+        if self.cookie("p_skey").is_none_or(|s| s.is_empty()) {
+            match self.domain_ticket().await {
+                Ok(value) => {
+                    self.cookies
+                        .insert(("p_skey".into(), self.domain.clone()), value.to_string());
+                }
+                Err(e)
+                    if !require_ticket
+                        && matches!(e.code, "WEB_DOMAIN_DENIED" | "WEB_PSKEY_MISSING") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.validate_owner()?;
+        // Some permitted domains (e.g. docs.qq.com) issue a domain ticket but
+        // skip web SSO in /jump. Obtain shared .qq.com cookies once through the
+        // group login landing. The jar still filters for the original domain;
+        // a qun.qq.com p_skey must never replace that domain's ticket.
+        if self.needs_shared_login() {
+            self.login_jump("qun.qq.com").await?;
+        }
+        self.validate_cookies()?;
+        if require_ticket && self.cookie("p_skey").is_none_or(|v| v.is_empty()) {
+            return Err(fail("WEB_PSKEY_MISSING", Delivery::Unknown));
+        }
+        self.check(true).await
+    }
+    fn needs_shared_login(&self) -> bool {
+        (self.domain == "qq.com" || self.domain.ends_with(".qq.com"))
+            && self.domain != "qun.qq.com"
+            && (self.cookie("skey").is_none_or(|v| v.is_empty())
+                || self.cookie("uin").is_none_or(|v| v.is_empty()))
+    }
+    fn collect_cookies(&mut self, headers: &header::HeaderMap, origin: &str) -> Result<()> {
+        for value in headers.get_all(header::SET_COOKIE) {
+            let value = value
+                .to_str()
+                .map_err(|_| fail("WEB_COOKIE_INVALID", Delivery::Unknown))?;
+            if let Some((name, scope, value, expired)) =
+                cookie(value, origin, &self.domain).map_err(after)?
+            {
+                if expired {
+                    self.cookies.remove(&(name, scope));
+                } else {
+                    self.cookies.insert((name, scope), value);
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn login_jump(&mut self, landing_domain: &str) -> Result<()> {
         let mut key = self.client_key().await?;
         let mut url = Url::parse("https://ssl.ptlogin2.qq.com/jump").unwrap();
         url.query_pairs_mut().extend_pairs([
@@ -208,7 +294,7 @@ impl Session {
             ("keyindex", key["keyIndex"].as_str().unwrap()),
             (
                 "u1",
-                &format!("https://{}/{}/infocenter", self.domain, self.uin),
+                &format!("https://{landing_domain}/{}/infocenter", self.uin),
             ),
         ]);
         if let Value::String(v) = &mut key["clientKey"] {
@@ -232,23 +318,12 @@ impl Session {
                 })
                 .await?;
             let origin = url.host_str().unwrap();
-            for value in response.headers().get_all(header::SET_COOKIE) {
-                let value = value
-                    .to_str()
-                    .map_err(|_| fail("WEB_COOKIE_INVALID", Delivery::Unknown))?;
-                if let Some((name, scope, value, expired)) =
-                    cookie(value, origin, &self.domain).map_err(after)?
-                {
-                    if expired {
-                        self.cookies.remove(&(name, scope));
-                    } else {
-                        self.cookies.insert((name, scope), value);
-                    }
-                }
-            }
+            self.collect_cookies(response.headers(), origin)?;
             // Required cookies have already arrived; the landing page is unnecessary.
             if self.cookie("skey").is_some_and(|s| !s.is_empty())
-                && self.cookie("p_skey").is_some_and(|s| !s.is_empty())
+                && self.cookie("uin").is_some_and(|s| !s.is_empty())
+                && (landing_domain != self.domain
+                    || self.cookie("p_skey").is_some_and(|s| !s.is_empty()))
             {
                 break;
             }
@@ -268,24 +343,9 @@ impl Session {
                 .map_err(|_| fail("WEB_REDIRECT_INVALID", Delivery::Unknown))?;
             allowed_url(&url).map_err(after)?;
         }
-        if self.cookie("p_skey").is_none_or(|s| s.is_empty()) {
-            let f = self.oidb(0, codec::bytes(1, &self.domain)).await?;
-            let mut found = None;
-            for row in rows(&f, 1).map_err(after)? {
-                if text(&row, 1).map_err(after)? == self.domain {
-                    if found.is_some() {
-                        return Err(fail("WEB_PSKEY_DUPLICATE", Delivery::Unknown));
-                    }
-                    found = Some(text(&row, 2).map_err(after)?);
-                }
-            }
-            let value = found
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| fail("WEB_PSKEY_MISSING", Delivery::Unknown))?;
-            safe_value(&value).map_err(after)?;
-            self.cookies
-                .insert(("p_skey".into(), self.domain.clone()), value);
-        }
+        Ok(())
+    }
+    fn validate_owner(&self) -> Result<()> {
         for name in ["uin", "p_uin"] {
             if let Some(value) = self.cookie(name) {
                 let n = value
@@ -297,11 +357,15 @@ impl Session {
                 }
             }
         }
+        Ok(())
+    }
+    fn validate_cookies(&self) -> Result<()> {
+        self.validate_owner()?;
         // No fabricated skey or cookies; missing authentication is explicit.
         if self.cookie("skey").is_none_or(|v| v.is_empty()) || self.cookie("uin").is_none() {
             return Err(fail("WEB_COOKIE_MISSING", Delivery::Unknown));
         }
-        self.check(true).await
+        Ok(())
     }
     pub fn cookie(&self, name: &str) -> Option<&str> {
         self.cookies
@@ -508,6 +572,146 @@ fn cookie(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture(domain: &str) -> (tempfile::TempDir, Session) {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session {
+            account: Account::new(root.path().join(".private"), crate::Events::new(), false),
+            generation: 0,
+            uin: "12345678".into(),
+            domain: domain.into(),
+            client: Client::new(),
+            cookies: BTreeMap::new(),
+            http_origin: None,
+        };
+        (root, session)
+    }
+    fn headers(values: &[&str]) -> header::HeaderMap {
+        let mut headers = header::HeaderMap::new();
+        for value in values {
+            headers.append(header::SET_COOKIE, value.parse().unwrap());
+        }
+        headers
+    }
+    #[test]
+    fn shared_login_fills_docs_cookies_without_replacing_its_ticket() {
+        let (_root, mut session) = fixture("docs.qq.com");
+        session.cookies.insert(
+            ("p_skey".into(), "docs.qq.com".into()),
+            "docs-ticket".into(),
+        );
+        assert!(session.needs_shared_login());
+        assert_eq!(
+            session.validate_cookies().unwrap_err().code,
+            "WEB_COOKIE_MISSING"
+        );
+        session
+            .collect_cookies(
+                &headers(&[
+                    "skey=shared-key; Domain=qq.com; Path=/",
+                    "uin=o012345678; Domain=qq.com; Path=/",
+                    "pt2gguin=private; Domain=ptlogin2.qq.com; Path=/",
+                ]),
+                "ssl.ptlogin2.qq.com",
+            )
+            .unwrap();
+        session
+            .collect_cookies(
+                &headers(&[
+                    "p_skey=qun-ticket; Domain=qun.qq.com; Path=/",
+                    "p_skey=; Domain=qq.com; Path=/; Max-Age=0",
+                ]),
+                "ptlogin2.qun.qq.com",
+            )
+            .unwrap();
+        assert!(!session.needs_shared_login());
+        session.validate_cookies().unwrap();
+        assert_eq!(session.cookie("p_skey"), Some("docs-ticket"));
+        assert_eq!(session.cookie("skey"), Some("shared-key"));
+        assert_eq!(session.token(false).unwrap(), bkn("docs-ticket"));
+        assert_eq!(session.token(true).unwrap(), bkn("shared-key"));
+        assert!(!session.cookie_header().contains("qun-ticket"));
+        assert!(!session.cookie_header().contains("private"));
+        session
+            .collect_cookies(
+                &headers(&["p_skey=; Domain=docs.qq.com; Path=/; Max-Age=0"]),
+                "docs.qq.com",
+            )
+            .unwrap();
+        session.validate_cookies().unwrap();
+        assert_eq!(session.token(false).unwrap(), bkn("shared-key"));
+    }
+    #[test]
+    fn shared_login_respects_scope_expiry_and_owner() {
+        let (_root, mut session) = fixture("docs.qq.com");
+        session
+            .collect_cookies(
+                &headers(&[
+                    "skey=expired; Domain=qq.com; Path=/; Max-Age=0",
+                    "uin=o12345678; Domain=qq.com; Path=/",
+                ]),
+                "ssl.ptlogin2.qq.com",
+            )
+            .unwrap();
+        assert!(session.needs_shared_login());
+        assert_eq!(
+            session.validate_cookies().unwrap_err().code,
+            "WEB_COOKIE_MISSING"
+        );
+        session
+            .collect_cookies(
+                &headers(&[
+                    "skey=valid; Domain=qq.com; Path=/",
+                    "uin=o99999999; Domain=qq.com; Path=/",
+                ]),
+                "ssl.ptlogin2.qq.com",
+            )
+            .unwrap();
+        assert_eq!(
+            session.validate_cookies().unwrap_err().code,
+            "WEB_OWNER_MISMATCH"
+        );
+        for domain in ["weiyun.com", "collector.weiyun.com", "qun.qq.com"] {
+            let (_root, session) = fixture(domain);
+            assert!(!session.needs_shared_login());
+        }
+    }
+    #[test]
+    fn only_explicit_domain_permission_rejection_gets_domain_error() {
+        let envelope = |service, method, code, message| {
+            [
+                codec::uint(1, service),
+                codec::uint(2, method),
+                codec::uint(3, code),
+                codec::bytes(5, message),
+            ]
+            .concat()
+        };
+        let data = envelope(0x102a, 0, 1003, "domain no permission");
+        let error = web_oidb_response(&data, 0).unwrap_err();
+        assert_eq!(error.code, "WEB_DOMAIN_DENIED");
+        assert_eq!(error.delivery, Delivery::ServerRejected);
+        for data in [
+            envelope(0x102a, 0, 1004, "domain no permission"),
+            envelope(0x102a, 0, 1003, "other rejection"),
+        ] {
+            assert_eq!(
+                web_oidb_response(&data, 0).unwrap_err().code,
+                "OIDB_REJECTED"
+            );
+        }
+        assert_eq!(
+            web_oidb_response(&envelope(0x102a, 1, 1003, "domain no permission"), 1)
+                .unwrap_err()
+                .code,
+            "OIDB_REJECTED"
+        );
+        assert_eq!(
+            web_oidb_response(&envelope(0x9999, 0, 1003, "domain no permission"), 0)
+                .unwrap_err()
+                .code,
+            "OIDB_RESPONSE_MISMATCH"
+        );
+    }
     #[test]
     fn domains_and_cookie_scope() {
         for s in [

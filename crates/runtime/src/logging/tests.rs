@@ -118,6 +118,34 @@ impl std::io::Write for Buffer {
         Ok(())
     }
 }
+
+#[test]
+fn cookie_failure_logs_domain_and_remote_code_without_credentials() {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .event_format(super::text::Readable)
+        .with_writer(buffer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let events = Events::new();
+        events.publish(
+            "onebot",
+            json!({"action":"get_cookies","outcome":"failed",
+            "code":"WEB_DOMAIN_DENIED","domain":"aq.qq.com","remoteCode":1003,
+            "cookies":"private-cookie","clientKey":"private-key"}),
+        );
+        let log = events.recent_logs().pop().unwrap();
+        assert_eq!(log.details["domain"], "aq.qq.com");
+        assert_eq!(log.details["remoteCode"], 1003);
+        assert!(log.hint.unwrap().contains("domain no permission"));
+        assert!(!serde_json::to_string(&log).unwrap().contains("private-"));
+    });
+    let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(output.contains("domain=aq.qq.com"), "{output}");
+    assert!(output.contains("remote_code=1003"), "{output}");
+    assert!(!output.contains("private-"));
+}
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
     type Writer = Self;
     fn make_writer(&'a self) -> Self {

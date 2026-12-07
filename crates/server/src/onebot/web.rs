@@ -12,6 +12,14 @@ pub(super) fn error(e: Error) -> Value {
     v
 }
 pub(super) async fn session(app: &App, r: &Record, domain: &str) -> Result<Session, Value> {
+    authenticated_session(app, r, domain, true).await
+}
+async fn authenticated_session(
+    app: &App,
+    r: &Record,
+    domain: &str,
+    require_ticket: bool,
+) -> Result<Session, Value> {
     let a = app
         .manager
         .as_ref()
@@ -22,7 +30,12 @@ pub(super) async fn session(app: &App, r: &Record, domain: &str) -> Result<Sessi
     let mut web = Session::new(a, &r.uin, domain)
         .await
         .map_err(request_error)?;
-    web.login().await.map_err(|e| {
+    let login = if require_ticket {
+        web.login().await
+    } else {
+        web.login_cookies().await
+    };
+    login.map_err(|e| {
         let mut v = request_error(e);
         v["credential_delivery"] = v["delivery"].clone();
         v["delivery"] = "not-sent".into();
@@ -122,7 +135,7 @@ pub(super) fn param<'a>(p: &'a Value, key: &str) -> Result<&'a str, Value> {
         Ok(s)
     }
 }
-pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Result<Value, Value> {
+pub(super) fn cookie_domain<'a>(name: &str, p: &'a Value) -> Result<&'a str, Value> {
     let domain = if name == "get_csrf_token" {
         "qzone.qq.com"
     } else {
@@ -130,6 +143,10 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
         if s.is_empty() { "qun.qq.com" } else { s }
     };
     tong_runtime::web::domain(domain).map_err(|_| bad())?;
+    Ok(domain)
+}
+pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Result<Value, Value> {
+    let domain = cookie_domain(name, p)?;
     if name == "get_clientkey" {
         let a = app
             .manager
@@ -145,7 +162,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             .await
             .map_err(request_error);
     }
-    let web = session(app, r, domain).await?;
+    let web = authenticated_session(app, r, domain, false).await?;
     if name == "get_cookies" {
         return Ok(json!({"cookies":web.cookie_header()}));
     }

@@ -29,6 +29,8 @@ mod mac_tests;
 mod recent;
 mod saved;
 #[cfg(test)]
+mod web_tests;
+#[cfg(test)]
 use crate::core as test_core;
 #[cfg(test)]
 #[allow(dead_code)]

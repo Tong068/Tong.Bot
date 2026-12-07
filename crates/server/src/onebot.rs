@@ -1535,7 +1535,12 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
             failed(1404, "UNKNOWN_ACTION")
         };
         let canonical = doc.map_or("(unknown)", |d| d["name"].as_str().unwrap());
+        let cookie_domain = if matches!(Handler::for_name(canonical), Handler::Web) {
+            web::cookie_domain(canonical, params).ok()
+        } else { None };
         if result["status"] == "failed" {
+            if let Some(domain) = cookie_domain { result["domain"] = domain.into(); }
+            if result["message"] == "WEB_DOMAIN_DENIED" { result["remoteCode"] = 1003.into(); }
             if result.get("delivery").is_none()
                 && matches!(Handler::for_name(canonical), Handler::GroupSend | Handler::PrivateSend | Handler::Send | Handler::QuickReply | Handler::Packet | Handler::SsoAction | Handler::GroupAdmin | Handler::GroupFile | Handler::GroupRequest | Handler::MessageAction | Handler::Forward | Handler::Queries | Handler::Web | Handler::Qzone | Handler::QzonePublic | Handler::GroupWeb | Handler::QzoneFeeds | Handler::Album | Handler::Misc | Handler::Flash | Handler::ProfileLike | Handler::Extra | Handler::Resource | Handler::FileUpload | Handler::Owner | Handler::CustomFace | Handler::Collection | Handler::FriendDress | Handler::FlashDownload | Handler::FlashUpload | Handler::AlbumUpload | Handler::Interactions | Handler::Legacy) {
                 result["delivery"] = "not-sent".into();
@@ -1549,6 +1554,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
         for field in ["message_id", "user_id", "group_id", "count"] {
             if let Some(id) = integer(&params[field]) { public_params[field] = id.into(); }
         }
+        if let Some(domain) = cookie_domain { public_params["domain"] = domain.into(); }
         let mut public_result = result.clone();
         if let Some(fields)=public_result.as_object_mut() {
             for key in ["completed_results","completed_reactions","uploaded_resources","uploaded_resource_stages","next_cursor","resolution_cursor","res_id","forward_id","file_id"] {
@@ -1570,6 +1576,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
         app.events.scoped(&record.id.to_string()).publish_activity(&record.uin, activity);
         app.events.scoped(&record.id.to_string()).publish("onebot", json!({"uin":record.uin,"accountName":record.label,
             "action":canonical,"requestId":request_id,"durationMs":started.elapsed().as_millis() as u64,
+            "domain":cookie_domain,"remoteCode":result["remoteCode"],
             "readOnly":doc.is_some_and(|d| d["readOnly"] == true),
             "outcome":if result["status"] == "failed" {"failed"} else {"ok"},
             "code":if result["status"] == "failed" {result["message"].as_str().unwrap_or("ONEBOT_FAILED")} else {"ONEBOT_OK"}}));
