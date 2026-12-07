@@ -462,6 +462,50 @@ pub fn safe_log_text(s: &str) -> String {
         .collect()
 }
 impl Message {
+    /// ICQQ-style brief: preserve segment order without exposing media URLs,
+    /// resource credentials or card payloads. `text` alone omits attachments.
+    pub fn log_summary(&self) -> String {
+        let mut brief = String::new();
+        if self.segments.is_empty() {
+            brief.push_str(&self.text);
+        } else {
+            for segment in &self.segments {
+                let part = match segment {
+                    Segment::Text { text } => text.chars().take(1001).collect(),
+                    Segment::At { qq } if qq == "all" || qq == "0" => "@全体成员".into(),
+                    Segment::At { qq } => format!("@{qq}"),
+                    Segment::Face { id } => format!("[表情:{id}]"),
+                    Segment::Image { .. } => "[图片]".into(),
+                    Segment::Video { .. } => "[视频]".into(),
+                    Segment::Record { .. } => "[语音]".into(),
+                    Segment::File { .. } => "[文件]".into(),
+                    Segment::FlashFile { file_name, .. } => format!(
+                        "[闪传文件]{}",
+                        file_name.chars().take(100).collect::<String>()
+                    ),
+                    Segment::Forward { .. } => "[合并转发]".into(),
+                    Segment::Xml { .. } => "[XML消息]".into(),
+                    Segment::Json { .. } => "[JSON消息]".into(),
+                    Segment::Source { .. } => "[回复]".into(),
+                };
+                brief.push_str(&part);
+                if brief.len() > 4000 {
+                    break;
+                }
+            }
+        }
+        if !self.complete_text {
+            brief.push_str("[未解析消息]");
+        }
+        if brief.is_empty() {
+            brief.push_str("[空消息]");
+        }
+        let mut bounded: String = brief.chars().take(1000).collect();
+        if brief.chars().count() > 1000 {
+            bounded.push('…');
+        }
+        safe_log_text(&bounded)
+    }
     pub fn log_line(&self) -> String {
         let fallback_name = if self.kind == "group" {
             "未知成员"
@@ -485,7 +529,58 @@ impl Message {
         } else {
             format!("[Private: {name}({who})]")
         };
-        format!("{prefix} {}", safe_log_text(&self.text))
+        format!("{prefix} {}", self.log_content())
+    }
+    /// ICQQ's terminal representation uses typed tokens, e.g. {image:MD5}.
+    /// Only validated media hashes are included; never URLs or opaque tickets.
+    pub fn log_content(&self) -> String {
+        let mut content = String::new();
+        if self.segments.is_empty() {
+            content.push_str(&self.text);
+        }
+        for segment in &self.segments {
+            let media = |kind: &str, file: &str| {
+                let hash = self
+                    .resources
+                    .iter()
+                    .find(|r| r.id == file)
+                    .map(|r| r.md5.as_str())
+                    .filter(|md5| md5.len() == 32 && md5.bytes().all(|c| c.is_ascii_hexdigit()));
+                match hash {
+                    Some(hash) => format!("{{{kind}:{}}}", hash.to_ascii_uppercase()),
+                    None => format!("{{{kind}}}"),
+                }
+            };
+            let part = match segment {
+                Segment::Text { text } => text.chars().take(1001).collect(),
+                Segment::At { qq } => format!("{{at:{qq}}}"),
+                Segment::Face { id } => format!("{{face:{id}}}"),
+                Segment::Image { file } => media("image", file),
+                Segment::Record { file } => media("ptt", file),
+                Segment::Video { file } => media("video", file),
+                Segment::File { .. } => "{file}".into(),
+                Segment::FlashFile { .. } => "{flash_file}".into(),
+                Segment::Forward { .. } => "{forward}".into(),
+                Segment::Source { .. } => "{reply}".into(),
+                Segment::Json { .. } => "{json}".into(),
+                Segment::Xml { .. } => "{xml}".into(),
+            };
+            content.push_str(&part);
+            if content.len() > 4000 {
+                break;
+            }
+        }
+        if !self.complete_text {
+            content.push_str("[未解析消息]");
+        }
+        if content.is_empty() {
+            content.push_str("[空消息]");
+        }
+        let mut bounded: String = content.chars().take(1000).collect();
+        if content.chars().count() > 1000 {
+            bounded.push('…');
+        }
+        safe_log_text(&bounded)
     }
 }
 pub type PushParts = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -1221,6 +1316,31 @@ pub enum OutgoingSegment {
         text: String,
     },
     NestedReply(QuotePart),
+}
+impl OutgoingSegment {
+    pub fn log_summary(&self) -> String {
+        match self {
+            Self::Text(text) => safe_log_text(&text.chars().take(1000).collect::<String>()),
+            Self::Face(id) => format!("[表情:{id}]"),
+            Self::At { uin: 0, .. } => "@全体成员".into(),
+            Self::At { uin, .. } => format!("@{uin}"),
+            Self::Media {
+                business: 10 | 20, ..
+            } => "[图片]".into(),
+            Self::Media {
+                business: 11 | 21, ..
+            } => "[视频]".into(),
+            Self::Media {
+                business: 12 | 22, ..
+            } => "[语音]".into(),
+            Self::Media { .. } => "[媒体]".into(),
+            Self::PrivateFile(_) => "[文件]".into(),
+            Self::ForwardFile(_) => "[合并转发]".into(),
+            Self::Json(_) => "[JSON消息]".into(),
+            Self::Xml { .. } => "[XML消息]".into(),
+            Self::Reply { .. } | Self::QuotedReply { .. } | Self::NestedReply(_) => "[回复]".into(),
+        }
+    }
 }
 pub fn encode_message(
     target: &Target,

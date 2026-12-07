@@ -144,7 +144,7 @@ export class LiveStore {
     if (!this.pending.length) return;
     const batch = this.pending.splice(0);
     const events = appendBounded(this.state.events, batch, EVENT_LIMIT);
-    const candidates = batch.filter(e => e.kind === 'qq_log').map(e => e.data).filter(isQqLog);
+    const candidates = batch.map(e => e.log ?? (e.kind === 'qq_log' ? e.data : null)).filter(isQqLog);
     const seen = new Set(candidates.length ? this.state.logs.map(logKey) : []);
     const incomingLogs = candidates.filter(log => {
       const key = logKey(log);

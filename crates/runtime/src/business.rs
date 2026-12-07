@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 pub type Outcome = Result<core::message::SendResult, RequestError>;
 pub struct Job {
+    pub parent_request_id: String,
     pub target: core::message::Target,
     pub segments: Vec<core::message::OutgoingSegment>,
     pub request_id: String,
@@ -142,7 +143,7 @@ impl Channel<'_> {
         .await
         .map_err(failure)?;
         self.status.lock().await.token_ready = true;
-        tracing::info!(
+        tracing::debug!(
             operation = "login-timing",
             profile = self.session.profile,
             phase = "saved_signing_ready",
@@ -369,6 +370,18 @@ impl Channel<'_> {
         cancel: &CancellationToken,
         id: &str,
     ) -> Result<sso::Response, RequestError> {
+        use tracing::Instrument;
+        crate::logging::REQUEST_ID.scope(id.to_owned(), self.dispatch_unscoped(command, body, cancel, id)
+            .instrument(tracing::info_span!("protocol_request", request_id = id, uin = %self.session.uin, command))).await
+    }
+    async fn dispatch_unscoped(
+        &self,
+        command: &str,
+        body: &[u8],
+        cancel: &CancellationToken,
+        id: &str,
+    ) -> Result<sso::Response, RequestError> {
+        let started = Instant::now();
         core::check(body.len() <= 1024 * 1024, "SSO_BODY_LIMIT").map_err(failure)?;
         core::check(!cancel.is_cancelled(), "ABORTED").map_err(failure)?;
         self.authenticated().await.map_err(failure)?;
@@ -405,8 +418,19 @@ impl Channel<'_> {
         } else {
             (self.conn.sequence()?, None)
         };
-        self.request_at(seq, command, body, sig.as_ref(), cancel)
-            .await
+        let result = self
+            .request_at(seq, command, body, sig.as_ref(), cancel)
+            .await;
+        tracing::debug!(
+            operation = "protocol-request",
+            request_id = id,
+            command,
+            sequence = seq,
+            duration_ms = started.elapsed().as_millis() as u64,
+            code = result.as_ref().err().map_or("OK", |e| e.code),
+            "协议请求完成"
+        );
+        result
     }
     pub(crate) async fn read_roster(
         &self,
@@ -468,23 +492,24 @@ impl Channel<'_> {
 }
 pub type Completion = (Option<oneshot::Sender<Outcome>>, Outcome);
 pub async fn work(channel: Channel<'_>, job: Option<Job>) -> Completion {
-    let result = channel.execute(job.as_ref()).await;
-    if let Some(j) = &job {
-        match &result {
-            Ok(r) => tracing::info!(
-                operation = "message-send",
-                request_id = j.request_id,
-                delivery = r.delivery,
-                code = r.reason
+    use tracing::Instrument;
+    let request_id = job.as_ref().map(|j| j.request_id.as_str()).unwrap_or("");
+    let parent = job
+        .as_ref()
+        .map(|j| j.parent_request_id.clone())
+        .unwrap_or_default();
+    let result = crate::logging::PARENT_REQUEST_ID
+        .scope(
+            parent,
+            channel.execute(job.as_ref()).instrument(
+                tracing::info_span!("message_send", request_id, uin = %channel.session.uin),
             ),
-            Err(e) => {
-                tracing::warn!(operation="message-send",request_id=j.request_id,delivery=?e.delivery,code=e.code)
-            }
-        }
-    }
+        )
+        .await;
     (job.map(|j| j.reply), result)
 }
 pub struct RawJob {
+    pub request_id: String,
     pub command: String,
     pub body: Vec<u8>,
     pub cancel: CancellationToken,
@@ -499,7 +524,7 @@ pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Rec
             Some(job)=jobs.recv(), if pending.len()<16 => {
                 let c=&channel;
                 pending.push(async move {
-                    let id=uuid::Uuid::new_v4().to_string();
+                    let id=job.request_id;
                     let result=if job.owner_sync && job.command==sso::sync::REQUEST {
                         c.dispatch_inner(&job.command,&job.body,&job.cancel,&id).await
                     } else {c.dispatch(&job.command, &job.body, &job.cancel, &id).await};

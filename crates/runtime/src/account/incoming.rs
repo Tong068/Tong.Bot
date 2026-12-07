@@ -122,17 +122,19 @@ impl Account {
                 json!({"state":"onebot-message-unavailable","code":error.code}),
             ),
         }
-        if self.log_messages {
-            tracing::info!(operation="message",complete_text=message.complete_text,message=%message.log_line(),code="MESSAGE_RECEIVED");
-        } else {
-            tracing::info!(
-                operation = "message",
-                complete_text = message.complete_text,
-                code = "MESSAGE_RECEIVED"
-            );
-        }
         self.status.lock().await.received_messages += 1;
         let mut event = json!(message);
+        event["uin"] = json!(owner);
+        event["logSummary"] = if self.log_messages {
+            json!(message.log_summary())
+        } else {
+            serde_json::Value::Null
+        };
+        event["logContent"] = if self.log_messages {
+            json!(message.log_content())
+        } else {
+            serde_json::Value::Null
+        };
         if !self.log_messages {
             event["text"] = serde_json::Value::Null;
             event.as_object_mut().unwrap().remove("segments");

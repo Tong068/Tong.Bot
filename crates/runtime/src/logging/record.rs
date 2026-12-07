@@ -1,0 +1,455 @@
+//! Public log DTOs contain summaries and allowlisted diagnostics, never wire objects.
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogRecord {
+    pub event_id: String,
+    pub time: String,
+    pub instance_id: String,
+    pub account: u64,
+    pub account_name: String,
+    pub level: &'static str,
+    pub category: &'static str,
+    pub operation: String,
+    pub direction: &'static str,
+    pub kind: &'static str,
+    pub chat_type: String,
+    pub chat_id: u64,
+    pub chat_name: String,
+    pub sender_id: u64,
+    pub sender_name: String,
+    pub summary: String,
+    pub content: Option<String>,
+    pub code: String,
+    pub hint: Option<&'static str>,
+    pub request_id: String,
+    pub parent_request_id: String,
+    pub duration_ms: Option<u64>,
+    pub repeat_count: u64,
+    pub details: Map<String, Value>,
+}
+
+pub fn text(value: &Value, key: &str) -> String {
+    value[key].as_str().map(str::to_owned).unwrap_or_default()
+}
+pub fn number(value: &Value, key: &str) -> u64 {
+    value[key]
+        .as_u64()
+        .or_else(|| value[key].as_str()?.parse().ok())
+        .unwrap_or(0)
+}
+pub fn single_line(value: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in value.chars().enumerate() {
+        if i == limit {
+            out.push('…');
+            break;
+        }
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.extend(c.escape_unicode())
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+pub fn timestamp(at: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000)
+        .ok()
+        .and_then(|v| {
+            v.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+pub fn hint(code: &str) -> Option<&'static str> {
+    match code {
+        "SIGNING_SERVER_DISCONNECTED" => Some("检查签名服务是否运行以及网络是否可达。"),
+        "SIGNING_HTTP_OUTCOME_UNKNOWN" => Some("签名服务的执行结果尚未确认，等待原请求核对结果。"),
+        "SIGNING_CONTEXT_EXPIRED" => Some("签名会话已过期，正在尝试恢复。"),
+        "QR_EXPIRED" | "QR_UNAVAILABLE" => Some("重新获取二维码并完成扫码确认。"),
+        "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => Some("在账号页面重新扫码登录。"),
+        "ACCOUNT_OFFLINE" | "ONLINE_STATE" => Some("等待账号上线后再执行此操作。"),
+        "CONNECT_FAILED" | "CONNECT_TIMEOUT" => Some("检查 QQ 服务器连接和网络状态。"),
+        "REQUEST_TIMEOUT" => Some("请求未及时返回；发送结果未知时先核实消息，避免重复发送。"),
+        _ => None,
+    }
+}
+fn state_summary(state: &str) -> &str {
+    match state {
+        "restoring" => "正在恢复登录态",
+        "fetching-qr" => "正在生成二维码",
+        "waiting-for-scan" => "等待扫码",
+        "waiting-for-confirmation" => "已扫码，等待手机确认",
+        "authenticating" => "正在登录认证",
+        "tickets-issued" => "登录凭据已签发",
+        "connecting" => "正在连接 QQ 服务器",
+        "registering" => "正在注册上线",
+        "registered-awaiting-heartbeat" => "注册成功，等待心跳确认",
+        "online-verified" => "账号已上线",
+        "reconnecting" => "连接中断，正在重连",
+        "restoring-signature" => "正在恢复签名服务",
+        "stopped" => "账号已停止",
+        "connected" => "连接已建立",
+        "disconnected" => "连接已断开",
+        "listening" => "已开始监听",
+        _ => state,
+    }
+}
+
+impl LogRecord {
+    pub(crate) fn from_event(event: &crate::Event) -> Option<Self> {
+        let d = &event.data;
+        let mut log = Self {
+            event_id: event.id.clone(),
+            time: timestamp(event.at),
+            instance_id: text(d, "accountId"),
+            account: number(d, "uin"),
+            account_name: single_line(&text(d, "accountName"), 80),
+            level: "INFO",
+            category: "system",
+            operation: event.kind.clone(),
+            direction: "system",
+            kind: "lifecycle",
+            chat_type: String::new(),
+            chat_id: 0,
+            chat_name: String::new(),
+            sender_id: 0,
+            sender_name: String::new(),
+            summary: String::new(),
+            content: None,
+            code: text(d, "code"),
+            hint: None,
+            request_id: text(d, "requestId"),
+            parent_request_id: text(d, "parentRequestId"),
+            duration_ms: d["durationMs"].as_u64(),
+            repeat_count: 0,
+            details: Map::new(),
+        };
+        match event.kind.as_str() {
+            "message" => {
+                log.category = "message";
+                log.kind = "message";
+                log.direction = "in";
+                log.code = "MESSAGE_RECEIVED".into();
+                log.chat_type = text(d, "kind");
+                log.chat_id = if log.chat_type == "group" {
+                    number(d, "groupUin")
+                } else {
+                    let sender = number(d, "senderUin");
+                    if sender == log.account {
+                        number(d, "recipientUin")
+                    } else {
+                        sender
+                    }
+                };
+                log.chat_name = single_line(&text(d, "groupName"), 80);
+                log.sender_id = number(d, "senderUin");
+                log.sender_name = single_line(&text(d, "senderName"), 80);
+                log.content = d["logContent"].as_str().map(|s| single_line(s, 1400));
+                log.summary = match d["logSummary"].as_str().or_else(|| d["text"].as_str()) {
+                    Some("") => "收到非文本消息".into(),
+                    Some(v) => single_line(v, 1000),
+                    None => "收到消息（正文未记录）".into(),
+                };
+                if d["logSummary"].is_null() && d["text"].is_string() && d["completeText"] == false
+                {
+                    log.summary.push_str("[未解析消息]");
+                }
+            }
+            "message-send" => {
+                log.category = "message";
+                log.kind = "message";
+                log.direction = "out";
+                log.chat_type = text(d, "chatType");
+                log.chat_id = number(d, "chatId");
+                let delivery = text(d, "delivery");
+                log.summary = match delivery.as_str() {
+                    "server-accepted" => "消息已获服务端确认",
+                    "not-sent" => {
+                        log.level = "ERROR";
+                        "消息未发送"
+                    }
+                    "server-rejected" => {
+                        log.level = "ERROR";
+                        "消息被服务端拒绝"
+                    }
+                    _ => {
+                        log.level = "WARN";
+                        "消息发送结果未知，请先核实，避免重复发送"
+                    }
+                }
+                .into();
+                if let Some(content) = d["text"].as_str().filter(|v| !v.is_empty()) {
+                    log.summary
+                        .push_str(&format!("：{}", single_line(content, 1000)));
+                }
+            }
+            "account" | "login" => {
+                let state = text(d, "state");
+                if state.is_empty() {
+                    return None;
+                }
+                log.category = if matches!(
+                    state.as_str(),
+                    "connecting" | "reconnecting" | "online-verified" | "stopped"
+                ) {
+                    "account"
+                } else {
+                    "login"
+                };
+                log.summary = state_summary(&state).into();
+                if state == "stopped"
+                    && !matches!(log.code.as_str(), "ACCOUNT_STOPPED" | "ABORTED" | "")
+                {
+                    log.level = "ERROR";
+                    log.summary = "账号运行失败，已停止".into();
+                } else if state == "reconnecting" {
+                    log.level = "WARN";
+                    if let Some(attempt) = d["attempt"].as_u64() {
+                        log.summary = format!(
+                            "连接中断，{}s 后第 {attempt}/{} 次重连",
+                            number(d, "retryAfterSeconds"),
+                            number(d, "maxAttempts")
+                        );
+                    }
+                } else if state == "restoring-signature" && log.code != "SAVED_SESSION_VERIFIED" {
+                    log.level = "WARN";
+                }
+            }
+            "signing" | "sign-http" => {
+                log.category = "signing";
+                let failed = event.kind == "sign-http" || d["outcome"] == "failed";
+                log.level = if failed { "WARN" } else { "DEBUG" };
+                log.summary = if failed {
+                    "签名服务请求失败"
+                } else {
+                    "签名请求成功"
+                }
+                .into();
+                if let Some(stage) = d["stage"].as_str() {
+                    log.summary = match stage {
+                        "connect" => "无法连接签名服务",
+                        "request" => "签名服务请求未确认",
+                        "remote-rejection" => "签名服务拒绝了请求",
+                        "response-json" => "签名服务响应格式异常",
+                        _ => "读取签名服务响应失败",
+                    }
+                    .into();
+                }
+            }
+            "message-status" => {
+                log.category = "protocol";
+                let state = text(d, "state");
+                log.level = if state == "push-acknowledged" {
+                    "DEBUG"
+                } else {
+                    "WARN"
+                };
+                log.summary = match state.as_str() {
+                    "push-acknowledged" => "消息推送已确认",
+                    "push-ack-unconfirmed" => "消息推送确认结果未知",
+                    "message-unsupported" => "收到暂不支持的消息类型",
+                    "onebot-message-unavailable" => "消息未能转换为 OneBot 事件",
+                    "config-push-unapplied" => "服务器配置推送暂未应用",
+                    _ => "消息处理状态更新",
+                }
+                .into();
+            }
+            "request" => {
+                log.category = "http";
+                let status = number(d, "status");
+                if status == 0 {
+                    return None;
+                }
+                log.level = if status >= 500 {
+                    "ERROR"
+                } else if status >= 400 {
+                    "WARN"
+                } else if d["method"] == "GET" {
+                    "DEBUG"
+                } else {
+                    "INFO"
+                };
+                log.summary = format!("{} {} · HTTP {status}", text(d, "method"), text(d, "route"));
+            }
+            "onebot" => {
+                log.category = "onebot";
+                log.level = if d["outcome"] == "failed" {
+                    "ERROR"
+                } else if d["state"] == "disconnected" {
+                    "WARN"
+                } else if d["readOnly"] == true {
+                    "DEBUG"
+                } else {
+                    "INFO"
+                };
+                log.summary = if let Some(action) = d["action"].as_str() {
+                    format!(
+                        "OneBot {action} {}",
+                        if d["outcome"] == "failed" {
+                            "执行失败"
+                        } else {
+                            "执行完成"
+                        }
+                    )
+                } else {
+                    format!("OneBot {}", state_summary(&text(d, "state")))
+                };
+            }
+            "system" => {
+                log.summary = text(d, "summary");
+                if log.summary.is_empty() {
+                    return None;
+                }
+            }
+            "accounts-changed" => {
+                log.category = "account";
+                log.summary = match log.code.as_str() {
+                    "ACCOUNT_CREATED" => "账号实例已创建",
+                    "ACCOUNT_DELETED" => "账号实例已移除",
+                    "ACCOUNT_IDENTITY_BOUND" => "已绑定 QQ 账号",
+                    "ACCOUNT_RENAMED" => "账号名称已更新",
+                    "ACCOUNT_LOGGED_OUT" => "账号已退出登录",
+                    "ACCOUNT_IMPORTED" => "账号登录态已导入",
+                    "ACCOUNT_EXPORTED" => "账号已停止，登录态已导出",
+                    "ACCOUNT_LOCAL_RESUMED" => "账号已解除迁移暂停",
+                    _ => return None,
+                }
+                .into();
+            }
+            _ => return None,
+        }
+        log.summary = single_line(&log.summary, 1400);
+        log.hint = hint(&log.code);
+        for key in [
+            "state",
+            "generation",
+            "attempt",
+            "maxAttempts",
+            "retryAfterSeconds",
+            "delivery",
+            "method",
+            "route",
+            "status",
+            "stage",
+            "httpStatus",
+            "remoteCode",
+            "remoteApiCode",
+            "command",
+            "sequence",
+            "completeText",
+            "profile",
+            "action",
+            "transport",
+            "messageSequence",
+            "timeout",
+        ] {
+            if let Some(v) = d.get(key).filter(|v| !v.is_null()) {
+                if let Some(v) = v.as_str() {
+                    log.details.insert(key.into(), json!(single_line(v, 256)));
+                } else if v.is_boolean() || v.is_number() {
+                    log.details.insert(key.into(), v.clone());
+                }
+            }
+        }
+        Some(log)
+    }
+
+    pub fn emit(&self) {
+        macro_rules! emit {
+            ($level:ident) => { tracing::$level!(target: "tong_runtime::activity", operation = %self.operation, code = %self.code,
+                category = self.category, account_id = %self.instance_id, uin = self.account, account_name = %self.account_name,
+                request_id = %self.request_id, parent_request_id = %self.parent_request_id, event_id = %self.event_id, direction = self.direction,
+                chat_type = %self.chat_type, chat_id = self.chat_id, chat_name = %self.chat_name,
+                sender_id = self.sender_id, sender_name = %self.sender_name,
+                duration_ms = self.duration_ms, repeat_count = self.repeat_count,
+                details = %serde_json::Value::Object(self.details.clone()), content = self.content.as_deref().unwrap_or(""), message = %self.summary) };
+        }
+        match self.level {
+            "ERROR" => emit!(error),
+            "WARN" => emit!(warn),
+            "DEBUG" => emit!(debug),
+            _ => emit!(info),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LogGate {
+    entries: BTreeMap<String, GateEntry>,
+}
+struct GateEntry {
+    fingerprint: String,
+    at: u64,
+    suppressed: u64,
+}
+impl LogGate {
+    /// Keep business events intact. Only their human-facing projection is coalesced.
+    pub fn admit(&mut self, record: &mut LogRecord, at: u64) -> bool {
+        if record.operation == "onebot" && record.details.contains_key("action") {
+            return true;
+        }
+        if !matches!(
+            record.operation.as_str(),
+            "account" | "login" | "sign-http" | "onebot"
+        ) {
+            return true;
+        }
+        let key = format!(
+            "{}:{}:{}:{}",
+            record.instance_id,
+            record.operation,
+            record.details.get("transport").unwrap_or(&Value::Null),
+            record.details.get("route").unwrap_or(&Value::Null)
+        );
+        let fingerprint = format!("{}:{}:{}", record.level, record.code, record.summary);
+        if let Some(previous) = self.entries.get_mut(&key) {
+            if previous.fingerprint == fingerprint {
+                previous.suppressed += 1;
+                if !matches!(record.level, "WARN" | "ERROR")
+                    || at.saturating_sub(previous.at) < 30_000
+                {
+                    return false;
+                }
+                record.repeat_count = previous.suppressed;
+                record
+                    .summary
+                    .push_str(&format!("（期间另有 {} 次相同记录）", previous.suppressed));
+            } else if previous.suppressed > 0 {
+                record.repeat_count = previous.suppressed;
+                record
+                    .summary
+                    .push_str(&format!("（此前合并 {} 次重复记录）", previous.suppressed));
+            }
+        }
+        if self.entries.len() >= 256 && !self.entries.contains_key(&key) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            GateEntry {
+                fingerprint,
+                at,
+                suppressed: 0,
+            },
+        );
+        true
+    }
+}

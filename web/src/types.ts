@@ -13,11 +13,15 @@ export interface QqLog {
   eventId?: string; streamId?: string;
   time: string; instanceId: string; account: number; direction: string; kind: string;
   chatType: string; chatId: number; chatName: string; senderId: number; senderName: string;
-  summary: string; code?: string | null;
+  summary: string; content?: string | null; code?: string | null;
+  level?: 'TRACE' | 'DEBUG' | 'INFO' | 'WARN' | 'ERROR'; category?: string; operation?: string;
+  accountName?: string; requestId?: string; parentRequestId?: string; durationMs?: number | null; hint?: string | null;
+  repeatCount?: number; details?: Record<string, unknown>;
 }
 export interface DiagnosticEvent {
   streamId?: string;
   sequence: number; time: string; kind: string; instanceId: string | null; data: unknown;
+  log?: QqLog | null;
 }
 export interface ActionDescriptor {
   category?: string; readOnly?: boolean; stream?: boolean; invariants?: string[];

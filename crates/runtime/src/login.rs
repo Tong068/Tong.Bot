@@ -165,7 +165,7 @@ async fn perform_on(
         // Same cold signer, new independently generated login ECDH and TCP connection.
         check(expected_uin == "0" || uin.to_string()==expected_uin,"LOGIN_ACCOUNT_MISMATCH")?;
         if let Some(existing)=store.read("session-state.json")?{check(Session::parse(&existing)?.uin==uin.to_string(),"SESSION_BINDING_MISMATCH")?;}
-        *qr.lock().await=None;login_state(&status,&events,"authenticating","A1_STARTED").await;conn.close().await;keys=key_source()?;oicq_seq=0;
+        events.set_log_uin(&uin.to_string());*qr.lock().await=None;login_state(&status,&events,"authenticating","A1_STARTED").await;conn.close().await;keys=key_source()?;oicq_seq=0;
         conn=prepare::timed(profile,"a1_tcp_connect",async {Connection::connect(address,2,None,cancel).await.map_err(|e|Error{code:e.code})}).await?;signer.connected(&conn).await?;started=core::clock_micros()?/1_000_000;alive(profile,uin,&conn,&device.device_id,started,&mut mode,cancel).await?;
         let body=login::a1_profile(profile,uin,profile.sub_app_id(),&guid,&device.device_name,&tickets)?;
         let reply=exchange(profile,&conn,&mut signer,&keys,&device.device_id,started,family,uin,0x810,&mut oicq_seq,&mut mode,"a1",&body,cancel).await?;
@@ -443,7 +443,6 @@ async fn login_state(
     status.state = state.into();
     status.code = code.into();
     events.publish("account", serde_json::json!(*status));
-    tracing::info!(operation = "login", state, code);
 }
 
 #[allow(clippy::too_many_arguments)]

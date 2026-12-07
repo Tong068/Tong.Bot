@@ -14,32 +14,20 @@ fn timestamp(at: u64) -> String {
 
 // Used by BOTH the snapshot and live stream: same identity and privacy policy.
 fn qq_log(event: &RuntimeEvent, stream_id: &str) -> Value {
-    let data = &event.data;
-    let time = data["timeSeconds"]
-        .as_str()
-        .and_then(|v| v.parse::<u64>().ok())
-        .and_then(|v| v.checked_mul(1000))
-        .unwrap_or(event.at);
-    json!({
-        "eventId": event.id, "streamId": stream_id,
-        "time": timestamp(time), "instanceId": data["accountId"].as_str().unwrap_or(""),
-        "account": 0, "direction": "in", "kind": "message",
-        "chatType": data["kind"].as_str().unwrap_or("message"),
-        "chatId": data["groupUin"].as_str().or_else(|| data["recipientUin"].as_str()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
-        "chatName": data["groupName"].as_str().unwrap_or(""),
-        "senderId": data["senderUin"].as_str().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
-        "senderName": data["senderName"].as_str().unwrap_or(""),
-        "summary": data["logLine"].as_str().or_else(|| data["text"].as_str()).unwrap_or("消息事件")
-    })
+    log_value(event.log.as_ref().expect("log event"), stream_id)
+}
+fn log_value(log: &tong_runtime::logging::LogRecord, stream_id: &str) -> Value {
+    let mut value = json!(log);
+    value["streamId"] = json!(stream_id);
+    value
 }
 
 pub(super) async fn logs(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!(
         app.events
-            .recent()
+            .recent_logs()
             .iter()
-            .filter(|e| e.kind == "message")
-            .map(|e| qq_log(e, app.events.stream_id()))
+            .map(|log| log_value(log, app.events.stream_id()))
             .collect::<Vec<_>>()
     ))
 }
@@ -47,7 +35,8 @@ pub(super) async fn logs(State(app): State<Arc<App>>) -> Json<Value> {
 pub(super) async fn stream_status() -> Json<Value> {
     Json(
         json!({"persistence": false, "replay": "none", "bufferCapacity": CAPACITY,
-        "retention": "latest messages within 128 retained protocol events; memory only"}),
+        "logCapacity": tong_runtime::logging::LOG_CAPACITY,
+        "retention": "latest 2000 activity logs; memory only"}),
     )
 }
 
@@ -159,10 +148,11 @@ pub(super) async fn events(
                 Ok(item) => {
                     delivered = item.sequence;
                     let event = item.event;
-                    let is_log = event.kind == "message";
+                    let is_log = event.kind == "message" && event.log.is_some();
                     let data = if is_log { qq_log(&event, &stream_id) } else { event.data.clone() };
                     let frame = json!({"streamId":stream_id,"sequence":item.sequence,"time":timestamp(event.at),
-                        "kind":if is_log {"qq_log"} else {&event.kind},"instanceId":event.data["accountId"].as_str(),"data":data});
+                        "kind":if is_log {"qq_log"} else {&event.kind},"instanceId":event.data["accountId"].as_str(),"data":data,
+                        "log":event.log.as_ref().map(|log| log_value(log, &stream_id))});
                     yield Ok(Event::default().id(format!("{stream_id}:{}", item.sequence)).data(frame.to_string()));
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {

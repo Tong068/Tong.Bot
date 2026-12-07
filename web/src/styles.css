@@ -265,7 +265,30 @@
   .log-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 8px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px 8px 0 0; }
   .log-controls .count { margin-inline-start: auto; }
   .log-viewport { block-size: calc(100dvh - 264px); min-block-size: 300px; overflow: auto; background: var(--surface); border: 1px solid var(--line); border-block-start: 0; border-radius: 0 0 8px 8px; overflow-anchor: none; scrollbar-gutter: stable; }
-  .log-row { display: grid; grid-template-columns: 68px 42px 70px 94px minmax(70px,110px) minmax(0,1fr) auto; gap: 8px; align-items: start; padding: 7px 10px; border-block-end: 1px solid var(--line); }
+  .log-row { display: grid; grid-template-columns: 68px 42px 90px 110px minmax(70px,110px) minmax(0,1fr) auto; gap: 8px; align-items: start; padding: 9px 10px; border-block-end: 1px solid var(--line); }
+  .log-presets { border: 0; padding: 0; min-inline-size: 0; margin-block: 16px; }
+  .log-presets legend, .log-presets input { position: absolute; inline-size: 1px; block-size: 1px; min-block-size: 0; margin: -1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .log-preset-options { display: inline-grid; grid-template-columns: 1.15fr 1.15fr .85fr; gap: 3px; max-inline-size: 100%; padding: 4px; border-radius: 10px; background: var(--surface-alt); box-shadow: inset 0 0 0 1px var(--line); }
+  .log-presets label { position: relative; margin: 0; cursor: pointer; }
+  .log-presets label > span { display: flex; align-items: center; justify-content: center; min-block-size: 34px; padding-inline: 18px; border-radius: 7px; font-size: .8125rem; font-weight: 550; white-space: nowrap; color: var(--text-muted); }
+  .log-presets input:checked + span { color: var(--primary); background: var(--surface); box-shadow: 0 1px 3px rgb(0 0 0 / .08), 0 0 0 1px var(--line); }
+  .log-presets input:focus-visible + span { outline: 2px solid var(--ring); outline-offset: 2px; }
+  @media (hover: hover) and (pointer: fine) { .log-presets label:hover > span { color: var(--ink); } .log-presets input:checked + span { color: var(--primary); } }
+  @media (pointer: coarse) { .log-presets label > span { min-block-size: 48px; } }
+  .log-filters { display: flex; flex-wrap: wrap; align-items: end; }
+  .log-filters input, .log-filters select { font-size: max(1rem, 1em); min-block-size: 48px; }
+  .log-account-number { display: block; font-variant-numeric: tabular-nums; }
+  .log-code { display: inline-block; margin-inline-start: 8px; color: var(--text-muted); font-size: .6875rem; }
+  .log-content button.log-request { display: inline; min-block-size: 0; margin-inline-start: 8px; padding: 2px 0; font-size: .6875rem; font-weight: 400; color: var(--text-muted); border: 0; border-radius: 2px; background: transparent; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+  .log-content button.log-request:hover { color: var(--primary); text-decoration-color: currentColor; }
+  .log-controls > button { border-color: transparent; background: transparent; }
+  .log-controls > button[aria-pressed='true'] { color: var(--primary); background: var(--surface-alt); }
+  .log-row-actions button { border-color: transparent; background: transparent; }
+  .log-row-actions button:hover { background: var(--surface); border-color: var(--line); }
+  .log-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin-block: 16px; }
+  .log-details dt { color: var(--text-muted); }
+  .log-details dd { margin: 0; overflow-wrap: anywhere; }
+  .log-protocol-content { overflow-wrap: anywhere; padding: 8px; background: var(--surface-alt); border-radius: 6px; }
   .log-row:nth-child(even) { background: var(--surface-alt); }
   .log-meta, .log-content { display: contents; }
   .log-meta > * { font-size: .75rem; color: var(--text-muted); overflow-wrap: anywhere; }

@@ -108,7 +108,7 @@ async fn first_connection_is_live_only_and_first_real_event_is_not_consumed() {
     assert!(raw.contains(&format!("id: {}:2", fixture.app.events.stream_id())));
     let snapshot = logs(State(fixture.app.clone())).await.0;
     assert_eq!(snapshot[0], event["data"]);
-    assert_eq!(snapshot[0]["summary"], "消息事件");
+    assert_eq!(snapshot[0]["summary"], "收到消息（正文未记录）");
     assert!(snapshot[0]["eventId"].is_string());
 }
 
@@ -335,12 +335,41 @@ async fn browser_reauthentication_and_snapshot_reads_do_not_manufacture_reconnec
 #[tokio::test]
 async fn log_snapshot_is_bounded_and_does_not_claim_to_recover_all_events() {
     let fixture = Fixture::new().await;
-    for _ in 0..130 {
+    for _ in 0..2010 {
         fixture.app.events.publish("message", json!({"text":null}));
     }
     fixture.app.events.publish("account", json!({}));
     let snapshot = logs(State(fixture.app.clone())).await.0;
-    assert_eq!(snapshot.as_array().unwrap().len(), 127);
+    assert_eq!(
+        snapshot.as_array().unwrap().len(),
+        tong_runtime::logging::LOG_CAPACITY
+    );
     assert_eq!(stream_status().await.0["replay"], "none");
     assert_eq!(stream_status().await.0["persistence"], false);
+}
+
+#[tokio::test]
+async fn account_and_outgoing_logs_share_snapshot_identity_without_changing_event_kind() {
+    let fixture = Fixture::new().await;
+    let account = fixture.app.events.scoped("one");
+    account.set_log_identity("123456", "测试账号");
+    let mut stream = fixture.stream(0, None).await;
+    next(&mut stream).await;
+    account.publish(
+        "account",
+        json!({"state":"reconnecting","code":"CONNECTION_CLOSED"}),
+    );
+    let event = next(&mut stream).await.1;
+    assert_eq!(event["kind"], "account");
+    assert_eq!(event["log"]["level"], "WARN");
+    assert_eq!(event["log"]["account"], 123456);
+    assert_eq!(logs(State(fixture.app.clone())).await.0[0], event["log"]);
+    account.publish(
+        "message-send",
+        json!({"delivery":"unknown","requestId":"request","code":"REQUEST_TIMEOUT","text":null}),
+    );
+    let event = next(&mut stream).await.1;
+    assert_eq!(event["kind"], "message-send");
+    assert_eq!(event["log"]["direction"], "out");
+    assert_eq!(logs(State(fixture.app.clone())).await.0[1], event["log"]);
 }

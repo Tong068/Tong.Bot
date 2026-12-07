@@ -99,6 +99,7 @@ impl Account {
         cancel: &CancellationToken,
     ) -> Result<()> {
         *self.expected_uin.write().unwrap() = Some(session.uin.clone());
+        self.events.set_log_uin(&session.uin);
         self.state("restoring", "SAVED_TICKETS_CONNECTING").await;
         let generation = self.status.lock().await.generation + 1;
         let (signer, connection) = crate::login::restore(
@@ -139,7 +140,7 @@ impl Account {
         }
         self.state("restoring", "SAVED_TICKETS_EASY_LOGIN_FALLBACK")
             .await;
-        tracing::info!(
+        tracing::debug!(
             operation = "login-timing",
             profile = self.profile.id(),
             phase = "saved_ticket_fallback",

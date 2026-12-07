@@ -16,6 +16,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Delivery {
@@ -221,12 +222,12 @@ impl Connection {
                 };
                 let _ = p.reply.send(Err(RequestError { code, delivery }));
             }
-            tracing::info!(
+            tracing::debug!(
                 operation = "connection-close",
                 code,
                 generation = task_inner.generation
             );
-        });
+        }.in_current_span());
         Ok(Self {
             identity: uuid::Uuid::new_v4(),
             inner,

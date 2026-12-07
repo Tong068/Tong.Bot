@@ -401,6 +401,7 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
     };
     let mut tasks = vec![];
     if let Some(listener) = http_listener {
+        adapter_log(&ep, "http_api", "listening", "ONEBOT_HTTP_LISTENING");
         let router = Router::new()
             .route("/", post(http_root))
             .route("/{action}", get(http_get).post(http_action))
@@ -417,6 +418,7 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
         }));
     }
     if let Some(listener) = ws_listener {
+        adapter_log(&ep, "forward_ws", "listening", "ONEBOT_WS_LISTENING");
         let router = Router::new()
             .route("/", get(upgrade))
             .route("/ws", get(upgrade))
@@ -573,6 +575,7 @@ where
         .onebot_events(&ep.record.uin);
     let self_id = ep.record.uin.parse::<u64>().unwrap();
     ep.stats.clients.fetch_add(1, Ordering::Relaxed);
+    adapter_log(&ep, "websocket", "connected", "ONEBOT_WS_CONNECTED");
     let drive = async {
         let send = |value: Value| M::json(&value);
         let time = || core::clock_micros().unwrap_or(0) / 1_000_000;
@@ -629,6 +632,11 @@ where
     };
     tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
     ep.stats.clients.fetch_sub(1, Ordering::Relaxed);
+    adapter_log(&ep, "websocket", "disconnected", "ONEBOT_WS_DISCONNECTED");
+}
+fn adapter_log(ep: &Endpoint, transport: &str, state: &str, code: &str) {
+    ep.app.events.scoped(&ep.record.id.to_string()).publish("onebot",
+        json!({"uin":ep.record.uin,"accountName":ep.record.label,"transport":transport,"state":state,"code":code}));
 }
 async fn reverse(ep: Endpoint) {
     let drive = async {
@@ -658,10 +666,20 @@ async fn reverse(ep: Endpoint) {
             {
                 Ok(Ok((socket, _))) => {
                     ep.stats.reverse.store(true, Ordering::Relaxed);
+                    *ep.stats.last_error.lock().unwrap() = None;
+                    adapter_log(&ep, "reverse_ws", "connected", "ONEBOT_REVERSE_CONNECTED");
                     session(ep.clone(), socket).await;
                     ep.stats.reverse.store(false, Ordering::Relaxed);
                 }
-                _ => *ep.stats.last_error.lock().unwrap() = Some("REVERSE_WS_CONNECT_FAILED"),
+                _ => {
+                    *ep.stats.last_error.lock().unwrap() = Some("REVERSE_WS_CONNECT_FAILED");
+                    adapter_log(
+                        &ep,
+                        "reverse_ws",
+                        "disconnected",
+                        "REVERSE_WS_CONNECT_FAILED",
+                    );
+                }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -724,6 +742,7 @@ async fn report(ep: Endpoint) {
                 Ok(v) => v,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_EVENT_GAP");
+                    adapter_log(&ep, "http_post", "disconnected", "HTTP_POST_EVENT_GAP");
                     continue;
                 }
                 Err(_) => break,
@@ -754,9 +773,13 @@ async fn report(ep: Endpoint) {
                 }
             }
             let ok = req.send().await.is_ok_and(|r| r.status().is_success());
-            ep.stats.post.store(ok, Ordering::Relaxed);
+            let was_ok = ep.stats.post.swap(ok, Ordering::Relaxed);
             if !ok {
-                *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_FAILED")
+                *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_FAILED");
+                adapter_log(&ep, "http_post", "disconnected", "HTTP_POST_FAILED");
+            } else if !was_ok {
+                *ep.stats.last_error.lock().unwrap() = None;
+                adapter_log(&ep, "http_post", "connected", "HTTP_POST_RECOVERED");
             }
         }
     };

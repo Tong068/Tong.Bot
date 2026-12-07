@@ -70,7 +70,7 @@ pub(crate) async fn restore(
     .await;
     match result {
         Ok((started, family)) => {
-            tracing::info!(
+            tracing::debug!(
                 operation = "login-timing",
                 profile = profile.id(),
                 phase = "saved_restore_prepare",

@@ -1,5 +1,19 @@
 use std::sync::{Mutex, OnceLock};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+mod record;
+#[cfg(test)]
+mod tests;
+mod text;
+pub(crate) use record::LogGate;
+pub use record::{LogRecord, single_line};
+pub const LOG_CAPACITY: usize = 2000;
+tokio::task_local! { pub static REQUEST_ID: String; }
+tokio::task_local! { pub static PARENT_REQUEST_ID: String; }
+pub fn request_id() -> String {
+    REQUEST_ID
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+}
 static RELOAD: OnceLock<
     tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>,
 > = OnceLock::new();
@@ -56,17 +70,37 @@ pub fn init() -> Result<tracing_appender::non_blocking::WorkerGuard, Box<dyn std
         .lossy(true)
         .finish(std::io::stdout());
     let _ = DROPPED.set(writer.error_counter());
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .json()
-                .with_writer(writer)
-                .with_current_span(false)
-                .with_span_list(false)
-                .with_target(true),
-        )
-        .try_init()?;
+    use std::io::IsTerminal;
+    let terminal = std::io::stdout().is_terminal();
+    let format = std::env::var("TONG_LOG_FORMAT").unwrap_or_else(|_| "auto".into());
+    let json = match format.as_str() {
+        "auto" => !terminal,
+        "json" => true,
+        "text" => false,
+        _ => return Err("TONG_LOG_FORMAT must be auto, text or json".into()),
+    };
+    let subscriber = tracing_subscriber::registry().with(filter);
+    if json {
+        subscriber
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(writer)
+                    .with_current_span(true)
+                    .with_span_list(true)
+                    .with_target(true),
+            )
+            .try_init()?;
+    } else {
+        subscriber
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .event_format(text::Readable)
+                    .with_ansi(terminal && std::env::var_os("NO_COLOR").is_none())
+                    .with_writer(writer),
+            )
+            .try_init()?;
+    }
     let _ = RELOAD.set(handle);
     Ok(guard)
 }

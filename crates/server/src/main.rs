@@ -34,7 +34,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn serve(args: Args) -> tong_runtime::core::Result<std::process::ExitCode> {
-    use tong_runtime::core::{self, Error};
+    use tong_runtime::core::Error;
 
     let data = std::path::absolute(&args.data_dir).map_err(|_| Error {
         code: "PRIVATE_PATH_REQUIRED",
@@ -71,7 +71,7 @@ async fn serve(args: Args) -> tong_runtime::core::Result<std::process::ExitCode>
     let address = listener.local_addr().map_err(|_| Error {
         code: "LISTEN_FAILED",
     })?;
-    tracing::info!(operation="startup",code="TONG_BOT_READY",version=env!("CARGO_PKG_VERSION"),role="tong-bot",backend="native-rust",host=%address,signing_service="external-api-only",default_qq_profile=core::PROFILE,qq_profiles=?[core::profile::Profile::Linux.id(),core::profile::Profile::Mac.id()],host_os=std::env::consts::OS,host_arch=std::env::consts::ARCH);
+    app.log_started(address);
     let close = app.clone();
     let stop = app.stop.clone();
     axum::serve(listener, router(app))

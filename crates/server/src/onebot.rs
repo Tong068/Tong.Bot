@@ -1480,6 +1480,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
     async_stream::stream! {
         use base64::Engine;
         let started = Instant::now();
+        let request_id = tong_runtime::logging::request_id();
         let name = request["action"].as_str().unwrap_or("");
         let empty = json!({});
         let params = request.get("params").unwrap_or(&empty);
@@ -1528,7 +1529,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
                     }
                 }
             } else {
-                progress::run(Duration::from_secs(ACTION_TIMEOUT_SECONDS),execute(&app, &record, handler, doc, params)).await.map(ok).unwrap_or_else(|failure|failure)
+                progress::run(Duration::from_secs(ACTION_TIMEOUT_SECONDS),tong_runtime::logging::REQUEST_ID.scope(request_id.clone(), execute(&app, &record, handler, doc, params))).await.map(ok).unwrap_or_else(|failure|failure)
             }
         } else {
             failed(1404, "UNKNOWN_ACTION")
@@ -1567,6 +1568,11 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
         let activity = json!({"kind":"action","uin":record.uin,"action":canonical,"params":public_params,
             "response":public_result,"ms":started.elapsed().as_millis()});
         app.events.scoped(&record.id.to_string()).publish_activity(&record.uin, activity);
+        app.events.scoped(&record.id.to_string()).publish("onebot", json!({"uin":record.uin,"accountName":record.label,
+            "action":canonical,"requestId":request_id,"durationMs":started.elapsed().as_millis() as u64,
+            "readOnly":doc.is_some_and(|d| d["readOnly"] == true),
+            "outcome":if result["status"] == "failed" {"failed"} else {"ok"},
+            "code":if result["status"] == "failed" {result["message"].as_str().unwrap_or("ONEBOT_FAILED")} else {"ONEBOT_OK"}}));
         yield decorate(result);
     }.boxed()
 }

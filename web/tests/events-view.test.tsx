@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { Events, Logs, type LiveData } from '../src/LogViewer';
@@ -66,11 +66,11 @@ describe('localized logs and listener availability', () => {
     const { rerender } = render(<Logs live={view([])} instances={[]} />);
     await user.click(screen.getByRole('checkbox', { name: '自动滚动' }));
     rerender(<Logs live={{ ...view([]), logs: [log, { ...log, direction: 'in', kind: 'message' }, { ...log, direction: 'out', kind: 'message' }] }} instances={[]} />);
-    expect(screen.getByRole('option', { name: '系统' })).toHaveValue('system');
+    expect(within(screen.getByLabelText('方向')).getByRole('option', { name: '系统' })).toHaveValue('system');
     expect(screen.getByRole('option', { name: '接收' })).toHaveValue('in');
     expect(screen.getByRole('option', { name: '发送' })).toHaveValue('out');
     expect(screen.getByRole('option', { name: '生命周期' })).toHaveValue('lifecycle');
-    expect(screen.getByRole('option', { name: '消息' })).toHaveValue('message');
+    expect(within(screen.getByLabelText('类型')).getByRole('option', { name: '消息' })).toHaveValue('message');
     await user.selectOptions(screen.getByLabelText('方向'), 'in');
     await user.selectOptions(screen.getByLabelText('类型'), 'message');
     expect(screen.getByText('1 / 3 条')).toBeInTheDocument();

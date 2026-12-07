@@ -2,6 +2,7 @@
 use super::*;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
+use tracing::Instrument;
 
 pub(in crate::remote) struct LogicalRequest {
     pub(in crate::remote) path: String,
@@ -20,47 +21,60 @@ impl LogicalRequest {
             ready: Notify::new(),
         });
         let pending = request.clone();
-        tokio::spawn(async move {
-            // Three transmissions, one logical request. Never retry a definite rejection.
-            let result = tokio::time::timeout(Duration::from_secs(45), async {
-                let mut uncertain = false;
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
-                    }
-                    let result = send(
-                        &endpoint,
-                        reqwest::Method::POST,
-                        &pending.path,
-                        Some((&pending.key, &pending.body)),
-                        attempt + 1,
-                    )
-                    .await;
-                    if result
-                        .as_ref()
-                        .is_err_and(|e| e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN")
-                    {
-                        uncertain = true;
-                        continue;
-                    }
-                    // Admission/rate errors on a reconciliation attempt do not settle the
-                    // earlier execution. Only an immutable successful receipt can advance it.
-                    if uncertain && result.is_err() {
-                        continue;
-                    }
-                    return result;
-                }
-                Err(Error {
-                    code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
-                })
-            })
-            .await
-            .unwrap_or(Err(Error {
-                code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
-            }));
-            *pending.result.lock().await = Some(result);
-            pending.ready.notify_waiters();
-        });
+        let correlation = crate::logging::REQUEST_ID
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        let parent = crate::logging::PARENT_REQUEST_ID
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        tokio::spawn(
+            crate::logging::REQUEST_ID
+                .scope(
+                    correlation,
+                    crate::logging::PARENT_REQUEST_ID.scope(parent, async move {
+                        // Three transmissions, one logical request. Never retry a definite rejection.
+                        let result = tokio::time::timeout(Duration::from_secs(45), async {
+                            let mut uncertain = false;
+                            for attempt in 0..3 {
+                                if attempt > 0 {
+                                    tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                                }
+                                let result = send(
+                                    &endpoint,
+                                    reqwest::Method::POST,
+                                    &pending.path,
+                                    Some((&pending.key, &pending.body)),
+                                    attempt + 1,
+                                )
+                                .await;
+                                if result
+                                    .as_ref()
+                                    .is_err_and(|e| e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN")
+                                {
+                                    uncertain = true;
+                                    continue;
+                                }
+                                // Admission/rate errors on a reconciliation attempt do not settle the
+                                // earlier execution. Only an immutable successful receipt can advance it.
+                                if uncertain && result.is_err() {
+                                    continue;
+                                }
+                                return result;
+                            }
+                            Err(Error {
+                                code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
+                            })
+                        })
+                        .await
+                        .unwrap_or(Err(Error {
+                            code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
+                        }));
+                        *pending.result.lock().await = Some(result);
+                        pending.ready.notify_waiters();
+                    }),
+                )
+                .in_current_span(),
+        );
         request
     }
     pub async fn receipt(&self) -> Result<Value> {
@@ -132,15 +146,23 @@ pub(in crate::remote) async fn send(
     let failed = |stage, status, code, timeout| {
         // Only fixed categories: reqwest errors can contain URLs, and response
         // bodies can contain credentials, signatures or untrusted remote text.
-        tracing::warn!(
-            operation = "sign-http",
-            route = route(path),
-            attempt,
-            stage,
-            http_status = status,
-            timeout,
-            code,
-        );
+        if let Some(events) = &endpoint.events {
+            events.publish(
+                "sign-http",
+                json!({"route":route(path), "attempt":attempt, "stage":stage,
+                "httpStatus":status,"timeout":timeout,"code":code}),
+            );
+        } else {
+            tracing::warn!(
+                operation = "sign-http",
+                route = route(path),
+                attempt,
+                stage,
+                http_status = status,
+                timeout,
+                code,
+            );
+        }
         Error { code }
     };
     let response = request.send().await.map_err(|error| {
@@ -258,16 +280,21 @@ pub(in crate::remote) async fn send(
         | "JSON_INVALID") => known,
         _ => "UNRECOGNIZED_REMOTE_ERROR",
     };
-    tracing::warn!(
-        operation = "sign-http",
-        route = route(path),
-        attempt,
-        stage = "remote-rejection",
-        http_status = status.as_u16(),
-        remote_api_code = value["code"].as_i64(),
-        remote_code,
-        code,
-    );
+    if let Some(events) = &endpoint.events {
+        events.publish("sign-http", json!({"route":route(path), "attempt":attempt,"stage":"remote-rejection",
+            "httpStatus":status.as_u16(),"remoteApiCode":value["code"].as_i64(),"remoteCode":remote_code,"code":code}));
+    } else {
+        tracing::warn!(
+            operation = "sign-http",
+            route = route(path),
+            attempt,
+            stage = "remote-rejection",
+            http_status = status.as_u16(),
+            remote_api_code = value["code"].as_i64(),
+            remote_code,
+            code,
+        );
+    }
     Err(Error { code })
 }
 

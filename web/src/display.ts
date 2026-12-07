@@ -12,6 +12,9 @@ const directionNames: Record<string, string> = { system: '系统', in: '接收',
 const kindNames: Record<string, string> = { lifecycle: '生命周期', message: '消息' };
 export function logDirectionName(value: string) { return directionNames[value] ?? value; }
 export function logKindName(value: string) { return kindNames[value] ?? value; }
+const categories: Record<string, string> = { system: '系统', account: '账号', login: '登录', message: '消息', signing: '签名', onebot: 'OneBot', http: 'HTTP', protocol: '协议' };
+export function logCategoryName(value: string) { return categories[value] ?? logKindName(value); }
+export function logLevelName(value: string) { return ({ TRACE: '追踪', DEBUG: '调试', INFO: '信息', WARN: '警告', ERROR: '错误' } as Record<string, string>)[value] ?? value; }
 
 const clockFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 export function timeLabel(time: string | number) {

@@ -9,6 +9,49 @@ use tokio::io::AsyncWriteExt;
 const OWNER: &str = "12345678";
 const SENDER: u32 = 3457153885;
 
+#[tokio::test]
+async fn image_log_reaches_web_and_terminal_projection_and_respects_content_switch() {
+    for enabled in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let events = Events::new().scoped("image-account");
+        let account = Account::new(temp.path().join(".private"), events.clone(), enabled);
+        let mut message = private_message(1, Some("图片发送人"));
+        message.text.clear();
+        message.segments = vec![core::message::Segment::Image {
+            file: "private-resource".into(),
+        }];
+        account
+            .publish_received(
+                OWNER,
+                1,
+                message,
+                Ok(Some(json!({"post_type":"message","message_id":1}))),
+                &mut VecDeque::new(),
+            )
+            .await;
+        let log = events.recent_logs().pop().unwrap();
+        assert_eq!(log.account, OWNER.parse::<u64>().unwrap());
+        assert_eq!(log.chat_id, SENDER as u64);
+        assert_eq!(log.sender_name, "图片发送人");
+        if enabled {
+            assert_eq!(log.summary, "[图片]");
+            assert_eq!(log.content.as_deref(), Some("{image}"));
+        } else {
+            assert_eq!(log.summary, "收到消息（正文未记录）");
+            assert!(log.content.is_none());
+            let raw = &events.recent()[0].data;
+            assert!(raw["logSummary"].is_null());
+            assert!(raw["logContent"].is_null());
+            assert!(raw.get("segments").is_none());
+        }
+        assert!(
+            !serde_json::to_string(&log)
+                .unwrap()
+                .contains("private-resource")
+        );
+    }
+}
+
 async fn mark_online(account: &Account) {
     let mut status = account.status.lock().await;
     status.running = true;

@@ -9,6 +9,8 @@ services:
       - "127.0.0.1:3002:3002"
     environment:
       TONG_BOT_ADMIN_ORIGIN: ${TONG_BOT_ADMIN_ORIGIN:-}
+      TONG_LOG_FORMAT: ${TONG_LOG_FORMAT:-auto}
+      RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - tong-bot-data:/data
     read_only: true

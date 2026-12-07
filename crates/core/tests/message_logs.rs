@@ -48,8 +48,86 @@ fn readable_group_log_uses_packet_names_and_escapes_controls() {
     m.sender_name = None;
     assert_eq!(
         m.log_line(),
-        "[Group: 未知群(123456), Member: 未知成员(12345679)] 部分文字"
+        "[Group: 未知群(123456), Member: 未知成员(12345679)] 部分文字[未解析消息]"
     );
+}
+
+#[test]
+fn attachment_briefs_preserve_order_and_do_not_leak_resource_data() {
+    use message::Segment::*;
+    let mut m = message::decode(&raw("测试群", "看看")).unwrap();
+    m.segments = vec![
+        Text {
+            text: "看看".into(),
+        },
+        Image {
+            file: "private-token-url".into(),
+        },
+        Text {
+            text: "收到".into(),
+        },
+        Face { id: "14".into() },
+        Record {
+            file: "secret".into(),
+        },
+        Video {
+            file: "secret".into(),
+        },
+        File {
+            file: "secret".into(),
+        },
+        Forward {
+            id: "secret".into(),
+            name: None,
+        },
+        Json {
+            data: "secret".into(),
+        },
+        Source {
+            sequence: 1,
+            sender: 1,
+            time: 1,
+            content: None,
+        },
+    ];
+    assert_eq!(
+        m.log_summary(),
+        "看看[图片]收到[表情:14][语音][视频][文件][合并转发][JSON消息][回复]"
+    );
+    assert!(
+        m.log_line()
+            .ends_with("看看{image}收到{face:14}{ptt}{video}{file}{forward}{json}{reply}")
+    );
+    assert!(!m.log_line().contains("secret"));
+    m.text.clear();
+    m.segments = vec![Image {
+        file: "secret".into(),
+    }];
+    assert_eq!(m.log_summary(), "[图片]");
+    assert_eq!(
+        m.log_line(),
+        "[Group: 测试群(123456), Member: 测试成员(12345679)] {image}"
+    );
+}
+
+#[test]
+fn outbound_media_uses_the_same_brief_labels() {
+    use message::OutgoingSegment;
+    for (business, expected) in [
+        (10, "[图片]"),
+        (20, "[图片]"),
+        (11, "[视频]"),
+        (21, "[视频]"),
+        (12, "[语音]"),
+        (22, "[语音]"),
+    ] {
+        let segment = OutgoingSegment::Media {
+            info: vec![],
+            compatibility: vec![],
+            business,
+        };
+        assert_eq!(segment.log_summary(), expected);
+    }
 }
 
 fn private_raw(name: Option<&str>, text: &str) -> Vec<u8> {

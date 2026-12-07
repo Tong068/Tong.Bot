@@ -85,7 +85,7 @@ pub(super) async fn timed<T>(
 ) -> Result<T> {
     let start = tokio::time::Instant::now();
     let result = future.await;
-    tracing::info!(
+    tracing::debug!(
         operation = "login-timing",
         profile = profile.id(),
         phase,

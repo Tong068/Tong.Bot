@@ -443,6 +443,14 @@ impl Manager {
             )
         };
         let a = Account::for_profile(a, record.profile);
+        a.set_log_identity(
+            if record.pending_login {
+                ""
+            } else {
+                &record.uin
+            },
+            &record.label,
+        );
         accounts.insert(id, a.clone());
         Ok(a)
     }

@@ -155,6 +155,9 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
     Ok(app)
 }
 impl App {
+    pub fn log_started(&self, address: std::net::SocketAddr) {
+        self.events.publish("system", json!({"code":"TONG_BOT_READY","summary":format!("Tong.Bot {} 已启动，监听 {}", env!("CARGO_PKG_VERSION"), address)}));
+    }
     /// `route` is the router's matched template; never pass the raw URI here.
     pub fn record_web_request(
         &self,
@@ -205,10 +208,9 @@ impl App {
             let _ = reaper.await;
         }
         self.adapters.close().await;
-        tracing::info!(
-            operation = "shutdown",
-            stage = "draining",
-            code = "SHUTDOWN_STARTED"
+        self.events.publish(
+            "system",
+            json!({"code":"SHUTDOWN_STARTED","summary":"服务正在关闭，等待账号任务结束"}),
         );
         let result = match &self.manager {
             Some(m) => m.close().await,
@@ -349,7 +351,10 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
             } else {
                 20
             }),
-            api_json::CONTEXT.scope((id.clone(), response_limit), next.run(request)),
+            tong_runtime::logging::REQUEST_ID.scope(
+                id.clone(),
+                api_json::CONTEXT.scope((id.clone(), response_limit), next.run(request)),
+            ),
         )
         .await
         {
@@ -408,12 +413,17 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
     let status = response.status().as_u16();
     let duration_ms = started.elapsed().as_millis() as u64;
     app.record_web_request(&id, &method, &route, status, duration_ms, &code);
-    if status >= 400 {
-        tracing::warn!(request_id=%id,method,route,status,duration_ms,code,operation="http-request");
-    } else if method == "GET" {
+    if method == "GET"
+        && matches!(
+            route.as_str(),
+            "/admin/api/session"
+                | "/admin/api/events"
+                | "/admin/api/debug/activity"
+                | "/admin/api/logs"
+                | "/admin/api/streams/status"
+        )
+    {
         tracing::debug!(request_id=%id,method,route,status,duration_ms,code,operation="http-request");
-    } else {
-        tracing::info!(request_id=%id,method,route,status,duration_ms,code,operation="http-request");
     }
     let h = response.headers_mut();
     h.insert("x-request-id", HeaderValue::from_str(&id).unwrap());

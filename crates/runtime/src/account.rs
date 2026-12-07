@@ -259,6 +259,9 @@ pub enum OwnerPush {
     InfoSync(Arc<Vec<u8>>),
 }
 impl Account {
+    pub fn set_log_identity(&self, uin: &str, name: &str) {
+        self.events.set_log_identity(uin, name);
+    }
     pub fn receive_healthy(&self, status: &Status) -> bool {
         status.online
             && self
@@ -373,13 +376,9 @@ impl Account {
         if state != "online-verified" {
             s.online = false;
         }
-        self.events.publish("account", json!(*s));
-        tracing::info!(
-            operation = "account-state",
-            state,
-            code,
-            generation = s.generation
-        );
+        let mut data = json!(*s);
+        data["uin"] = json!(self.expected_uin.read().unwrap().clone());
+        self.events.publish("account", data);
     }
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         self.start_mode(false, false, false).await
@@ -397,6 +396,55 @@ impl Account {
         .await
     }
     pub async fn send_segments(
+        &self,
+        target: core::message::Target,
+        segments: Vec<core::message::OutgoingSegment>,
+        request_id: String,
+    ) -> crate::business::Outcome {
+        let started = Instant::now();
+        let mut data = match &target {
+            core::message::Target::Group { group_uin } => {
+                json!({"chatType":"group","chatId":group_uin})
+            }
+            core::message::Target::Private { uin, .. } => {
+                json!({"chatType":"private","chatId":uin})
+            }
+            core::message::Target::Temporary { uin, .. } => {
+                json!({"chatType":"temporary","chatId":uin})
+            }
+        };
+        data["requestId"] = json!(request_id);
+        data["parentRequestId"] = json!(
+            crate::logging::REQUEST_ID
+                .try_with(Clone::clone)
+                .unwrap_or_default()
+        );
+        data["uin"] = json!(self.expected_uin.read().unwrap().clone());
+        if self.log_messages {
+            let content: String = segments
+                .iter()
+                .map(core::message::OutgoingSegment::log_summary)
+                .take(64)
+                .collect();
+            data["text"] = json!(crate::logging::single_line(&content, 1000));
+        }
+        let result = self.send_segments_inner(target, segments, request_id).await;
+        data["durationMs"] = json!(started.elapsed().as_millis() as u64);
+        match &result {
+            Ok(r) => {
+                data["delivery"] = json!(r.delivery);
+                data["code"] = json!(r.reason);
+                data["messageSequence"] = json!(r.message_sequence);
+            }
+            Err(e) => {
+                data["delivery"] = json!(e.delivery);
+                data["code"] = json!(e.code);
+            }
+        }
+        self.events.publish("message-send", data);
+        result
+    }
+    async fn send_segments_inner(
         &self,
         target: core::message::Target,
         segments: Vec<core::message::OutgoingSegment>,
@@ -421,6 +469,9 @@ impl Account {
         })?;
         sender
             .try_send(crate::business::Job {
+                parent_request_id: crate::logging::REQUEST_ID
+                    .try_with(Clone::clone)
+                    .unwrap_or_default(),
                 target,
                 segments,
                 request_id,
@@ -480,6 +531,7 @@ impl Account {
         let (reply, response) = tokio::sync::oneshot::channel();
         sender
             .try_send(crate::business::RawJob {
+                request_id: crate::logging::request_id(),
                 command,
                 body,
                 cancel,
@@ -623,83 +675,90 @@ impl Account {
             this.events.publish("account", json!(*status));
         }
         *self.storage_owner.lock().unwrap() = Some(store.clone());
-        *task = Some(tokio::spawn(async move {
-            let result = async {
-                let (session, signer, connection) = match session.filter(|_| !renew) {
-                    Some(s) if !confirm_device => {
-                        return this.run_saved(s, &store, &cancel).await;
-                    }
-                    Some(s) => {
-                        let generation = this.status.lock().await.generation + 1;
-                        let (session, signer, connection) = if confirm_device {
-                            crate::login::resume_device(
+        use tracing::Instrument;
+        let span = tracing::info_span!("account", account_id = self.events.account_id(), uin = %self.expected_uin.read().unwrap().as_deref().unwrap_or(""), profile = self.profile.id());
+        *task = Some(tokio::spawn(
+            async move {
+                let result = async {
+                    let (session, signer, connection) = match session.filter(|_| !renew) {
+                        Some(s) if !confirm_device => {
+                            return this.run_saved(s, &store, &cancel).await;
+                        }
+                        Some(s) => {
+                            let generation = this.status.lock().await.generation + 1;
+                            let (session, signer, connection) = if confirm_device {
+                                crate::login::resume_device(
+                                    &store,
+                                    this.endpoint.as_ref().unwrap(),
+                                    s,
+                                    &cancel,
+                                    crate::login::DeviceUi {
+                                        qr: this.qr.clone(),
+                                        events: this.events.clone(),
+                                        status: this.status.clone(),
+                                    },
+                                    generation,
+                                )
+                                .await?
+                            } else {
+                                crate::login::resume(
+                                    &store,
+                                    this.endpoint.as_ref().unwrap(),
+                                    s,
+                                    &cancel,
+                                    generation,
+                                    &this.address,
+                                )
+                                .await?
+                            };
+                            (session, signer, Some(connection))
+                        }
+                        None => {
+                            this.state("fetching-qr", "QR_FETCH_STARTED").await;
+                            let expected_uin = this
+                                .expected_uin
+                                .read()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| "0".into());
+                            let (session, signer) = crate::login::perform(
                                 &store,
                                 this.endpoint.as_ref().unwrap(),
-                                s,
+                                &expected_uin,
                                 &cancel,
-                                crate::login::DeviceUi {
-                                    qr: this.qr.clone(),
-                                    events: this.events.clone(),
-                                    status: this.status.clone(),
-                                },
-                                generation,
+                                this.qr.clone(),
+                                this.events.clone(),
+                                this.status.clone(),
                             )
-                            .await?
-                        } else {
-                            crate::login::resume(
-                                &store,
-                                this.endpoint.as_ref().unwrap(),
-                                s,
-                                &cancel,
-                                generation,
-                                &this.address,
-                            )
-                            .await?
-                        };
-                        (session, signer, Some(connection))
-                    }
-                    None => {
-                        this.state("fetching-qr", "QR_FETCH_STARTED").await;
-                        let expected_uin = this
-                            .expected_uin
-                            .read()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| "0".into());
-                        let (session, signer) = crate::login::perform(
-                            &store,
-                            this.endpoint.as_ref().unwrap(),
-                            &expected_uin,
-                            &cancel,
-                            this.qr.clone(),
-                            this.events.clone(),
-                            this.status.clone(),
-                        )
-                        .await?;
-                        (session, signer, None)
-                    }
-                };
-                *this.expected_uin.write().unwrap() = Some(session.uin.clone());
-                this.run(session, &store, &cancel, signer, connection).await
+                            .await?;
+                            (session, signer, None)
+                        }
+                    };
+                    *this.expected_uin.write().unwrap() = Some(session.uin.clone());
+                    this.events.set_log_uin(&session.uin);
+                    tracing::Span::current().record("uin", &session.uin);
+                    this.run(session, &store, &cancel, signer, connection).await
+                }
+                .await;
+                {
+                    *this.sender.lock().await = None;
+                    let mut s = this.status.lock().await;
+                    s.running = false;
+                    s.online = false;
+                    s.token_ready = false;
+                    s.registered = false;
+                }
+                this.state(
+                    "stopped",
+                    result.as_ref().err().map_or("ACCOUNT_STOPPED", |e| e.code),
+                )
+                .await;
+                this.storage_owner.lock().unwrap().take();
+                drop(store);
+                tracing::debug!(operation = "owner-release", code = "OWNER_RELEASED");
             }
-            .await;
-            {
-                *this.sender.lock().await = None;
-                let mut s = this.status.lock().await;
-                s.running = false;
-                s.online = false;
-                s.token_ready = false;
-                s.registered = false;
-            }
-            this.state(
-                "stopped",
-                result.as_ref().err().map_or("ACCOUNT_STOPPED", |e| e.code),
-            )
-            .await;
-            this.storage_owner.lock().unwrap().take();
-            drop(store);
-            tracing::info!(operation = "owner-release", code = "OWNER_RELEASED");
-        }));
+            .instrument(span),
+        ));
         Ok(())
     }
     pub async fn stop(&self) -> Result<()> {
@@ -827,7 +886,16 @@ impl Account {
                                 | "REQUEST_TIMEOUT"
                         ) =>
                 {
-                    self.state("reconnecting", e.code).await;
+                    {
+                        let mut status = self.status.lock().await;
+                        status.state = "reconnecting".into();
+                        status.code = e.code.into();
+                        let mut data = json!(*status);
+                        data["attempt"] = json!(attempt + 1);
+                        data["maxAttempts"] = json!(3);
+                        data["retryAfterSeconds"] = json!(1u64 << attempt);
+                        self.events.publish("account", data);
+                    }
                     tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(1<<attempt))=>{}}
                     attempt += 1;
                 }
@@ -962,7 +1030,7 @@ impl Account {
             let r=exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,register_command,&registration,cancel,registration_seq).await?;
             saved::require_d2(&r,s,*saved_unverified)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
             let interval=(if mac {sso::mac::registration_response(&r.body).map(|_|120)} else {sso::registration_interval(&r.body)}).map_err(|e|saved::rejection(e,*saved_unverified && mac))?;self.status.lock().await.heartbeat_interval_seconds=interval;
-            tracing::info!(operation="login-timing",profile=self.profile.id(),phase="registration",elapsed_ms=registration_at.elapsed().as_millis() as u64,requests=1,code="OK");
+            tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="registration",elapsed_ms=registration_at.elapsed().as_millis() as u64,requests=1,code="OK");
             let token_ready=signer.lock().await.as_ref().is_some_and(|o|o.token_ready());self.status.lock().await.token_ready=token_ready;
             self.status.lock().await.registered=true;self.state("registered-awaiting-heartbeat","REGISTER_OK").await;
             let mut next_d2=Instant::now();let mut trigger=started;let mut tick=tokio::time::interval(Duration::from_secs(5));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -994,8 +1062,8 @@ impl Account {
                 saved::require_d2(&r,s,*saved_unverified)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
                 if recovery.is_some() {check(codec::scalar(&codec::decode(&r.body,1000).map_err(convert)?,3).map_err(convert)?.is_some(),"SAVED_HEARTBEAT_INCOMPLETE").map_err(convert)?;}
                 let interval=sso::heartbeat_interval(&r.body,3).map_err(convert)?;let now=core::clock_micros().map_err(convert)?/1000;
-                if self.status.lock().await.heartbeat_count == 0 {tracing::info!(operation="login-timing",profile=self.profile.id(),phase="first_d2_heartbeat",elapsed_ms=heartbeat_at.elapsed().as_millis() as u64,requests=1,code="OK");}
-                if *saved_unverified {tracing::info!(operation="login-timing",profile=self.profile.id(),phase="saved_ticket_online",code="D2_AUTHENTICATED");*saved_unverified=false;}
+                if self.status.lock().await.heartbeat_count == 0 {tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="first_d2_heartbeat",elapsed_ms=heartbeat_at.elapsed().as_millis() as u64,requests=1,code="OK");}
+                if *saved_unverified {tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="saved_ticket_online",code="D2_AUTHENTICATED");*saved_unverified=false;}
                 if mac && self.status.lock().await.heartbeat_count == 0 {
                     let mut guard=signer.lock().await;
                     let owner=guard.as_mut().ok_or(Error{code:"CONTEXT_CLOSED"}).map_err(convert)?;
@@ -1012,7 +1080,7 @@ impl Account {
                 }
                 {let mut st=self.status.lock().await;st.heartbeat_count+=1;st.heartbeat_interval_seconds=interval;st.verified_at=Some(now);st.online=true;}
                 if self.status.lock().await.heartbeat_count == 1 {
-                    tracing::info!(operation="login-timing",profile=self.profile.id(),phase="connect_to_online",reused_login_connection=reused,elapsed_ms=connecting_at.elapsed().as_millis() as u64,code="D2_AUTHENTICATED");
+                    tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="connect_to_online",reused_login_connection=reused,elapsed_ms=connecting_at.elapsed().as_millis() as u64,code="D2_AUTHENTICATED");
                 }
                 self.state("online-verified","D2_AUTHENTICATED").await;trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
             }

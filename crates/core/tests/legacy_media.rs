@@ -27,6 +27,12 @@ fn legacy_main_images_and_nt_copies_preserve_one_resource() {
     let msg = message::decode(&packet(b(2, b(8, &raw)))).unwrap();
     assert_eq!(msg.resources.len(), 1);
     assert_eq!(msg.segments[0].cq(), "[CQ:image,file=old.jpg]");
+    assert_eq!(msg.log_summary(), "[图片]");
+    assert_eq!(
+        msg.log_content(),
+        format!("{{image:{}}}", hex::encode_upper(hash))
+    );
+    assert!(!msg.log_content().contains("https://"));
     let info = b(
         1,
         b(
@@ -52,6 +58,11 @@ fn legacy_main_images_and_nt_copies_preserve_one_resource() {
     assert_eq!(msg.resources.len(), 1);
     assert_eq!(msg.segments.len(), 1);
     assert_eq!(msg.resources[0].id, "nt-uuid");
+    assert_eq!(msg.log_summary(), "[图片]");
+    assert_eq!(
+        msg.log_content(),
+        format!("{{image:{}}}", hex::encode_upper(hash))
+    );
     for path in ["//evil.test/file", "file:///a", "/a\r\nCookie: bad"] {
         assert!(media::legacy_image(&[b(13, hash), b(16, path)].concat(), 8, None).is_err());
     }
