@@ -768,7 +768,8 @@ impl Account {
         saved_unverified: &mut bool,
     ) -> Result<()> {
         let mut seen = VecDeque::new();
-        for attempt in 0..=3 {
+        let mut attempt = 0;
+        loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -809,6 +810,13 @@ impl Account {
             }
             match result {
                 Ok(()) => return Ok(()),
+                Err(e) if crate::remote::recoverable(e.code) => {
+                    // Re-verifying a new signer must not re-enable login fallback.
+                    *saved_unverified = false;
+                    self.recover_signer(session, store, cancel, initial_signer, e.code)
+                        .await?;
+                    attempt = 0;
+                }
                 Err(e)
                     if attempt < 3
                         && matches!(
@@ -821,13 +829,11 @@ impl Account {
                 {
                     self.state("reconnecting", e.code).await;
                     tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(1<<attempt))=>{}}
+                    attempt += 1;
                 }
                 Err(e) => return Err(Error { code: e.code }),
             }
         }
-        Err(Error {
-            code: "RECONNECT_EXHAUSTED",
-        })
     }
     #[allow(clippy::too_many_arguments)]
     async fn connected(
@@ -873,10 +879,28 @@ impl Account {
         let metadata = Arc::new(std::sync::Mutex::new(
             crate::business::Metadata::new_profile(s.signing_mode.unwrap(), self.profile),
         ));
-        if !reused && let Some(signer) = initial_signer.as_mut() {
-            signer.connected(&conn).await.map_err(convert)?;
+        if !reused
+            && let Some(signer) = initial_signer.as_mut()
+            && let Err(error) = crate::remote::cancellable(cancel, signer.connected(&conn)).await
+        {
+            *self.sender.lock().await = None;
+            conn.close().await;
+            return Err(convert(error));
         }
         let signer = Arc::new(Mutex::new(initial_signer.take()));
+        let boot = signer.lock().await.as_ref().map(|s| s.boot_id.clone());
+        let health = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                if let (Some(endpoint), Some(boot)) = (&self.endpoint, &boot) {
+                    let current = endpoint.boot_id().await?;
+                    check(&current == boot, "SIGNING_CONTEXT_EXPIRED")?;
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), Error>(())
+        };
+        tokio::pin!(health);
         let response_metadata = metadata.clone();
         let response_uin = s.uin.clone();
         conn.observe(move |r| {
@@ -926,7 +950,7 @@ impl Account {
             let registration=if mac {sso::mac::registration(&s.device_id,&s.device_name,1).map_err(convert)?} else {registration(s,store).map_err(convert)?};
             let register_command=if mac {sso::sync::REQUEST} else {sso::REGISTER};
             let registration_seq = conn.sequence()?;
-            let mut recovery = if *saved_unverified && !mac {
+            let mut recovery = if signer.lock().await.as_ref().is_some_and(crate::remote::Context::needs_recovery) && !mac {
                 let heartbeat_seq = conn.sequence()?;
                 let mut guard = signer.lock().await;
                 let owner = guard.as_mut().ok_or(Error { code:"CONTEXT_CLOSED" }).map_err(convert)?;
@@ -957,7 +981,10 @@ impl Account {
                 // that lock here would stop polling its owner after a push or
                 // timer wins select, permanently stalling sends and heartbeats.
                 // Readiness is a UI snapshot, never the authorization check.
-                let token_ready=signer.try_lock().ok().map(|o|o.as_ref().is_some_and(|o|o.token_ready()));
+                let token_ready=if let Ok(owner)=signer.try_lock() {
+                    if let Some(code)=owner.as_ref().and_then(crate::remote::Context::recovery_error) {return Err(convert(Error{code}));}
+                    Some(owner.as_ref().is_some_and(|o|o.token_ready()))
+                } else {None};
                 if let Some(token_ready)=token_ready {self.status.lock().await.token_ready=token_ready;}
                 if Instant::now()>=next_d2 {
                 let (session_id,mode)=metadata.lock().unwrap().snapshot();
@@ -990,6 +1017,7 @@ impl Account {
                 self.state("online-verified","D2_AUTHENTICATED").await;trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
             }
             tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
+                result=&mut health=>{result.map_err(convert)?;return Ok(())},
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
                 Some(message)=futures_util::StreamExt::next(&mut incoming),if !incoming.is_empty() && storing.is_none()=>{
@@ -1013,10 +1041,12 @@ impl Account {
                 },
                 complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
                     work=None;let (reply,result)=complete;
+                    let recovery_error=result.as_ref().err().filter(|e|crate::remote::recoverable(e.code)).cloned();
                     if let Some(reply)=reply{let _=reply.send(result);} else if let Err(e)=result {
                         tracing::warn!(operation="sign-task",code=e.code);
                         return Err(e);
                     }
+                    if let Some(e)=recovery_error{return Err(e)}
                 },
                 Some(job)=sends.recv(),if work.is_none()=>{
                     if job.cancel.is_cancelled(){let _=job.reply.send(Err(RequestError{code:"ABORTED",delivery:Delivery::NotSent}));continue}
@@ -1099,7 +1129,11 @@ impl Account {
         // A TCP reconnect retains this owner's authenticated signing SDK.
         // The next connection advances its generation; run awaits final close.
         *initial_signer = signer.lock().await.take();
-        if let Some(owner) = initial_signer.as_mut() {
+        if let Some(owner) = initial_signer.as_mut()
+            && !result
+                .as_ref()
+                .is_err_and(|e| crate::remote::recoverable(e.code))
+        {
             owner.unresolved().await.map_err(convert)?;
         }
         result

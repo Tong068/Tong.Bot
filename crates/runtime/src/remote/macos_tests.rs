@@ -410,8 +410,7 @@ async fn mac_reserve_status_preserves_signed_fields_absence_and_failed_security_
             }
             let result = c.submit(&p, &r).await;
             assert_eq!(result.is_err(), failed && !report);
-            let s = f.state.lock().unwrap();
-            let (_, action, _) = s.calls.last().unwrap();
+            let action = f.state.lock().unwrap().calls.last().unwrap().1.clone();
             if report || failed {
                 assert_eq!(
                     action["op"],
@@ -431,7 +430,6 @@ async fn mac_reserve_status_preserves_signed_fields_absence_and_failed_security_
             } else {
                 assert_eq!(action["op"], "complete");
             }
-            drop(s);
             c.close().await;
         }
     }

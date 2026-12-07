@@ -16,6 +16,7 @@ pub(super) struct Owner {
     pub uin: u32,
     logged_in: bool,
     pub failed: bool,
+    pub recovery_error: Option<&'static str>,
     pending: Option<Pending>,
     journal: Option<(Arc<LogicalRequest>, Value)>,
     progress: Value,
@@ -106,6 +107,7 @@ impl Owner {
                     uin: 0,
                     logged_in: false,
                     failed: false,
+                    recovery_error: None,
                     pending: None,
                     journal: None,
                     progress: Value::Null,
@@ -115,6 +117,8 @@ impl Owner {
                 };
                 let mut context = Context {
                     endpoint,
+                    boot_id: v["boot_id"].as_str().unwrap_or("").to_owned(),
+                    saved_unverified: false,
                     owner: None,
                     mac: Some(owner),
                     socket: None,
@@ -171,6 +175,11 @@ impl Owner {
             code: "SIGNING_NO_RECONCILIATION",
         })?;
         let result = r.receipt().await;
+        if let Err(e) = &result
+            && recoverable(e.code)
+        {
+            self.recovery_error = Some(e.code);
+        }
         if result
             .as_ref()
             .is_err_and(|e| e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN")
@@ -680,7 +689,31 @@ impl Owner {
                 code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
             });
         }
-        self.action_unchecked(json!({"op":"close"})).await?;
+        match self.action_unchecked(json!({"op":"close"})).await {
+            Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => self.forget_after_restart().await,
+            result => {
+                result?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn forget_after_restart(&mut self) {
+        if let Some((request, _)) = &self.journal {
+            let _ = request.receipt().await;
+        }
+        self.journal = None;
+        self.id.clear();
+        self.pending = None;
+        self.endpoint.owners.lock().unwrap().remove(&self.device);
+    }
+    pub async fn close_for_recovery(&mut self) -> Result<()> {
+        if let Some((request, _)) = &self.journal {
+            request.retry_receipt(&self.endpoint).await;
+        }
+        match self.close().await {
+            Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => self.forget_after_restart().await,
+            result => result?,
+        }
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 
 pub(in crate::remote) struct LogicalRequest {
-    path: String,
+    pub(in crate::remote) path: String,
     key: String,
     body: Zeroizing<Vec<u8>>,
     result: Mutex<Option<Result<Value>>>,
@@ -74,9 +74,38 @@ impl LogicalRequest {
             notified.await;
         }
     }
+    /// Recovery may retrieve an ambiguous receipt using the exact original key
+    /// and bytes. It never grants permission to replay the corresponding QQ packet.
+    pub async fn retry_receipt(&self, endpoint: &Endpoint) {
+        if self.receipt().await.as_ref().is_err_and(|e| {
+            e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN"
+                || (self.is_close() && e.code == "SIGNING_SERVER_DISCONNECTED")
+        }) {
+            let result = send(
+                endpoint,
+                reqwest::Method::POST,
+                &self.path,
+                Some((&self.key, &self.body)),
+                1,
+            )
+            .await;
+            if result.is_ok()
+                || (self.is_close()
+                    && result
+                        .as_ref()
+                        .is_err_and(|e| e.code == "SIGNING_CONTEXT_EXPIRED"))
+            {
+                *self.result.lock().await = Some(result);
+            }
+        }
+    }
+    pub fn is_close(&self) -> bool {
+        let body: Value = serde_json::from_slice(&self.body).expect("logical request JSON");
+        body["op"] == "close" || body["action"]["op"] == "close"
+    }
 }
 
-pub(super) async fn send(
+pub(in crate::remote) async fn send(
     endpoint: &Endpoint,
     method: reqwest::Method,
     path: &str,

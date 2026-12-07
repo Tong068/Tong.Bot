@@ -8,6 +8,13 @@ use zeroize::Zeroizing;
 mod macos;
 mod tong;
 
+pub(crate) fn recoverable(code: &str) -> bool {
+    matches!(
+        code,
+        "SIGNING_CONTEXT_EXPIRED" | "SIGNING_SERVER_DISCONNECTED" | "SIGNING_HTTP_OUTCOME_UNKNOWN"
+    )
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     http: reqwest::Client,
@@ -22,6 +29,73 @@ pub struct Endpoint {
     >,
 }
 impl Endpoint {
+    /// Settle a creation whose HTTP response was lost before an owner existed.
+    /// Never remove a live owner's lease or issue another creation blindly.
+    pub(crate) async fn settle_creation(&self, device: &crate::device::Device) -> Result<()> {
+        let label = device
+            .sdk_device_label
+            .as_deref()
+            .unwrap_or(&device.device_id);
+        let request = self.owners.lock().unwrap().get(label).cloned();
+        let Some(request) = request else {
+            return Ok(());
+        };
+        if request.is_close() {
+            request.retry_receipt(self).await;
+            match request.receipt().await {
+                Ok(_) => {}
+                Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => {}
+                Err(e) => return Err(e),
+            }
+            self.owners.lock().unwrap().remove(label);
+            return Ok(());
+        }
+        let path = request.path.as_str();
+        check(
+            matches!(
+                path,
+                "/api/tong/v1/contexts" | "/api/tong/macos/v1/contexts"
+            ),
+            "SIGNING_OWNER_UNRESOLVED",
+        )?;
+        request.retry_receipt(self).await;
+        let created = request.receipt().await?;
+        let id = created["context_id"]
+            .as_str()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .ok_or(Error {
+                code: "SIGNING_RESPONSE_INVALID",
+            })?;
+        let body = if path == "/api/tong/v1/contexts" {
+            json!({"generation":created["generation"],"action":{"op":"close"}})
+        } else {
+            json!({"op":"close"})
+        };
+        // Keep this close receipt in the ledger too, including across cancellation.
+        let close =
+            tong::http::LogicalRequest::start(self.clone(), format!("{path}/{id}/actions"), body);
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(label.to_owned(), close.clone());
+        match close.receipt().await {
+            Ok(_) => {}
+            Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => {}
+            Err(e) => return Err(e),
+        }
+        self.owners.lock().unwrap().remove(label);
+        Ok(())
+    }
+    pub(crate) async fn boot_id(&self) -> Result<String> {
+        let value = tong::http::send(self, reqwest::Method::GET, "/healthz", None, 1).await?;
+        value["boot_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .map(str::to_owned)
+            .ok_or(Error {
+                code: "SIGNING_RESPONSE_INVALID",
+            })
+    }
     pub fn new_tong(url: &str, token: &str) -> Result<Self> {
         let u = reqwest::Url::parse(url).map_err(|_| Error {
             code: "CONNECTION_URL_INVALID",
@@ -195,12 +269,46 @@ pub struct Packet {
 }
 pub struct Context {
     endpoint: Endpoint,
+    pub(crate) boot_id: String,
+    saved_unverified: bool,
     socket: Option<uuid::Uuid>,
     // None means closed; there is no alternate signing transport.
     owner: Option<tong::Owner>,
     mac: Option<macos::Owner>,
 }
 impl Context {
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.saved_unverified && self.owner.is_some()
+    }
+    pub(crate) fn recovery_error(&self) -> Option<&'static str> {
+        self.owner
+            .as_ref()
+            .and_then(|o| o.recovery_error)
+            .or_else(|| self.mac.as_ref().and_then(|o| o.recovery_error))
+    }
+    /// Called only after the QQ connection and all its consumers have stopped.
+    /// A new boot fences old callbacks; otherwise close the old owner first.
+    pub(crate) async fn retire_for_recovery(&mut self) -> Result<()> {
+        let boot = self.endpoint.boot_id().await?;
+        if boot != self.boot_id {
+            if let Some(owner) = &mut self.owner {
+                owner.forget_after_restart().await;
+            }
+            if let Some(owner) = &mut self.mac {
+                owner.forget_after_restart().await;
+            }
+        } else {
+            if let Some(owner) = &mut self.owner {
+                owner.close_for_recovery().await?;
+            }
+            if let Some(owner) = &mut self.mac {
+                owner.close_for_recovery().await?;
+            }
+        }
+        self.owner = None;
+        self.mac = None;
+        Ok(())
+    }
     pub(crate) async fn begin_recovery(
         &mut self,
         conn: &crate::transport::Connection,
@@ -225,7 +333,9 @@ impl Context {
             self.socket == Some(conn.identity()) && !conn.cancelled().is_cancelled(),
             "SIGNING_CONNECTION_MISMATCH",
         )?;
-        self.owner()?.verify_recovery(proof).await
+        self.owner()?.verify_recovery(proof).await?;
+        self.saved_unverified = false;
+        Ok(())
     }
     /// Writes each prepared QQ packet once; dispatch is driven by actual TCP writes.
     #[allow(clippy::too_many_arguments)]

@@ -43,6 +43,7 @@ impl Case {
                 | Self::InvalidHeartbeat
                 | Self::DisconnectRegister
                 | Self::ReconnectOnline
+                | Self::RestartSigner
                 | Self::BusinessRejected
         )
     }
@@ -189,9 +190,8 @@ async fn run_case(case: Case) {
                 }
                 _ => panic!("unexpected {cmd} in {case:?}"),
             };
-            if case == Case::RestartSigner && cmd == sso::D2_HEARTBEAT {
-                sign_state.lock().unwrap().reject =
-                    Some(("verify_recovery".into(), 404, "CONTEXT_NOT_FOUND"));
+            if case == Case::RestartSigner && generation == 0 && cmd == sso::D2_HEARTBEAT {
+                sign_state.lock().unwrap().restart();
             }
             peer.write_all(&response_as(seq, &cmd, reply, uin, code))
                 .await
@@ -218,10 +218,16 @@ async fn run_case(case: Case) {
                 case,
                 Case::WrongAccount | Case::Malformed | Case::GenericRejection
             ) && cmd == sso::REGISTER
-                || matches!(case, Case::EmptyHeartbeat | Case::RestartSigner)
-                    && cmd == sso::D2_HEARTBEAT
+                || matches!(case, Case::EmptyHeartbeat) && cmd == sso::D2_HEARTBEAT
             {
                 break;
+            }
+            if case == Case::RestartSigner && generation == 0 && cmd == sso::D2_HEARTBEAT {
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                drop(peer);
+                peer = listener.accept().await.unwrap().0;
+                generation += 1;
+                continue;
             }
             if case == Case::SecurityRejected && cmd == fixture::SECURITY
                 || case == Case::ReconnectRejected && online_once && cmd == sso::REGISTER
@@ -377,6 +383,170 @@ async fn linux_saved_success_and_failure_matrix() {
     }
 }
 const KEY: [u8; 16] = [9; 16];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    Business,
+    Idle,
+    Outage,
+    Cancel,
+    Rejected,
+}
+
+async fn online_restart(mode: Restart) {
+    let f = fixture::fixture().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/account");
+    let store = Store::acquire(&root).unwrap();
+    let mut value = super::session_tests::session_fixture();
+    value["d2Key"] = hex::encode(KEY).into();
+    value["ticketTlvs"]["773"] = value["d2Key"].clone();
+    let mut device = crate::device::Device::generate("fixture").unwrap();
+    device.device_id = DEVICE.into();
+    device.device_name = value["deviceName"].as_str().unwrap().into();
+    store
+        .write("device.json", &serde_json::to_vec(&device).unwrap())
+        .unwrap();
+    let saved = serde_json::to_vec(&value).unwrap();
+    store.write("session-state.json", &saved).unwrap();
+    drop(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = crate::remote::Endpoint::new_tong(&f.url, "fixture").unwrap();
+    let mut account = Account::with_remote(
+        root.clone(),
+        Events::new(),
+        false,
+        endpoint,
+        fixture::UIN.to_string(),
+    );
+    Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = commands.clone();
+    let shutdown = CancellationToken::new();
+    let stopped = shutdown.clone();
+    let peer = tokio::spawn(async move {
+        let mut generation = 0;
+        loop {
+            let mut peer = tokio::select! { _=stopped.cancelled()=>break, accepted=listener.accept()=>accepted.unwrap().0 };
+            generation += 1;
+            loop {
+                let mut probe = [0];
+                let n = tokio::select! { _=stopped.cancelled()=>return, n=peer.peek(&mut probe)=>n.unwrap() };
+                if n == 0 {
+                    break;
+                }
+                let (seq, cmd, _) = request(&mut peer).await;
+                received.lock().unwrap().push(cmd.clone());
+                let body = match cmd.as_str() {
+                    sso::ALIVE => 4u32.to_be_bytes().to_vec(),
+                    sso::REGISTER => u(4, 120),
+                    sso::D2_HEARTBEAT => u(3, 120),
+                    fixture::SECURITY | fixture::ACCESS => vec![1, 2, 3],
+                    sso::SEND => u(1, 0),
+                    _ => panic!("unexpected {cmd} during {mode:?}"),
+                };
+                let code = if mode == Restart::Rejected && generation > 1 && cmd == sso::REGISTER {
+                    -10001
+                } else {
+                    0
+                };
+                peer.write_all(&response_as(seq, &cmd, body, fixture::UIN, code))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    account.start().await.unwrap();
+    wait_for(&account, true).await;
+    for cycle in 0..if mode == Restart::Business { 2 } else { 1 } {
+        let generation = account.status().await.generation;
+        if matches!(mode, Restart::Outage | Restart::Cancel) {
+            f.state.lock().unwrap().unavailable = true;
+        } else {
+            f.state.lock().unwrap().restart();
+        }
+        if mode != Restart::Idle {
+            assert!(account.request(sso::SEND.into(), u(1, 1)).await.is_err());
+            assert_eq!(
+                commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| *c == sso::SEND)
+                    .count(),
+                cycle
+            );
+        }
+        if matches!(mode, Restart::Outage | Restart::Cancel) {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let status = account.status().await;
+            assert!(
+                status.running && !status.online,
+                "{mode:?}: {}",
+                status.code
+            );
+            if mode == Restart::Cancel {
+                timeout(Duration::from_secs(2), account.stop())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                break;
+            }
+            f.state.lock().unwrap().unavailable = false;
+        }
+        if mode == Restart::Rejected {
+            wait_for(&account, false).await;
+            assert_eq!(account.status().await.code, "SSO_REJECTED");
+            break;
+        }
+        timeout(Duration::from_secs(35), async {
+            loop {
+                let status = account.status().await;
+                assert!(status.running, "{mode:?}: {}", status.code);
+                if status.online && status.generation > generation {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("automatic recovery deadline");
+        assert!(account.status().await.token_ready);
+        account.request(sso::SEND.into(), u(1, 1)).await.unwrap();
+    }
+    account.stop().await.unwrap();
+    shutdown.cancel();
+    peer.await.unwrap();
+    assert_eq!(
+        crate::store::read_private(&root, "session-state.json")
+            .unwrap()
+            .unwrap(),
+        saved
+    );
+    let commands = commands.lock().unwrap();
+    assert!(
+        !commands
+            .iter()
+            .any(|c| c == KEY_EXCHANGE || c == EASY_LOGIN)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_signer_restart_and_outage_recover_without_restarting_bot() {
+    for mode in [
+        Restart::Business,
+        Restart::Idle,
+        Restart::Outage,
+        Restart::Cancel,
+        Restart::Rejected,
+    ] {
+        eprintln!("online recovery {mode:?}");
+        timeout(Duration::from_secs(55), online_restart(mode))
+            .await
+            .unwrap();
+    }
+}
+
 async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String, Vec<u8>) {
     let n = peer.read_u32().await.unwrap() as usize;
     let mut raw = vec![0; n - 4];

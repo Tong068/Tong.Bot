@@ -33,6 +33,8 @@ cargo run --locked --release -p tong-server
 
 配置和账号数据默认保存在 `.private/tong-client/`，重启后保留。监听地址、端口及部署路径可通过 `--host`、`--port`、`--data-dir`、`--ui-dir` 调整。
 
+运行中的账号支持在 Tong.sign 更新或重启后自动恢复，无需重启 Bot。检测到签名上下文失效或服务不可用后，账号会暂时离线，自动重建上下文、验证保存会话并恢复在线；空闲时每 15 秒检查服务启动标识，失败后以 1、2、4、8、16、30 秒间隔重试。恢复期间的业务请求会返回失败，已发送或结果未知的消息不会自动重发。旧 QQ 票据被明确拒绝、鉴权失败或协议不兼容仍需处理相应错误。部署此功能只需更新 Bot 一次，保留原设备和账号数据，后续 Sign 重启无需手动重启 Bot。
+
 ## 自动构建与发布
 
 GitHub Actions 在 `master` 提交、PR 和手动运行时自动测试并构建 Windows x64 exe、Linux x64 可执行文件及 Docker 镜像。可在 Actions 的运行详情中下载 `release-windows-x86_64` / `release-linux-x86_64`，发布包包含管理网页与 `tong-media-tool`，无需安装 Rust 或 Node.js。

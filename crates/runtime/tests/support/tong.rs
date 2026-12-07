@@ -25,6 +25,8 @@ impl Drop for Fixture {
 }
 #[derive(Default)]
 pub struct State {
+    pub boot: u64,
+    pub unavailable: bool,
     pub cached_token: bool,
     recovery: Option<Value>,
     pub calls: Vec<(String, Value, String)>,
@@ -49,6 +51,23 @@ pub struct State {
     cache: HashMap<String, (String, Vec<u8>, u16, Value)>,
 }
 impl State {
+    #[allow(dead_code)]
+    pub fn restart(&mut self) {
+        let boot = self.boot + 1;
+        let calls = std::mem::take(&mut self.calls);
+        *self = Self {
+            boot,
+            calls,
+            ..Default::default()
+        };
+    }
+    fn context_id(&self) -> String {
+        if self.boot == 0 {
+            ID.to_owned()
+        } else {
+            format!("11111111-1111-4111-8111-{:012}", self.boot)
+        }
+    }
     fn status(&self) -> Value {
         json!({"generation":self.generation,"sdk_generation":self.sdk,"connection_generation":self.connection,
             "phase":self.phase,"token":if self.token {"Valid { expiry: 9999999999, refresh_due: false }"} else {"Missing"},
@@ -94,7 +113,7 @@ impl State {
                     }
                     _ => panic!("unsupported fixture flow"),
                 }
-                json!({"context_id":ID,"generation":1,"sdk_generation":1,"connection_generation":0})
+                json!({"context_id":self.context_id(),"boot_id":format!("synthetic-{}",self.boot),"generation":1,"sdk_generation":1,"connection_generation":0})
             }
             "/api/sign/request" => {
                 let mut names = vec![
@@ -111,7 +130,7 @@ impl State {
                 }
                 fields(v, &names);
                 assert_eq!(v["profile"], "linux-x64-3.2.35-54395");
-                assert_eq!(v["context_id"], ID);
+                assert_eq!(v["context_id"], self.context_id());
                 assert_eq!(v["generation"], self.generation);
                 assert_eq!(v["connection_generation"], self.connection);
                 hex::decode(v["body"].as_str().unwrap()).unwrap();
@@ -143,7 +162,7 @@ impl State {
                 }
                 result
             }
-            p if p == format!("/api/tong/v1/contexts/{ID}/actions") => {
+            p if p == format!("/api/tong/v1/contexts/{}/actions", self.context_id()) => {
                 fields(v, &["generation", "action"]);
                 assert_eq!(v["generation"], self.generation);
                 let a = &v["action"];
@@ -347,6 +366,23 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
             let h = String::from_utf8(h).unwrap();
             let mut lines = h.lines();
             let first = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
+            if shared.lock().unwrap().unavailable {
+                continue;
+            }
+            if first[0] == "GET" && first[1] == "/healthz" {
+                let body=json!({"code":0,"message":"OK","value":{"boot_id":format!("synthetic-{}",shared.lock().unwrap().boot)}}).to_string();
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                continue;
+            }
             if first[0] == "GET" && first[1] == "/api/tong/v1/capabilities" {
                 let body=json!({"code":0,"message":"OK","value":{"profiles":[{"profile":"linux-x64-3.2.35-54395","full_lifecycle":true,"session_recovery":{"revision":1,"verification":"host-d2-register-heartbeat"}}]}}).to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
@@ -384,7 +420,16 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
                 } else {
                     s.executions += 1;
                     let reject = s.reject.as_ref().filter(|v| v.0 == op).cloned();
-                    let (status, out) = if s.quota && op != "close" {
+                    let stale = (path == "/api/sign/request"
+                        && input["context_id"] != s.context_id())
+                        || (path.ends_with("/actions")
+                            && path != format!("/api/tong/v1/contexts/{}/actions", s.context_id()));
+                    let (status, out) = if stale {
+                        (
+                            404,
+                            json!({"code":1404,"message":"CONTEXT_OR_HANDLE_NOT_FOUND","value":null}),
+                        )
+                    } else if s.quota && op != "close" {
                         (
                             429,
                             json!({"code":1429,"message":"RESOURCE_LIMIT","value":null}),

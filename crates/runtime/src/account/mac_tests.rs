@@ -106,29 +106,34 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_mac_account_register_heartbeat_and_signed_business_use_bound_sdk_and_d2() {
-    mac_account_send(false, false, false, false).await;
+    mac_account_send(false, false, false, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mac_push_during_pending_sign_does_not_stall_send_or_heartbeat() {
-    mac_account_send(true, false, false, false).await;
+    mac_account_send(true, false, false, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reused_login_socket_registers_without_another_alive_or_owner_reset() {
-    mac_account_send(false, true, false, false).await;
+    mac_account_send(false, true, false, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_mac_start_skips_easy_even_without_a1_and_can_send_signed_business() {
-    mac_account_send(false, false, true, false).await;
+    mac_account_send(false, false, true, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_mac_start_with_cached_token_refreshes_after_verified_login() {
-    mac_account_send(false, false, true, true).await;
+    mac_account_send(false, false, true, true, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_mac_recovers_after_signer_restart_without_bot_restart() {
+    mac_account_send(false, false, true, false, true).await;
 }
 async fn mac_account_send(
     push_during_sign: bool,
     reuse: bool,
     saved_start: bool,
     cached_token: bool,
+    restart: bool,
 ) {
     let f = fixture::fixture().await;
     if cached_token {
@@ -177,69 +182,77 @@ async fn mac_account_send(
     let online_state = account.clone();
     let peer = tokio::spawn(async move {
         let (mut peer, _) = listener.accept().await.unwrap();
-        for expected in [
-            sso::ALIVE,
-            core::security::ESTABLISH,
-            core::security::ESTABLISH,
-            sso::sync::REQUEST,
-            sso::D2_HEARTBEAT,
-            core::security::A2_ESTABLISH,
-            sso::SEND,
-        ] {
-            if cached_token && expected == core::security::ESTABLISH {
-                continue;
+        for cycle in 0..if restart { 2 } else { 1 } {
+            if cycle > 0 {
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                peer = listener.accept().await.unwrap().0;
             }
-            if expected == sso::SEND && push_during_sign {
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while !sign_state
-                        .lock()
-                        .unwrap()
-                        .calls
-                        .iter()
-                        .any(|(path, _, _)| path == "/api/sign/request")
-                    {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+            for expected in [
+                sso::ALIVE,
+                core::security::ESTABLISH,
+                core::security::ESTABLISH,
+                sso::sync::REQUEST,
+                sso::D2_HEARTBEAT,
+                core::security::A2_ESTABLISH,
+                sso::SEND,
+            ] {
+                if cached_token && expected == core::security::ESTABLISH {
+                    continue;
+                }
+                if expected == sso::SEND && push_during_sign {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while !sign_state
+                            .lock()
+                            .unwrap()
+                            .calls
+                            .iter()
+                            .any(|(path, _, _)| path == "/api/sign/request")
+                        {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    // The account loop must keep polling the pending sign future
+                    // when an independent QQ push wins its select branch.
+                    peer.write_all(&response(90, sso::sync::PUSH, vec![]))
+                        .await
+                        .unwrap();
+                }
+                let (seq, command, body) = request(&mut peer).await;
+                assert_eq!(command, expected);
+                let body = match command.as_str() {
+                    sso::ALIVE => 4u32.to_be_bytes().to_vec(),
+                    core::security::ESTABLISH => vec![1, 2, 3],
+                    core::security::A2_ESTABLISH => {
+                        let state = sign_state.lock().unwrap();
+                        assert!(state.logged_in);
+                        vec![1, 2, 3]
                     }
-                })
-                .await
-                .unwrap();
-                // The account loop must keep polling the pending sign future
-                // when an independent QQ push wins its select branch.
-                peer.write_all(&response(90, sso::sync::PUSH, vec![]))
+                    sso::sync::REQUEST => {
+                        let fields = codec::decode(&body, 128).unwrap();
+                        assert_eq!(codec::scalar(&fields, 1).unwrap(), Some(735));
+                        codec::bytes(7, codec::bytes(2, "register success"))
+                    }
+                    sso::D2_HEARTBEAT => {
+                        assert!(!sign_state.lock().unwrap().logged_in);
+                        assert!(online_state.status().await.registered);
+                        assert!(
+                            !online_state.status().await.online,
+                            "registration alone cannot mark an account online"
+                        );
+                        assert_eq!(body, codec::uint(1, 1));
+                        codec::uint(3, 120)
+                    }
+                    sso::SEND => {
+                        [codec::uint(1, 0), codec::uint(3, 123), codec::uint(11, 77)].concat()
+                    }
+                    _ => unreachable!(),
+                };
+                peer.write_all(&response(seq, &command, body))
                     .await
                     .unwrap();
             }
-            let (seq, command, body) = request(&mut peer).await;
-            assert_eq!(command, expected);
-            let body = match command.as_str() {
-                sso::ALIVE => 4u32.to_be_bytes().to_vec(),
-                core::security::ESTABLISH => vec![1, 2, 3],
-                core::security::A2_ESTABLISH => {
-                    let state = sign_state.lock().unwrap();
-                    assert!(state.logged_in);
-                    vec![1, 2, 3]
-                }
-                sso::sync::REQUEST => {
-                    let fields = codec::decode(&body, 128).unwrap();
-                    assert_eq!(codec::scalar(&fields, 1).unwrap(), Some(735));
-                    codec::bytes(7, codec::bytes(2, "register success"))
-                }
-                sso::D2_HEARTBEAT => {
-                    assert!(!sign_state.lock().unwrap().logged_in);
-                    assert!(online_state.status().await.registered);
-                    assert!(
-                        !online_state.status().await.online,
-                        "registration alone cannot mark an account online"
-                    );
-                    assert_eq!(body, codec::uint(1, 1));
-                    codec::uint(3, 120)
-                }
-                sso::SEND => [codec::uint(1, 0), codec::uint(3, 123), codec::uint(11, 77)].concat(),
-                _ => unreachable!(),
-            };
-            peer.write_all(&response(seq, &command, body))
-                .await
-                .unwrap();
         }
         let mut b = [0];
         let _ = peer.read(&mut b).await;
@@ -323,6 +336,31 @@ async fn mac_account_send(
     .unwrap();
     assert_eq!(result.delivery, "server-accepted");
     assert_eq!(result.message_sequence.as_deref(), Some("77"));
+    if restart {
+        f.state.lock().unwrap().restart();
+        assert!(
+            account
+                .request(sso::SEND.into(), codec::uint(1, 1))
+                .await
+                .is_err()
+        );
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let status = account.status().await;
+                assert!(status.running, "{}", status.code);
+                if status.online && status.generation > 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        account
+            .request(sso::SEND.into(), codec::uint(1, 1))
+            .await
+            .unwrap();
+    }
     stop.cancel();
     if let Some(running) = running {
         running.await.unwrap().unwrap();
@@ -342,7 +380,7 @@ async fn mac_account_send(
                 .iter()
                 .filter(|(p, _, _)| p == "/api/tong/macos/v1/contexts")
                 .count(),
-            1
+            if restart { 2 } else { 1 }
         );
         assert!(
             !state

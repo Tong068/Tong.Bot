@@ -27,6 +27,59 @@ fn offline_endpoint() -> (TcpSocket, Endpoint) {
 }
 
 #[tokio::test]
+async fn recovery_settles_lost_create_and_close_receipts_before_opening_another_owner() {
+    for profile in [Profile::Linux, Profile::Mac] {
+        let linux;
+        let mac;
+        let url = if profile == Profile::Linux {
+            linux = Some(linux_fixture::fixture().await);
+            mac = None;
+            &linux.as_ref().unwrap().url
+        } else {
+            linux = None;
+            mac = Some(mac_fixture::fixture().await);
+            &mac.as_ref().unwrap().url
+        };
+        let lost = |value| {
+            if let Some(f) = &linux {
+                f.state.lock().unwrap().drop_all = value;
+            }
+            if let Some(f) = &mac {
+                f.state.lock().unwrap().drop_all = value;
+            }
+        };
+        let endpoint = Endpoint::new_tong(url, "fixture").unwrap();
+        let device = crate::device::Device::generate_profile(profile, "fixture").unwrap();
+        lost(true);
+        assert_eq!(
+            endpoint.open(&device, "0").await.err().unwrap().code,
+            "SIGNING_HTTP_OUTCOME_UNKNOWN"
+        );
+        lost(false);
+        endpoint.settle_creation(&device).await.unwrap();
+        let mut owner = endpoint.open(&device, "0").await.unwrap();
+        lost(true);
+        assert_eq!(
+            owner.retire_for_recovery().await.unwrap_err().code,
+            "SIGNING_HTTP_OUTCOME_UNKNOWN"
+        );
+        lost(false);
+        owner.retire_for_recovery().await.unwrap();
+        let mut fresh = endpoint.open(&device, "0").await.unwrap();
+        if let Some(f) = &linux {
+            f.state.lock().unwrap().restart();
+        }
+        if let Some(f) = &mac {
+            f.state.lock().unwrap().restart();
+        }
+        fresh.close().await;
+        assert!(endpoint.owners.lock().unwrap().is_empty());
+        let mut after_restart = endpoint.open(&device, "0").await.unwrap();
+        after_restart.close().await;
+    }
+}
+
+#[tokio::test]
 async fn connection_refusal_releases_creation_and_same_endpoint_device_can_recover() {
     for profile in [Profile::Linux, Profile::Mac] {
         let (socket, endpoint) = offline_endpoint();

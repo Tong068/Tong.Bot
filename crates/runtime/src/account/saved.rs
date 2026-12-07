@@ -46,6 +46,52 @@ pub(super) fn rejection(error: Error, saved_unverified: bool) -> RequestError {
 }
 
 impl Account {
+    pub(super) async fn recover_signer(
+        &self,
+        session: &Session,
+        store: &Store,
+        cancel: &CancellationToken,
+        signer: &mut Option<crate::remote::Context>,
+        mut code: &'static str,
+    ) -> Result<()> {
+        let mut delay = 1;
+        loop {
+            self.state("restoring-signature", code).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+            }
+            let result = crate::remote::cancellable(cancel, async {
+                if let Some(owner) = signer.as_mut() {
+                    owner.retire_for_recovery().await?;
+                    *signer = None;
+                }
+                let device = crate::device::Device::load(store)?;
+                let endpoint = self.endpoint.as_ref().unwrap();
+                endpoint.settle_creation(&device).await?;
+                let owner = endpoint
+                    .open_saved(
+                        &device,
+                        session.uin.parse().map_err(|_| Error {
+                            code: "SESSION_STATE_FORMAT",
+                        })?,
+                    )
+                    .await?;
+                *signer = Some(owner);
+                Ok(())
+            })
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(_) if cancel.is_cancelled() => return Ok(()),
+                Err(error) if crate::remote::recoverable(error.code) => {
+                    code = error.code;
+                    delay = (delay * 2).min(30);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     pub(super) async fn run_saved(
         &self,
         session: Session,

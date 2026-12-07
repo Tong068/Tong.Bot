@@ -78,6 +78,7 @@ pub(super) struct Owner {
     connection: u64,
     pub uin: u32,
     pub failed: bool,
+    pub recovery_error: Option<&'static str>,
     pub token_expiry: u64,
     pending: Option<Pending>,
     journal: Option<Journal>,
@@ -154,6 +155,7 @@ impl Owner {
                     connection,
                     uin: easy_uin.unwrap_or(0),
                     failed: false,
+                    recovery_error: None,
                     token_expiry: 0,
                     pending: None,
                     journal: None,
@@ -163,6 +165,14 @@ impl Owner {
                 // Context::drop covers cancellation after oneshot send but before its receipt.
                 Ok(Context {
                     endpoint,
+                    boot_id: v["boot_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or(Error {
+                            code: "SIGNING_RESPONSE_INVALID",
+                        })?
+                        .to_owned(),
+                    saved_unverified: saved,
                     owner: Some(owner),
                     mac: None,
                     socket: None,
@@ -202,6 +212,11 @@ impl Owner {
             code: "SIGNING_NO_RECONCILIATION",
         })?;
         let result = journal.request.receipt().await;
+        if let Err(e) = &result
+            && recoverable(e.code)
+        {
+            self.recovery_error = Some(e.code);
+        }
         if result
             .as_ref()
             .is_err_and(|e| e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN")
@@ -665,7 +680,32 @@ impl Owner {
                 code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
             });
         }
-        self.action_unchecked(json!({"op":"close"})).await?;
+        match self.action_unchecked(json!({"op":"close"})).await {
+            Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => self.forget_after_restart().await,
+            result => {
+                result?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn forget_after_restart(&mut self) {
+        // No outstanding HTTP worker may outlive the local lease removal.
+        if let Some(journal) = &self.journal {
+            let _ = journal.request.receipt().await;
+        }
+        self.journal = None;
+        self.id.clear();
+        self.pending = None;
+        self.endpoint.owners.lock().unwrap().remove(&self.device);
+    }
+    pub async fn close_for_recovery(&mut self) -> Result<()> {
+        if let Some(journal) = &self.journal {
+            journal.request.retry_receipt(&self.endpoint).await;
+        }
+        match self.close().await {
+            Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => self.forget_after_restart().await,
+            result => result?,
+        }
         Ok(())
     }
 }

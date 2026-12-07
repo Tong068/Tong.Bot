@@ -39,6 +39,7 @@ fn fields(v: &Value, expected: &[&str]) {
 }
 #[derive(Default)]
 pub struct State {
+    pub boot: u64,
     pub calls: Vec<(String, Value, String)>,
     cache: HashMap<String, (String, Vec<u8>, u16, Value)>,
     pub executions: usize,
@@ -67,6 +68,16 @@ pub struct State {
     pub corrupt: Option<(String, Value)>,
 }
 impl State {
+    #[allow(dead_code)]
+    pub fn restart(&mut self) {
+        let boot = self.boot + 1;
+        let calls = std::mem::take(&mut self.calls);
+        *self = Self {
+            boot,
+            calls,
+            ..Default::default()
+        };
+    }
     fn progress(&self) -> Value {
         json!({"generation":self.generation,"connection_generation":self.connection,"closed":self.closed,"token_ready":self.token,"short_mode":2,"security_ready":(self.security>0 || self.force_refresh) && self.pending.is_none(),"report_ready":self.reports>0 && self.pending.is_none(),"pending":self.pending.as_ref().map(|p|&p.0),"configured_commands":["Custom.MacSigned"],"reports":{}})
     }
@@ -92,7 +103,7 @@ impl State {
             self.initialized = false;
             self.used.clear();
             self.pending = None;
-            return json!({"context_id":self.id,"boot_id":"synthetic-boot","profile":PROFILE,"qua":"V1_MAC_NQ_7.0.3_54395_GW_B","guid":GUID,"connection_generation":1,"detection_policy":"macos-fixed-no-hit-v1","detection_policy_revision":1});
+            return json!({"context_id":self.id,"boot_id":format!("synthetic-{}",self.boot),"profile":PROFILE,"qua":"V1_MAC_NQ_7.0.3_54395_GW_B","guid":GUID,"connection_generation":1,"detection_policy":"macos-fixed-no-hit-v1","detection_policy_revision":1});
         }
         assert!(!self.closed, "operation after close");
         let mut result = if path == "/api/sign/request" {
@@ -315,6 +326,21 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
             let mut lines = h.lines();
             let first = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
             let path = first[1].to_string();
+            if first[0] == "GET" && path == "/healthz" {
+                let body = json!({"code":0,"message":"OK","value":{"boot_id":format!("synthetic-{}",shared.lock().unwrap().boot)}})
+                    .to_string();
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                continue;
+            }
             assert_eq!(first[0], "POST");
             let headers = lines
                 .filter_map(|s| s.split_once(':'))
@@ -354,7 +380,15 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
                             .filter(|v| v.0 == op)
                             .map(|v| (v.1, v.2.clone()))
                     };
-                    let (status, out) = if let Some((status, message)) = rejection {
+                    let stale = (path == "/api/sign/request" && input["context_id"] != s.id)
+                        || (path.ends_with("/actions")
+                            && path != format!("/api/tong/macos/v1/contexts/{}/actions", s.id));
+                    let (status, out) = if stale {
+                        (
+                            404,
+                            json!({"code":1404,"message":"CONTEXT_OR_HANDLE_NOT_FOUND","value":null}),
+                        )
+                    } else if let Some((status, message)) = rejection {
                         (status, json!({"code":2409,"message":message,"value":null}))
                     } else {
                         let mut value = s.apply(&path, &input);
