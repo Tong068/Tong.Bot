@@ -265,8 +265,13 @@ impl Channel<'_> {
                 r.encryption == 2
                     && (command == crypto::ESTABLISH
                         || command == crypto::ACCESS
+                        || (self.session.profile == core::profile::Profile::Mac.id()
+                            && crypto::mac_channel_command(command))
                         || (command == crypto::REPORT
-                            && (r.body.is_empty() || r.return_code != 0))),
+                            && (r.body.is_empty()
+                                || r.return_code != 0
+                                || (is_task
+                                    && self.session.profile == core::profile::Profile::Mac.id())))),
                 "SSO_AUTHENTICATION_MISMATCH",
             )
             .map_err(unknown)?;

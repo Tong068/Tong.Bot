@@ -7,7 +7,12 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 
 pub const ESTABLISH: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey";
 pub const ACCESS: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureAccess";
+pub const A2_ESTABLISH: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Establish";
+pub const A2_ACCESS: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Access";
 pub const REPORT: &str = "trpc.o3.report.Report.SsoReport";
+pub fn mac_channel_command(command: &str) -> bool {
+    matches!(command, ESTABLISH | ACCESS | A2_ESTABLISH | A2_ACCESS)
+}
 pub fn encrypt(key: &[u8; 32], nonce: &[u8; 12], plain: &[u8]) -> Result<Vec<u8>> {
     check(plain.len() <= 65536, "SECURITY_BYTES")?;
     let c = Aes256Gcm::new_from_slice(key).unwrap();

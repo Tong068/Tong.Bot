@@ -13,6 +13,7 @@ pub const PROFILE: &str = "macos-x64-7.0.3-54395";
 pub const GUID: &str = "0123456789abcdef0123456789abcdef";
 pub const UIN: u32 = 12345678;
 pub const ESTABLISH: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey";
+pub const A2_ESTABLISH: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Establish";
 pub const REPORT: &str = "trpc.o3.report.Report.SsoReport";
 pub fn signature() -> String {
     let mut plain = [0u8; 96];
@@ -49,6 +50,10 @@ pub struct State {
     used: HashSet<(u64, u32)>,
     pending: Option<(String, String, u32)>,
     pub token: bool,
+    pub logged_in: bool,
+    pub force_refresh: bool,
+    pub empty_sign: bool,
+    pub task_command: Option<String>,
     /// Model the service restoring an authenticated token for this identity.
     pub cached_uin: Option<String>,
     pub security: usize,
@@ -63,7 +68,7 @@ pub struct State {
 }
 impl State {
     fn progress(&self) -> Value {
-        json!({"generation":self.generation,"connection_generation":self.connection,"closed":self.closed,"token_ready":self.token,"short_mode":2,"security_ready":self.security>0 && self.pending.is_none(),"report_ready":self.reports>0 && self.pending.is_none(),"pending":self.pending.as_ref().map(|p|&p.0),"configured_commands":["Custom.MacSigned"],"reports":{}})
+        json!({"generation":self.generation,"connection_generation":self.connection,"closed":self.closed,"token_ready":self.token,"short_mode":2,"security_ready":(self.security>0 || self.force_refresh) && self.pending.is_none(),"report_ready":self.reports>0 && self.pending.is_none(),"pending":self.pending.as_ref().map(|p|&p.0),"configured_commands":["Custom.MacSigned"],"reports":{}})
     }
     fn apply(&mut self, path: &str, v: &Value) -> Value {
         if path == "/api/tong/macos/v1/contexts" {
@@ -82,6 +87,8 @@ impl State {
             self.connection = 1;
             self.closed = false;
             self.identity.clear();
+            self.logged_in = false;
+            self.force_refresh = false;
             self.initialized = false;
             self.used.clear();
             self.pending = None;
@@ -117,7 +124,7 @@ impl State {
                 "sequence reused"
             );
             hex::decode(v["body"].as_str().unwrap()).unwrap();
-            json!({"sign":signature(),"token":"aabb","extra":"120166","callback":null,"generation":self.generation,"connection_generation":self.connection,"seq":seq})
+            json!({"sign":if self.empty_sign {String::new()} else {signature()},"token":"aabb","extra":"120166","callback":null,"generation":self.generation,"connection_generation":self.connection,"seq":seq})
         } else {
             assert_eq!(
                 path,
@@ -132,6 +139,8 @@ impl State {
                     if self.identity != identity {
                         self.generation += 1;
                         self.identity = identity.into();
+                        self.logged_in = false;
+                        self.force_refresh = false;
                         self.token = self.cached_uin.as_deref() == Some(identity);
                         self.security = if self.token { 0 } else { 2 };
                         self.pending = None;
@@ -140,6 +149,14 @@ impl State {
                         self.security = if self.token { 0 } else { 2 };
                         self.initialized = true;
                     }
+                    json!({"updated":true,"generation":self.generation})
+                }
+                "login_state" => {
+                    fields(v, &["op", "uin", "logged_in"]);
+                    assert_eq!(v["uin"], self.identity);
+                    self.logged_in = v["logged_in"].as_bool().unwrap();
+                    assert!(!self.logged_in || !self.identity.is_empty());
+                    self.force_refresh = self.logged_in;
                     json!({"updated":true,"generation":self.generation})
                 }
                 op @ ("next" | "report_next") => {
@@ -153,19 +170,28 @@ impl State {
                         || if report {
                             self.reports == 0
                         } else {
-                            self.security == 0
+                            self.security == 0 && !self.force_refresh
                         }
                     {
                         json!({"request":null})
                     } else {
                         if report {
                             self.reports -= 1;
+                        } else if self.force_refresh && self.security == 0 {
+                            self.force_refresh = false;
+                            self.security = 1;
                         }
-                        let command = if report { REPORT } else { ESTABLISH };
+                        let command = self.task_command.as_deref().unwrap_or(if report {
+                            REPORT
+                        } else if self.logged_in {
+                            A2_ESTABLISH
+                        } else {
+                            ESTABLISH
+                        });
                         let handle = uuid::Uuid::new_v4().to_string();
                         self.pending = Some((handle.clone(), op.into(), seq as u32));
                         self.used.insert((self.connection, seq as u32));
-                        json!({"request":{"handle":handle,"kind":if report {"report"} else {"security"},"command":command,"seq":seq,"body":"00ff","sign":signature(),"token":"","extra":"120166","connection_generation":self.connection}})
+                        json!({"request":{"handle":handle,"kind":if report {"report"} else {"security"},"command":command,"seq":seq,"body":"00ff","sign":if self.empty_sign {String::new()} else {signature()},"token":"","extra":"120166","connection_generation":self.connection}})
                     }
                 }
                 op @ ("complete" | "report_complete" | "security_failed") => {
@@ -211,19 +237,32 @@ impl State {
                                     "host_status",
                                     "host_reason",
                                     "sso_ret_code",
+                                    "sso_reserve_status",
                                     "response",
                                 ],
                             );
                             assert_eq!(o["kind"], "response");
                             if op == "security_failed" {
-                                assert!(o["host_status"] != 0 || o["sso_ret_code"] != 0);
+                                assert!(
+                                    o["host_status"] != 0
+                                        || o["sso_ret_code"] != 0
+                                        || (!o["sso_reserve_status"].is_null()
+                                            && (o["sso_reserve_status"]["field1"] != 0
+                                                || o["sso_reserve_status"]["field2"] != 0))
+                                );
                                 assert_eq!(o["response"], "");
                             }
                         }
                         if op == "security_failed" {
                             json!({"authenticated":false,"unknown":unknown,"retired":true})
                         } else {
-                            json!({"local_submitted":true,"host_success":!unknown && o["host_status"]==0,"sso_ret_code":o["sso_ret_code"],"callback_success":!unknown,"authenticated":false,"business_accepted":null,"unknown":unknown,"reason":null})
+                            let received = !unknown
+                                && o["host_status"] == 0
+                                && o["sso_ret_code"] == 0
+                                && (o["sso_reserve_status"].is_null()
+                                    || (o["sso_reserve_status"]["field1"] == 0
+                                        && o["sso_reserve_status"]["field2"] == 0));
+                            json!({"local_submitted":true,"host_success":if unknown {Value::Null} else {json!(o["host_status"]==0)},"sso_ret_code":o["sso_ret_code"],"sso_reserve_status":o["sso_reserve_status"],"receive_success":if unknown {Value::Null} else {json!(received)},"callback_success":if unknown {Value::Null} else {json!(received)},"authenticated":false,"business_accepted":null,"unknown":unknown,"reason":null})
                         }
                     }
                 }

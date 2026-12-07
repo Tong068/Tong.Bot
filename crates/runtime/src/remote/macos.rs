@@ -14,6 +14,7 @@ pub(super) struct Owner {
     connection: u64,
     attached: bool,
     pub uin: u32,
+    logged_in: bool,
     pub failed: bool,
     pending: Option<Pending>,
     journal: Option<(Arc<LogicalRequest>, Value)>,
@@ -103,6 +104,7 @@ impl Owner {
                     connection: 1,
                     attached: false,
                     uin: 0,
+                    logged_in: false,
                     failed: false,
                     pending: None,
                     journal: None,
@@ -191,7 +193,7 @@ impl Owner {
             return Ok(());
         }
         let p = &v["progress"];
-        let identity_change = op == "identity"
+        let identity_change = matches!(op, "identity" | "login_state")
             && input["uin"]
                 != if self.uin == 0 {
                     json!("")
@@ -228,20 +230,30 @@ impl Owner {
                 }),
             "SIGNING_RESPONSE_INVALID",
         )?;
-        if matches!(op, "identity" | "connection_reset") {
-            if op == "identity" {
+        if matches!(op, "identity" | "login_state" | "connection_reset") {
+            if matches!(op, "identity" | "login_state") {
                 check(
-                    number(v, "generation")? == generation,
+                    v["updated"] == true && number(v, "generation")? == generation,
                     "SIGNING_GENERATION_MISMATCH",
                 )?;
                 self.uin = input["uin"].as_str().unwrap_or("").parse().unwrap_or(0);
+                if identity_change {
+                    self.logged_in = false;
+                }
+                if op == "login_state" {
+                    self.logged_in = input["logged_in"].as_bool().ok_or(Error {
+                        code: "SIGNING_RESPONSE_INVALID",
+                    })?;
+                }
             } else {
                 check(
                     number(v, "connection_generation")? == connection,
                     "SIGNING_GENERATION_MISMATCH",
                 )?;
             }
-            self.pending = None;
+            if identity_change || op == "connection_reset" {
+                self.pending = None;
+            }
         }
         self.generation = generation;
         self.connection = connection;
@@ -281,16 +293,8 @@ impl Owner {
                             && r["handle"]
                                 .as_str()
                                 .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
-                            && if kind == TaskKind::Security {
-                                command == core::security::ESTABLISH
-                            } else {
-                                matches!(
-                                    command,
-                                    core::security::ESTABLISH
-                                        | core::security::ACCESS
-                                        | core::security::REPORT
-                                )
-                            },
+                            && (core::security::mac_channel_command(command)
+                                || (kind == TaskKind::Report && command == core::security::REPORT)),
                         "SIGNING_CALLBACK_BINDING",
                     )?;
                     let signature = self.signature(r, command, true)?;
@@ -328,11 +332,15 @@ impl Owner {
                 check(
                     v.get("business_accepted") == Some(&Value::Null)
                         && v["local_submitted"] == true
-                        && ["host_success", "callback_success"]
+                        && ["host_success", "receive_success", "callback_success"]
                             .iter()
                             .all(|key| v.get(*key).is_some_and(|v| v.is_boolean() || v.is_null()))
                         && v.get("sso_ret_code").is_some_and(|v| {
                             v.is_null() || v.as_i64().is_some_and(|v| i32::try_from(v).is_ok())
+                        })
+                        && v.get("sso_reserve_status").is_some_and(|v| {
+                            v.is_null()
+                                || serde_json::from_value::<SsoReserveStatus>(v.clone()).is_ok()
                         })
                         && v["unknown"].is_boolean()
                         && v["authenticated"].is_boolean(),
@@ -342,8 +350,10 @@ impl Owner {
             }
             _ => {}
         }
-        if matches!(op, "complete" | "report_complete" | "identity")
-            && (self.progress["security_ready"] == true || self.progress["report_ready"] == true)
+        if matches!(
+            op,
+            "complete" | "report_complete" | "identity" | "login_state"
+        ) && (self.progress["security_ready"] == true || self.progress["report_ready"] == true)
         {
             self.poll_at = Instant::now();
         }
@@ -366,13 +376,19 @@ impl Owner {
         Ok(())
     }
     fn signature(&self, v: &Value, command: &str, task: bool) -> Result<Signature> {
-        let sign = data(v, "sign", false)?;
+        let sign = data(v, "sign", true)?;
         let token = data(v, "token", task)?;
         let extra = data(v, "extra", false)?;
         let short = MAC_SHORT.lines().any(|s| s == command);
         let mode = number(&self.progress, "short_mode")?;
-        check(!short || mode != 0, "MAC_SIGNATURE_BYPASS_UNSUPPORTED")?;
-        core::profile::mac_signature::validate(&sign, if short && mode == 1 { 28 } else { 96 })?;
+        // Feature2 is evaluated by the SDK before short-mode selection.
+        if !sign.is_empty() {
+            check(!short || mode != 0, "MAC_SIGNATURE_BYPASS_UNSUPPORTED")?;
+            core::profile::mac_signature::validate(
+                &sign,
+                if short && mode == 1 { 28 } else { 96 },
+            )?;
+        }
         Ok(Signature {
             sign_hex: hex::encode(sign),
             token_hex: hex::encode(token),
@@ -407,6 +423,18 @@ impl Owner {
         }
         self.attached = true;
         self.poll_at = Instant::now();
+        Ok(())
+    }
+    pub async fn login_state(&mut self, logged_in: bool) -> Result<()> {
+        check(!logged_in || self.uin > 0, "LOGIN_ACCOUNT_MISMATCH")?;
+        self.action(json!({"op":"login_state","logged_in":logged_in,"uin":if self.uin==0 {String::new()} else {self.uin.to_string()}})).await?;
+        Ok(())
+    }
+    pub async fn login_verified(&mut self) -> Result<()> {
+        self.available()?;
+        if !self.logged_in {
+            self.login_state(true).await?;
+        }
         Ok(())
     }
     pub fn needs_signature(&self, mode: u8, command: &str) -> Result<bool> {
@@ -500,6 +528,9 @@ impl Owner {
             check(uin > 0 && uin <= u32::MAX as u64, "LOGIN_ACCOUNT_MISMATCH")?;
             self.identity(uin as u32).await?;
         }
+        if outcome["kind"] == "succeeded" {
+            self.login_state(true).await?;
+        }
         Ok(())
     }
     pub fn task_ready(&self) -> bool {
@@ -577,14 +608,22 @@ impl Owner {
                 && matches!(r.encryption, 1 | 2),
             "SIGNING_CALLBACK_BINDING",
         )?;
-        let host = host_status(r)?;
-        let outcome = json!({"kind":"response","host_status":host,"host_reason":0,"sso_ret_code":r.return_code,"response":hex::encode(&r.body)});
+        let reserve = reserve_status(r)?;
+        let received = r.return_code == 0 && reserve.is_none_or(|s| s.field1 == 0 && s.field2 == 0);
+        check(
+            !received || (r.error_message.is_empty() && r.error_trailer.is_empty()),
+            "SIGNING_RESPONSE_INVALID",
+        )?;
+        // A received TCP response has no host transport error. Keep SSO and
+        // reserve status separate so Tong.sign can compute receive_success.
+        let mut outcome = json!({"kind":"response","host_status":0,"host_reason":0,"sso_ret_code":r.return_code,"sso_reserve_status":reserve,"response":hex::encode(&r.body)});
         let action = match p.kind {
             TaskKind::Report => {
                 json!({"op":"report_complete","handle":p.callback["handle"],"outcome":outcome})
             }
-            TaskKind::Security if host != 0 || r.return_code != 0 => {
-                json!({"op":"security_failed","handle":p.callback["handle"],"outcome":{"kind":"response","host_status":host,"host_reason":0,"sso_ret_code":r.return_code,"response":""}})
+            TaskKind::Security if !received => {
+                outcome["response"] = json!("");
+                json!({"op":"security_failed","handle":p.callback["handle"],"outcome":outcome})
             }
             TaskKind::Security => {
                 json!({"op":"complete","handle":p.callback["handle"],"response":hex::encode(&r.body)})
@@ -592,7 +631,7 @@ impl Owner {
         };
         self.action(action).await?;
         check(
-            p.kind != TaskKind::Security || (host == 0 && r.return_code == 0),
+            p.kind != TaskKind::Security || received,
             "SECURITY_HOST_REJECTED",
         )
     }
@@ -645,30 +684,33 @@ impl Owner {
         Ok(())
     }
 }
-fn host_status(r: &core::sso::Response) -> Result<i32> {
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SsoReserveStatus {
+    field1: i32,
+    field2: i32,
+}
+fn reserve_status(r: &core::sso::Response) -> Result<Option<SsoReserveStatus>> {
     let fields = core::codec::decode(&r.reserve, 1000)?;
     let status = core::codec::blob(&fields, 22)?
         .map(|b| core::codec::decode(b, 32))
         .transpose()?;
-    let mut host = r.return_code;
-    if let Some(status) = status {
-        for tag in [1, 2] {
-            let raw = core::codec::scalar(&status, tag)?.unwrap_or(0);
-            check(
-                raw <= u32::MAX as u64 || raw >= 0xffffffff80000000,
-                "SIGNING_RESPONSE_INVALID",
-            )?;
-            let n = raw as u32 as i32;
-            if host == 0 {
-                host = n;
-            }
-        }
-    }
-    check(
-        host != 0 || (r.error_message.is_empty() && r.error_trailer.is_empty()),
-        "SIGNING_RESPONSE_INVALID",
-    )?;
-    Ok(host)
+    status
+        .map(|status| {
+            let signed = |tag| -> Result<i32> {
+                let raw = core::codec::scalar(&status, tag)?.unwrap_or(0);
+                check(
+                    raw <= u32::MAX as u64 || raw >= 0xffffffff80000000,
+                    "SIGNING_RESPONSE_INVALID",
+                )?;
+                Ok(raw as u32 as i32)
+            };
+            Ok(SsoReserveStatus {
+                field1: signed(1)?,
+                field2: signed(2)?,
+            })
+        })
+        .transpose()
 }
 fn packet_digest(command: &str, body: &[u8], signature: &Signature) -> [u8; 32] {
     Sha256::digest(

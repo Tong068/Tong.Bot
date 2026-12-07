@@ -969,6 +969,11 @@ impl Account {
                 let interval=sso::heartbeat_interval(&r.body,3).map_err(convert)?;let now=core::clock_micros().map_err(convert)?/1000;
                 if self.status.lock().await.heartbeat_count == 0 {tracing::info!(operation="login-timing",profile=self.profile.id(),phase="first_d2_heartbeat",elapsed_ms=heartbeat_at.elapsed().as_millis() as u64,requests=1,code="OK");}
                 if *saved_unverified {tracing::info!(operation="login-timing",profile=self.profile.id(),phase="saved_ticket_online",code="D2_AUTHENTICATED");*saved_unverified=false;}
+                if mac && self.status.lock().await.heartbeat_count == 0 {
+                    let mut guard=signer.lock().await;
+                    let owner=guard.as_mut().ok_or(Error{code:"CONTEXT_CLOSED"}).map_err(convert)?;
+                    crate::remote::cancellable(cancel,owner.mac_login_verified()).await.map_err(convert)?;
+                }
                 if let Some((_,proof))=recovery.take() {
                     // The QQ session is verified; subsequent security/business
                     // failures must never cause a login fallback.

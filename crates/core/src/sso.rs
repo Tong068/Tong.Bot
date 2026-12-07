@@ -344,7 +344,10 @@ fn security(r: &Request<'_>, signature: &Signature) -> Result<Vec<u8>> {
     let extra = decode(&signature.extra_hex)?;
     let token = decode(&signature.token_hex)?;
     if r.app_id == crate::profile::Profile::Mac.sub_app_id() {
-        crate::profile::mac_signature::validate(&sign, sign.len())?;
+        // Feature2 can disable only the signature bytes; retain token and extra.
+        if !sign.is_empty() {
+            crate::profile::mac_signature::validate(&sign, sign.len())?;
+        }
     } else {
         check(sign.len() == 48, "SIGNATURE_EMPTY")?;
     }
@@ -429,7 +432,8 @@ pub fn encode_sign_task(r: &Request<'_>, uin: u32, signature: &Signature) -> Res
         matches!(
             r.command,
             crate::security::REPORT | crate::security::ESTABLISH | crate::security::ACCESS
-        ),
+        ) || (wire_profile(r) == crate::profile::Profile::Mac
+            && crate::security::mac_channel_command(r.command)),
         "SSO_LIFECYCLE_COMMAND",
     )?;
     encode_v12_identity(r, None, security(r, signature)?, &uin.to_string())
@@ -588,6 +592,40 @@ pub fn registration_interval(body: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod task_wire_tests {
     use super::*;
+    #[test]
+    fn mac_disabled_signature_keeps_token_extra_and_linux_validation() {
+        let mut request = Request {
+            command: SEND,
+            sequence: 42,
+            body: b"body",
+            app_id: crate::profile::Profile::Mac.sub_app_id(),
+            device: "1234567890abcdef1234567890abcdef",
+            reserve: &[],
+            family: 1,
+        };
+        let signature = Signature {
+            sign_hex: String::new(),
+            token_hex: "aabb".into(),
+            extra_hex: "120166".into(),
+        };
+        let fields = codec::decode(&security(&request, &signature).unwrap(), 16).unwrap();
+        let sec = codec::decode(codec::blob(&fields, 24).unwrap().unwrap(), 16).unwrap();
+        assert_eq!(codec::blob(&sec, 1).unwrap(), Some(&b""[..]));
+        assert_eq!(codec::blob(&sec, 2).unwrap(), Some(&[0xaa, 0xbb][..]));
+        assert_eq!(codec::blob(&sec, 3).unwrap(), Some(&[0x12, 1, 0x66][..]));
+        for command in [crate::security::A2_ESTABLISH, crate::security::A2_ACCESS] {
+            request.command = command;
+            assert!(encode_sign_task(&request, 12345678, &signature).is_ok());
+            assert!(ordinary_command(command).is_err());
+        }
+        request.app_id = crate::profile::Profile::Linux.sub_app_id();
+        assert!(security(&request, &signature).is_err());
+        let linux = Signature {
+            sign_hex: "11".repeat(48),
+            ..signature
+        };
+        assert!(encode_sign_task(&request, 12345678, &linux).is_err());
+    }
     #[test]
     fn cold_sdk_tasks_preserve_identity_body_command_and_signature() {
         for command in [

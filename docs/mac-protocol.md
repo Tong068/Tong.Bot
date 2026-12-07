@@ -11,7 +11,7 @@
 | AppId / SubAppId | 1600001615 / 537403759 | 1600001602 / 537403747 |
 | QR SSO version / WtLogin app-client version | 19 / 13172，保持既有编码 | 5 / 13172；54395 是构建号 |
 | NT 平台 / OS / kernel | 7 / Linux / Linux，保持既有请求 | 5 / Mac / 22.6.0（模拟设备 Darwin） |
-| 签名 | 48 字节 | 按 Mac 短表与 short_mode 验证 28 / 96 字节结构 |
+| 签名 | 48 字节 | 按 Mac 短表与 short_mode 验证 28 / 96 字节结构；SDK feature2 关闭时透传空 sign |
 | Tong.sign 生命周期 | /api/tong/v1/contexts，generation/action envelope | /api/tong/macos/v1/contexts，flat action、opaque handle |
 | Tong.sign 宿主 | 完整安全/O3 要求 Linux x64 | Linux x64；其他宿主明确拒绝 |
 
@@ -44,7 +44,9 @@ Mac QR 解析 D1 的 DevInfo/URL/QrSig/GenInfo，按长度读取扩展 TLV，并
 | 收藏表情 / 旧群语音下载 | 原实现保留 | 明确拒绝 | MAC_CUSTOM_FACE_UNVERIFIED / MAC_LEGACY_PTT_UNVERIFIED；当前仅有 Linux 平台字段证据 |
 | 其他 OneBot 媒体/名册/历史/管理业务 | 原测试保留 | 共用已实现 Rust 结构和传输 | 未逐项进行 Mac 业务验收，原支持矩阵不是 Mac 实机保证 |
 
-Mac `short_mode=0` 下短签名 bypass 明确拒绝；不把空签名作为成功。Mac 必签命令集合独立，不使用 Linux reserve tag25 禁用其必签表。配置动态追加命令通过 Mac progress 更新；通用 sign 禁止所有 trpc.o3.*，仅 SDK 任务可以携带这些命令。
+Mac 签名响应允许 SDK feature2 关闭时的空 sign，仍严格保留 token/extra 及其身份归属；空 sign 不表示 token 或 QQ 会话认证成功。非空签名按短表及 short_mode 验证 28/96 字节结构，`short_mode=0` 的非空短表响应仍拒绝。Mac 必签命令集合独立，不使用 Linux reserve tag25 禁用其必签表。配置动态追加命令通过 Mac progress 更新；通用 sign 禁止所有 trpc.o3.*，仅 SDK 任务可以携带这些命令。
+
+2026-12-07 对齐 Tong.sign 提交 `361d261` 的登录/O3 契约：安全和报告任务均可使用 `SsoEstablishShareKey`、`SsoSecureAccess`、`SsoSecureA2Establish`、`SsoSecureA2Access`，报告另可使用 `SsoReport`。命令、正文、签名及句柄均采用服务端原始回执，不按回调时的登录状态改写。`170b994` 的 AES 替换及 `00ce2dd` 的 96 字节 token/熵源修正在服务内部完成，客户端不复刻算法。
 
 O3 的检测来源遵循 Tong.sign `macos-fixed-no-hit-v1`：Bot 仅发送 SDK 实际交付的报告。服务不执行原生 abort/image/sysctl 扫描，不生成 debug_detect/env_detect，不采集宿主进程清单；不能将该固定策略描述为“实际检测后未命中”。报告的本地回执、认证结果与 QQ 业务接受保持分开。
 
@@ -56,14 +58,14 @@ O3 的检测来源遵循 Tong.sign `macos-fixed-no-hit-v1`：Bot 仅发送 SDK �
 4. 绑定真实 QQ TCP 对象；首连接使用服务端 1，随后 connection_reset 取新连接代次。安全准备通过 next 领取；GetSecConf/获取 token 等均由 SDK 构造，Bot 不生成 token 或安全正文。冷连接上用 Mac app ID、SSO 版本字符串和原 sign/token/extra 封包。
 5. 需要签名时 POST /api/sign/request，提交 profile/context_id/generation/connection_generation/command/seq/body，Bearer、JSON 和固定 Idempotency-Key。Mac 不发送 operation、bind、dispatched、complete_login 或 initialize_account HTTP 动作。
 6. 展示 QR 后，扫码等待循环通过 owner 的到期/退避规则拉取安全和匿名报告，不能因 token_ready 而跳过报告。QR 的真实确认结果驱动 identity 更新；A1 前的新连接和新身份重做必要安全准备。EasyLogin 的 KeyExchange、请求加密和票据解析在 Bot 内完成。HTTP 成功/票据保存/安全 token 就绪都不等于 QQ 在线。
-7. 已解密票据进入账号连接，Mac SsoInfoSync 注册成功后发送 D2 心跳；只有有效匹配 D2 回包才标记 online。普通业务通过同一实例和 QQ 连接，签名失败即停止该发送。
-8. 在线串行安全/报告 pump 负责刷新及 O3。重连保留该 SDK owner、显式 connection_reset，旧 handle/连接无法完成当前任务；关闭先有限对账和 unknown 收尾，再 close。
+7. A1/EasyLogin/设备确认续接的成功结果显式发送 `login_state(logged_in=true, uin)`，由服务切换 A2 并排队强制设备 token 刷新；同账号已有 token 保留到新响应认证成功。只确认 QR、设置 identity、读取缓存 token 均不发送成功登录观察。保存票据直接恢复时，完成注册及首个匹配 D2 心跳后才通知；仅有效 D2 回包可标记 online。普通业务通过同一实例和 QQ 连接，签名失败即停止该发送。
+8. 在线串行安全/报告 pump 负责刷新及 O3。同账号登录观察不丢弃尚未完成的安全/报告句柄；HTTP 重试复用原键及正文。重连保留 SDK owner 和登录观察，显式 connection_reset，不重复触发登录刷新。身份切换清除旧登录观察；停止/注销先有限对账和 unknown 收尾，再用 close 丢弃服务端登录状态及通道，保留上下文的显式登出可使用 `login_state(logged_in=false, uin)`。
 
 ## 派发、结果未知与节流
 
 Mac 服务端 next 在 HTTP 回执前已标记 SDK submitted，这是 SDK 本地状态，不是 QQ 已写出的证明。Bot 保存独立 WriteState，只在实际 TCP write 后标记本地 dispatched；Mac 没有 Linux dispatched 动作。HTTP 缓存回执不授权重复 QQ 发送，已启动的 WriteState 不可重用。
 
-完成前检查同一 socket、handle、任务种类、lifecycle generation、connection_generation、seq、command、uin、SSO 版本、加密类型以及 60 秒本地期限。成功安全正文仅用 complete；已知 host/SSO 错误用 security_failed、空 response；报告保留原解包正文及 SSO/reserve tag22 的状态。host_status 依 SSO→第一个非零 reserve code 顺序选取，host_reason 在没有额外来源时为 0。报告回执的 host_success/callback_success/authenticated/business_accepted 分别保留含义，不当作 QQ 业务接受。
+完成前检查同一 socket、handle、任务种类、lifecycle generation、connection_generation、seq、command、uin、SSO 版本、加密类型以及 60 秒本地期限。成功安全正文仅用 complete；已知 SSO/reserve 错误用 security_failed、空 response。收到 TCP 响应时 host_status/host_reason 为 0，sso_ret_code 保留原值，reserve tag22 的有符号 field1/field2 原样放入 sso_reserve_status：子消息缺失为 null，子消息存在但缺整数时补 0。报告保留原解包正文及上述全部状态。回执的 host_success/receive_success/callback_success/authenticated/business_accepted 分别校验；状态全零的 `1000` 等无密文报告响应可完成回调，不能安装 token 或证明业务接受。
 
 超时、取消、未发送任务收尾、断线采用各自任务类型的 unknown 动作，旧/重复/过期 handle 不完成新任务。服务端安全密码学拒绝导致当前发送明确失败，不安装本地认证状态。普通业务由现有 delivery 状态表达写出未知，不自动重发。
 

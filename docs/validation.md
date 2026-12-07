@@ -1,5 +1,17 @@
 # 验证记录
 
+## Tong.sign 12 月 7 日协议适配（2026-12-07）
+
+只读核对 Tong.sign 当日提交 `170b994`、`361d261`、`00ce2dd`，在 Tong.Bot 的 master 上适配 Mac 登录观察、普通/A2 共享通道命令、SSO reserve tag22 状态透传和 feature2 关闭时的空签名。服务端 AES、签名 token 混合与熵源修正不需要客户端复刻。现行契约见 [Mac 协议支持](mac-protocol.md)。
+
+本地 HTTP/TCP 合成测试覆盖：QR 确认不冒充登录、A1/EasyLogin 成功通知、保存票据经注册和 D2 验证后触发强制刷新、缓存 token 保留、HTTP 原键重试、同账号通知保留未完成句柄、断线不重复通知、身份切换清除登录观察；四种通道命令和报告的空签名封包；reserve 状态缺失/缺字段/正负值/畸形输入；状态为零的无密文报告回执。Linux 签名长度和普通业务的 O3 禁入限制保持原检查。
+
+`cargo test --locked --workspace`：390 项通过，1 个需真实账号的只读探针按默认设置忽略。`cargo check --locked --workspace --all-targets --all-features`、`cargo fmt --all -- --check`、`git diff --check` 通过。Windows 媒体工具构建需 libclang，按 CI 固定版本 18.1.1 安装到忽略目录 `target/validation-python`，通过当前命令的 `LIBCLANG_PATH` 使用。日志位于 `target/tong-sign-adaptation-tests.log` 和 `target/tong-sign-adaptation-check.log`。
+
+未执行官方客户端对照、真实 Tong.sign/QQ 服务器验收或生产部署；本地合成回执不证明 QQ 接受新请求。Tong.sign 工作区未修改。
+
+0.1.1 发布前同步 Cargo workspace、Cargo.lock 和前端包版本；版本更新后 `cargo check --locked --workspace --all-targets --all-features`、格式与 diff 检查通过，前端 125 项测试及含类型检查的生产构建通过。发布产物由 `v0.1.1` 标签触发既有 GitHub Actions 流程构建。
+
 日期：2026-12-06（Asia/Shanghai）。当前后端为仓库根目录的 Rust Cargo workspace。当前签名模式为外部 API。本文下方“目录整理阶段”保留删除内置 sign 前的历史验证；早期其他后端的构建和在线验收不能作为当前 Rust 版本的验收证据。
 
 ## Mac 旧票据直接上线（2026-12-06）

@@ -390,6 +390,13 @@ impl Context {
         }
         self.owner()?.initialize_account().await
     }
+    /// Saved tickets count as a Mac login observation only after D2 verification.
+    pub(crate) async fn mac_login_verified(&mut self) -> Result<()> {
+        if let Some(mac) = &mut self.mac {
+            mac.login_verified().await?;
+        }
+        Ok(())
+    }
     pub async fn sign(
         &mut self,
         command: &str,

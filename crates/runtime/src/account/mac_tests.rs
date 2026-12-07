@@ -59,7 +59,11 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
     let alive = command == sso::ALIVE;
     let security = matches!(
         command,
-        core::security::ESTABLISH | core::login::easy::KEY_EXCHANGE | core::login::easy::EASY_LOGIN
+        core::security::ESTABLISH
+            | core::security::A2_ESTABLISH
+            | core::security::REPORT
+            | core::login::easy::KEY_EXCHANGE
+            | core::login::easy::EASY_LOGIN
     );
     let head = [
         seq.to_be_bytes().to_vec(),
@@ -117,7 +121,7 @@ async fn saved_mac_start_skips_easy_even_without_a1_and_can_send_signed_business
     mac_account_send(false, false, true, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn saved_mac_start_with_cached_token_only_needs_alive_register_and_heartbeat() {
+async fn saved_mac_start_with_cached_token_refreshes_after_verified_login() {
     mac_account_send(false, false, true, true).await;
 }
 async fn mac_account_send(
@@ -179,6 +183,7 @@ async fn mac_account_send(
             core::security::ESTABLISH,
             sso::sync::REQUEST,
             sso::D2_HEARTBEAT,
+            core::security::A2_ESTABLISH,
             sso::SEND,
         ] {
             if cached_token && expected == core::security::ESTABLISH {
@@ -209,12 +214,18 @@ async fn mac_account_send(
             let body = match command.as_str() {
                 sso::ALIVE => 4u32.to_be_bytes().to_vec(),
                 core::security::ESTABLISH => vec![1, 2, 3],
+                core::security::A2_ESTABLISH => {
+                    let state = sign_state.lock().unwrap();
+                    assert!(state.logged_in);
+                    vec![1, 2, 3]
+                }
                 sso::sync::REQUEST => {
                     let fields = codec::decode(&body, 128).unwrap();
                     assert_eq!(codec::scalar(&fields, 1).unwrap(), Some(735));
                     codec::bytes(7, codec::bytes(2, "register success"))
                 }
                 sso::D2_HEARTBEAT => {
+                    assert!(!sign_state.lock().unwrap().logged_in);
                     assert!(online_state.status().await.registered);
                     assert!(
                         !online_state.status().await.online,

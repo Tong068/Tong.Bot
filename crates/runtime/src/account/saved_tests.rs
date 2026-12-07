@@ -89,6 +89,22 @@ fn easy_reply(body: &[u8], rejected: bool) -> Vec<u8> {
     )
 }
 
+async fn drain_login_refresh(peer: &mut tokio::net::TcpStream) {
+    let mut refreshes = 0;
+    while peer.peek(&mut [0]).await.unwrap() != 0 {
+        let (seq, command, _) = request(peer).await;
+        assert_eq!(command, core::security::A2_ESTABLISH);
+        refreshes += 1;
+        assert!(
+            refreshes <= 1,
+            "only one forced refresh per login observation"
+        );
+        let _ = peer
+            .write_all(&response(seq, &command, vec![1, 2, 3]))
+            .await;
+    }
+}
+
 async fn saved_case(case: Case) {
     let f = fixture::fixture().await;
     let temp = tempfile::tempdir().unwrap();
@@ -191,6 +207,24 @@ async fn saved_case(case: Case) {
             while !observer.status().await.online {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            // The first verified login queues a forced device-token refresh.
+            // Finish it before testing a later transport-only reconnect.
+            let verified = observer.clone();
+            let ready = tokio::spawn(async move {
+                verified
+                    .request("Custom.MacSigned".into(), vec![])
+                    .await
+                    .unwrap()
+            });
+            let (seq, cmd, _) = request(&mut peer).await;
+            assert_eq!(cmd, core::security::A2_ESTABLISH);
+            peer.write_all(&response(seq, &cmd, vec![1, 2, 3]))
+                .await
+                .unwrap();
+            let (seq, cmd, _) = request(&mut peer).await;
+            assert_eq!(cmd, "Custom.MacSigned");
+            peer.write_all(&response(seq, &cmd, vec![])).await.unwrap();
+            ready.await.unwrap();
             drop(peer);
             peer = listener.accept().await.unwrap().0;
             for expected in [sso::ALIVE, sso::sync::REQUEST] {
@@ -205,11 +239,15 @@ async fn saved_case(case: Case) {
                 peer.write_all(&response(seq, &cmd, body)).await.unwrap();
             }
         }
-        assert_eq!(
-            peer.read(&mut [0]).await.unwrap(),
-            0,
-            "old socket must close before fallback"
-        );
+        if case == Case::KickedAfterOnline {
+            drain_login_refresh(&mut peer).await;
+        } else {
+            assert_eq!(
+                peer.read(&mut [0]).await.unwrap(),
+                0,
+                "old socket must close before fallback"
+            );
+        }
         if !case.fallback() {
             return commands;
         }
@@ -257,7 +295,11 @@ async fn saved_case(case: Case) {
                 break;
             }
         }
-        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        if case.online() {
+            drain_login_refresh(&mut peer).await;
+        } else {
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        }
         commands
     });
     account.start().await.unwrap();
@@ -304,6 +346,17 @@ async fn saved_case(case: Case) {
     );
     let state = f.state.lock().unwrap();
     assert!(state.closed);
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["op"] == "login_state" && v["logged_in"] == true)
+            .count(),
+        usize::from(
+            case.refreshed() || matches!(case, Case::KickedAfterOnline | Case::ReconnectRejected)
+        ),
+        "identity, cached token and rejected D2 observations must not imply login: {case:?}"
+    );
     assert_eq!(
         state
             .calls

@@ -149,6 +149,11 @@ async fn mac_qr_a1_identity_security_refresh_report_and_reconnect() {
     c.initialize_account().await.unwrap();
     assert_eq!(c.mac.as_ref().unwrap().generation, 2);
     assert_eq!(c.mac.as_ref().unwrap().connection, 2);
+    let refresh = c.next(seq).await.unwrap().unwrap();
+    assert_eq!(refresh.command, core::security::A2_ESTABLISH);
+    let response = send(&mut c, Some(&refresh), seq, &refresh.command, UIN, 0).await;
+    c.submit(&refresh, &response).await.unwrap();
+    seq += 1;
     f.state.lock().unwrap().reports = 1;
     due(&mut c);
     c.mac.as_mut().unwrap().report_next = true;
@@ -217,7 +222,240 @@ async fn mac_easy_uses_new_owner_identity_and_flat_actions() {
         seq += 1;
     }
     assert_eq!(c.mac.as_ref().unwrap().generation, 2);
+    assert!(c.mac.as_ref().unwrap().logged_in);
+    assert_eq!(
+        f.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["op"] == "login_state")
+            .count(),
+        1
+    );
     c.close().await;
+}
+
+#[tokio::test]
+async fn mac_login_observation_retries_once_preserves_pending_and_survives_reconnect() {
+    let f = fixture().await;
+    f.state.lock().unwrap().cached_uin = Some(UIN.to_string());
+    let mut c = open(&f, UIN).await;
+    assert!(c.token_ready());
+    assert!(!c.mac.as_ref().unwrap().logged_in);
+    f.state.lock().unwrap().security = 1;
+    let pending = c.next(1).await.unwrap().unwrap();
+    assert_eq!(pending.command, core::security::ESTABLISH);
+    f.state.lock().unwrap().lost = Some("login_state".into());
+    c.mac_login_verified().await.unwrap();
+    c.mac.as_ref().unwrap().validate_packet(&pending).unwrap();
+    {
+        let s = f.state.lock().unwrap();
+        let calls = s
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["op"] == "login_state")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert!(s.force_refresh);
+    }
+    let r = send(&mut c, Some(&pending), 1, &pending.command, UIN, 0).await;
+    c.submit(&pending, &r).await.unwrap();
+    let refresh = c.next(2).await.unwrap().unwrap();
+    assert_eq!(refresh.command, core::security::A2_ESTABLISH);
+    assert!(c.token_ready());
+    let r = send(&mut c, Some(&refresh), 2, &refresh.command, UIN, 0).await;
+    c.submit(&refresh, &r).await.unwrap();
+    c.mac.as_mut().unwrap().connected().await.unwrap();
+    c.mac_login_verified().await.unwrap();
+    assert!(!f.state.lock().unwrap().force_refresh);
+    assert!(c.mac.as_ref().unwrap().logged_in);
+    assert_eq!(
+        f.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(_, v, _)| v["op"] == "login_state")
+            .count(),
+        2
+    );
+    c.mac.as_mut().unwrap().login_state(false).await.unwrap();
+    assert!(!c.mac.as_ref().unwrap().logged_in);
+    f.state.lock().unwrap().security = 1;
+    due(&mut c);
+    c.mac.as_mut().unwrap().report_next = false;
+    assert_eq!(
+        c.next(3).await.unwrap().unwrap().command,
+        core::security::ESTABLISH
+    );
+    c.unresolved().await.unwrap();
+    c.mac.as_mut().unwrap().login_state(true).await.unwrap();
+    c.mac.as_mut().unwrap().identity(UIN + 1).await.unwrap();
+    assert!(!c.mac.as_ref().unwrap().logged_in);
+    assert!(!c.token_ready());
+    c.close().await;
+}
+
+#[tokio::test]
+async fn mac_all_sdk_channel_routes_and_empty_signatures_reach_the_wire() {
+    for command in [
+        core::security::ESTABLISH,
+        core::security::ACCESS,
+        core::security::A2_ESTABLISH,
+        core::security::A2_ACCESS,
+        core::security::REPORT,
+    ] {
+        for report in [false, true] {
+            if command == core::security::REPORT && !report {
+                continue;
+            }
+            let f = fixture().await;
+            let mut c = open(&f, UIN).await;
+            {
+                let mut s = f.state.lock().unwrap();
+                s.empty_sign = true;
+                s.task_command = Some(command.into());
+                if report {
+                    s.security = 0;
+                    s.reports = 1;
+                }
+            }
+            c.mac.as_mut().unwrap().report_next = report;
+            if report {
+                assert!(c.next(1).await.unwrap().is_none());
+                due(&mut c);
+                c.mac.as_mut().unwrap().report_next = true;
+            }
+            let p = c.next(2).await.unwrap().unwrap();
+            assert_eq!(p.command, command);
+            assert!(p.signature.sign_hex.is_empty());
+            let mut r = send(&mut c, Some(&p), 2, command, UIN, 0).await;
+            if report {
+                r.body = vec![0x10, 0];
+            }
+            c.submit(&p, &r).await.unwrap();
+            c.close().await;
+        }
+    }
+    let f = fixture().await;
+    let mut c = open(&f, UIN).await;
+    let mut seq = 1;
+    authenticate(&mut c, &mut seq).await;
+    f.state.lock().unwrap().empty_sign = true;
+    let signature = c
+        .sign(core::sso::SEND, b"body", seq, "fixture")
+        .await
+        .unwrap();
+    assert!(signature.sign_hex.is_empty());
+    assert_eq!(signature.token_hex, "aabb");
+    assert_eq!(signature.extra_hex, "120166");
+    let owner = c.mac.as_mut().unwrap();
+    owner.progress["short_mode"] = json!(0);
+    let short = MAC_SHORT.lines().next().unwrap();
+    let tuple = json!({"sign":"","token":"aabb","extra":"120166"});
+    assert!(owner.signature(&tuple, short, false).is_ok());
+    assert!(
+        owner
+            .signature(
+                &json!({"sign":"","token":"","extra":"120166"}),
+                short,
+                false
+            )
+            .is_err()
+    );
+    assert!(
+        owner
+            .signature(&json!({"sign":"","token":"aabb","extra":""}), short, false)
+            .is_err()
+    );
+    c.close().await;
+}
+
+#[tokio::test]
+async fn mac_reserve_status_preserves_signed_fields_absence_and_failed_security_body() {
+    use crate::core::codec::{bytes, uint};
+    for (reserve, expected, retcode, failed) in [
+        (vec![], Value::Null, 0, false),
+        (bytes(22, []), json!({"field1":0,"field2":0}), 0, false),
+        (
+            bytes(22, uint(2, (-7i64) as u64)),
+            json!({"field1":0,"field2":-7}),
+            0,
+            true,
+        ),
+        (
+            bytes(22, [uint(1, u32::MAX as u64), uint(2, 37)].concat()),
+            json!({"field1":-1,"field2":37}),
+            -9,
+            true,
+        ),
+    ] {
+        for report in [false, true] {
+            let f = fixture().await;
+            let mut c = open(&f, UIN).await;
+            if report {
+                f.state.lock().unwrap().security = 0;
+                f.state.lock().unwrap().reports = 1;
+                assert!(c.next(1).await.unwrap().is_none());
+                due(&mut c);
+                c.mac.as_mut().unwrap().report_next = true;
+            }
+            let p = c.next(2).await.unwrap().unwrap();
+            let mut r = send(&mut c, Some(&p), 2, &p.command, UIN, retcode).await;
+            r.reserve = reserve.clone();
+            if report {
+                r.body = vec![0x10, 0];
+            }
+            let result = c.submit(&p, &r).await;
+            assert_eq!(result.is_err(), failed && !report);
+            let s = f.state.lock().unwrap();
+            let (_, action, _) = s.calls.last().unwrap();
+            if report || failed {
+                assert_eq!(
+                    action["op"],
+                    if report {
+                        "report_complete"
+                    } else {
+                        "security_failed"
+                    }
+                );
+                assert_eq!(action["outcome"]["host_status"], 0);
+                assert_eq!(action["outcome"]["sso_ret_code"], retcode);
+                assert_eq!(action["outcome"]["sso_reserve_status"], expected);
+                assert_eq!(
+                    action["outcome"]["response"],
+                    if report { "1000" } else { "" }
+                );
+            } else {
+                assert_eq!(action["op"], "complete");
+            }
+            drop(s);
+            c.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn mac_malformed_reserve_cannot_be_reported_as_success() {
+    use crate::core::codec::{bytes, uint};
+    for reserve in [
+        bytes(22, uint(1, 1u64 << 32)),
+        bytes(22, bytes(2, [])),
+        [bytes(22, []), bytes(22, [])].concat(),
+        bytes(22, [uint(1, 0), uint(1, 1)].concat()),
+    ] {
+        let f = fixture().await;
+        let mut c = open(&f, UIN).await;
+        let p = c.next(1).await.unwrap().unwrap();
+        let mut r = send(&mut c, Some(&p), 1, &p.command, UIN, 0).await;
+        r.reserve = reserve;
+        let calls = f.state.lock().unwrap().calls.len();
+        assert!(c.submit(&p, &r).await.is_err());
+        assert_eq!(f.state.lock().unwrap().calls.len(), calls);
+        c.close().await;
+    }
 }
 #[tokio::test]
 async fn mac_http_loss_reuses_original_body_key_and_never_replays_socket() {
@@ -359,7 +597,9 @@ async fn mac_prepared_dispatched_mismatch_host_failure_and_report_unknown_are_di
             .unwrap()
             .calls
             .iter()
-            .any(|(_, v, _)| v["op"] == "security_failed" && v["outcome"]["host_status"] == 37)
+            .any(|(_, v, _)| v["op"] == "security_failed"
+                && v["outcome"]["host_status"] == 0
+                && v["outcome"]["sso_reserve_status"] == json!({"field1":37,"field2":0}))
     );
 }
 #[tokio::test]
