@@ -809,3 +809,161 @@ async fn configuration_failure_restores_bound_listener_and_preserves_token() {
     app.close().await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn other_accounts_connection_changes_preserve_existing_reverse_websocket() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_client(Config {
+        private_dir: temp.path().join(".private/onebot"),
+        ui_dir: temp.path().join("web"),
+        log_messages: false,
+        max_requests: 32,
+    })
+    .unwrap();
+    // Explicit readiness avoids a QQ session or signer in this transport fixture.
+    let watcher = app.adapters.watcher.lock().unwrap().take().unwrap();
+    watcher.abort();
+    let _ = watcher.await;
+    let manager = app.manager().unwrap();
+    let first = manager
+        .add("12345678".into(), "existing".into(), "test-kernel")
+        .await
+        .unwrap();
+    let second = manager
+        .add("23456789".into(), "new".into(), "test-kernel")
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = crate::router(app.clone());
+    let stop = app.stop.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+            .unwrap()
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let setup = client
+        .post(format!("{base}/admin/api/setup"))
+        .header("Origin", &base)
+        .header("X-Tong-Admin", "1")
+        .json(&json!({"username":"operator","password":"synthetic-test-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), 200);
+    let cookie = setup.headers()[reqwest::header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let csrf = setup.json::<Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request = |method: reqwest::Method, path: &str| {
+        client
+            .request(method, format!("{base}/admin/api{path}"))
+            .header("Origin", &base)
+            .header("X-Tong-Admin", "1")
+            .header("X-CSRF-Token", &csrf)
+            .header(reqwest::header::COOKIE, &cookie)
+    };
+    let reverse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let input = json!({
+        "name":"Yunzai-Tong","instanceId":first.to_string(),"kind":"reverse_ws",
+        "enabled":true,"url":format!("ws://{}",reverse_listener.local_addr().unwrap())
+    });
+    let created = request(reqwest::Method::POST, "/onebot/connections")
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    let record = manager.record_by_id(first).await.unwrap();
+    let mut settings = Settings::read(&app, &record).unwrap();
+    // Omit lifecycle metadata, which waits for a real authenticated QQ session.
+    settings.event_types = ["notice".into()].into();
+    configure(&app, record, settings, Some(1)).await.unwrap();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), reverse_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+    let original_stop = app.adapters.entries.lock().await[&first]
+        .running
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+
+    let mut new_input = input.clone();
+    new_input["instanceId"] = json!(second.to_string());
+    let created = request(reqwest::Method::POST, "/onebot/connections")
+        .json(&new_input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    assert!(
+        !original_stop.is_cancelled(),
+        "adding another account closed the old WS"
+    );
+    let created = created.json::<Value>().await.unwrap();
+    let id = created["id"].as_str().unwrap();
+    new_input["revision"] = created["revision"].clone();
+    new_input["url"] = json!("ws://127.0.0.1:12345/updated");
+    let updated = request(reqwest::Method::PUT, &format!("/onebot/connections/{id}"))
+        .json(&new_input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200);
+    assert!(
+        !original_stop.is_cancelled(),
+        "updating another account closed the old WS"
+    );
+    let updated = updated.json::<Value>().await.unwrap();
+    let deleted = request(reqwest::Method::DELETE, &format!("/onebot/connections/{id}"))
+        .json(&json!({"revision":updated["revision"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(
+        !original_stop.is_cancelled(),
+        "deleting another account closed the old WS"
+    );
+
+    // The same socket must still carry actions and responses after all changes.
+    socket
+        .send(WsMessage::Text(
+            json!({"action":"get_status","echo":"original-socket"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply.into_text().unwrap()).unwrap();
+    assert_eq!(reply["echo"], "original-socket");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), reverse_listener.accept())
+            .await
+            .is_err(),
+        "existing account unexpectedly established a replacement WS"
+    );
+    app.close().await.unwrap();
+    server.await.unwrap();
+}
