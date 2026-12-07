@@ -138,7 +138,11 @@ async fn login_failure_is_visible_and_delete_cleans_connections_and_persistent_d
         .await
         .unwrap();
     assert_eq!(connection.status(), 200);
-    assert!(tokio::net::TcpStream::connect(address).await.is_ok());
+    assert_eq!(
+        connection.json::<Value>().await.unwrap()["status"]["state"],
+        "waiting_login"
+    );
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
     let forbidden = http
         .delete(format!("{base}/instances/{id}"))
         .header("cookie", &cookie)

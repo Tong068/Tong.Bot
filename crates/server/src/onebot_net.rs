@@ -140,11 +140,93 @@ impl Running {
         }
     }
 }
+struct Adapter {
+    settings: Settings,
+    generation: Option<u64>,
+    running: Option<Running>,
+}
+impl Adapter {
+    async fn reconcile(&mut self, app: &Arc<App>, record: &Record, generation: Option<u64>) {
+        if self.generation == generation {
+            return;
+        }
+        if let Some(running) = self.running.take() {
+            running.stop().await;
+        }
+        self.generation = generation;
+        if generation.is_some() && !app.stop.is_cancelled() {
+            self.running = Some(restore_one(app, record, self.settings.clone()).await);
+        }
+    }
+    async fn stop(self) {
+        if let Some(running) = self.running {
+            running.stop().await;
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Adapters {
-    entries: AsyncMutex<HashMap<Uuid, Running>>,
+    entries: AsyncMutex<HashMap<Uuid, Adapter>>,
+    watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 impl Adapters {
+    pub(super) fn watch(app: &Arc<App>) {
+        // Subscribe before inspecting state so a concurrent login cannot be missed.
+        let mut events = app.events.subscribe();
+        let weak = Arc::downgrade(app);
+        let stop = app.stop.clone();
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = tick.tick() => {},
+                    event = events.recv() => match event {
+                        Ok(event) if matches!(event.kind.as_str(), "account" | "accounts-changed") => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => continue,
+                    },
+                }
+                let Some(app) = weak.upgrade() else { break };
+                let _gate = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    gate = app.connection_gate.lock() => gate,
+                };
+                let Ok(manager) = app.manager() else { break };
+                let mut entries = app.adapters.entries.lock().await;
+                for id in entries.keys().copied().collect::<Vec<_>>() {
+                    let Ok(mut record) = manager.record_by_id(id).await else {
+                        if let Some(adapter) = entries.remove(&id) {
+                            adapter.stop().await;
+                        }
+                        continue;
+                    };
+                    if record.pending_login && manager.online(&record).await {
+                        // Bind the newly authenticated UIN before handshaking;
+                        // this must also work without an open management page.
+                        manager.snapshot().await;
+                        let Ok(bound) = manager.record_by_id(id).await else {
+                            continue;
+                        };
+                        record = bound;
+                    }
+                    // Events only wake the watcher. Current verified account
+                    // state and connection generation remain authoritative.
+                    let generation = online_generation(&app, &record).await;
+                    entries
+                        .get_mut(&id)
+                        .unwrap()
+                        .reconcile(&app, &record, generation)
+                        .await;
+                }
+            }
+        });
+        *app.adapters.watcher.lock().unwrap() = Some(task);
+    }
     pub(super) async fn remove(&self, id: Uuid) {
         let entry = self.entries.lock().await.remove(&id);
         if let Some(entry) = entry {
@@ -152,11 +234,20 @@ impl Adapters {
         }
     }
     pub(super) async fn close(&self) {
+        let watcher = self.watcher.lock().unwrap().take();
+        if let Some(watcher) = watcher {
+            let _ = watcher.await;
+        }
         let items = std::mem::take(&mut *self.entries.lock().await);
         for entry in items.into_values() {
             entry.stop().await
         }
     }
+}
+async fn online_generation(app: &App, record: &Record) -> Option<u64> {
+    let status = app.manager.as_ref()?.active_status(record).await?;
+    (!record.pending_login && !record.transfer_suspended && status.online)
+        .then_some(status.generation)
 }
 fn settings_from_connections(rows: &[Value]) -> ApiResult<Settings> {
     let mut settings = Settings::default();
@@ -224,13 +315,21 @@ pub(super) async fn apply_tong_connections(
 pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Value) -> Value {
     let kind = row["kind"].as_str().unwrap_or("unknown");
     let enabled = row["enabled"] == true;
+    let online = online_generation(app, record).await.is_some();
     let entries = app.adapters.entries.lock().await;
-    let entry = entries.get(&record.id);
+    let entry = entries
+        .get(&record.id)
+        .and_then(|entry| entry.running.as_ref())
+        .filter(|_| online);
     let error = entry.and_then(|entry| *entry.stats.last_error.lock().unwrap());
     let (state, connected, transport) = if !enabled {
         ("disabled", false, kind)
+    } else if !online {
+        ("waiting_login", false, kind)
     } else if let Some(error) = error {
         ("error", false, error)
+    } else if entry.is_none() {
+        ("starting", false, kind)
     } else {
         match kind {
             "http_api" => {
@@ -271,6 +370,15 @@ pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Val
     json!({"id":row["id"],"name":row["name"],"kind":kind,"transport":transport,"instanceId":record.id,"state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),"configured":enabled,"error":error,"sent":0,"failures":0,"lost":0,"connections":entry.map_or(0,|e|e.stats.clients.load(Ordering::Relaxed))})
 }
 async fn apply_settings(app: &Arc<App>, record: Record, next: Settings) -> ApiResult<()> {
+    let generation = online_generation(app, &record).await;
+    configure(app, record, next, generation).await
+}
+async fn configure(
+    app: &Arc<App>,
+    record: Record,
+    next: Settings,
+    generation: Option<u64>,
+) -> ApiResult<()> {
     let mut entries = app.adapters.entries.lock().await;
     if app.stop.is_cancelled() {
         return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
@@ -280,21 +388,39 @@ async fn apply_settings(app: &Arc<App>, record: Record, next: Settings) -> ApiRe
         old.stop().await
     }
     let result = async {
-        let active = start(app.clone(), record.clone(), next.clone()).await?;
+        let active = if generation.is_some() {
+            Some(start(app.clone(), record.clone(), next.clone()).await?)
+        } else {
+            None
+        };
         if let Err(err) = store::write_private(
             &app.manager()?.root_for(&record),
             "onebot.json",
             &serde_json::to_vec(&next).unwrap(),
         ) {
-            active.stop().await;
+            if let Some(active) = active {
+                active.stop().await;
+            }
             return Err(err.into());
         }
-        entries.insert(record.id, active);
+        entries.insert(
+            record.id,
+            Adapter {
+                settings: next,
+                generation,
+                running: active,
+            },
+        );
         Ok(())
     }
     .await;
     if result.is_err() {
-        let prior = restore_one(&app, &record, old).await;
+        let mut prior = Adapter {
+            settings: old,
+            generation: None,
+            running: None,
+        };
+        prior.reconcile(app, &record, generation).await;
         entries.insert(record.id, prior);
     }
     result
@@ -316,7 +442,11 @@ async fn restore_one(app: &Arc<App>, record: &Record, s: Settings) -> Running {
     }
 }
 pub async fn restore(app: &Arc<App>) -> ApiResult<()> {
+    let _gate = app.connection_gate.lock().await;
     let mut entries = app.adapters.entries.lock().await;
+    if app.stop.is_cancelled() {
+        return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
+    }
     let records = app.manager()?.records().await;
     let configured = store::read_private(&app.config.private_dir, "onebot-connections.json")?
         .map(|bytes| {
@@ -342,7 +472,18 @@ pub async fn restore(app: &Arc<App>) -> ApiResult<()> {
                     "onebot.json",
                     &serde_json::to_vec(&settings).unwrap(),
                 )?;
-                entries.insert(record.id, restore_one(app, &record, settings).await);
+                if let Some(previous) = entries.remove(&record.id) {
+                    previous.stop().await;
+                }
+                let mut adapter = Adapter {
+                    settings,
+                    generation: None,
+                    running: None,
+                };
+                adapter
+                    .reconcile(app, &record, online_generation(app, &record).await)
+                    .await;
+                entries.insert(record.id, adapter);
             }
             Err(err) => tracing::warn!(
                 operation = "onebot-restore",
@@ -785,3 +926,8 @@ async fn report(ep: Endpoint) {
     };
     tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod transport_tests;

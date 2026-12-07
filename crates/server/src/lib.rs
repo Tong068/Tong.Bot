@@ -70,6 +70,7 @@ pub struct App {
 }
 #[derive(Clone)]
 pub struct RequestId(pub String);
+#[derive(Debug)]
 pub struct ApiError(pub &'static str, pub u16);
 impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
@@ -152,6 +153,7 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
         }
     });
     *app.reaper.lock().unwrap() = Some(reaper);
+    onebot_net::Adapters::watch(&app);
     Ok(app)
 }
 impl App {
