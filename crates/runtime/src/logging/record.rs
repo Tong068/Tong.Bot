@@ -362,6 +362,13 @@ impl LogRecord {
                 }
             }
         }
+        if let Some(fields) = d["unsupportedFields"].as_array() {
+            let fields: Vec<_> = fields.iter().filter_map(Value::as_u64).take(512).collect();
+            if !fields.is_empty() {
+                log.details
+                    .insert("unsupportedFields".into(), json!(fields));
+            }
+        }
         Some(log)
     }
 

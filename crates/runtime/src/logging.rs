@@ -72,7 +72,7 @@ pub fn init() -> Result<tracing_appender::non_blocking::WorkerGuard, Box<dyn std
     let _ = DROPPED.set(writer.error_counter());
     use std::io::IsTerminal;
     let terminal = std::io::stdout().is_terminal();
-    let format = std::env::var("TONG_LOG_FORMAT").unwrap_or_else(|_| "auto".into());
+    let format = std::env::var("TONG_LOG_FORMAT").unwrap_or_else(|_| "text".into());
     let json = match format.as_str() {
         "auto" => !terminal,
         "json" => true,

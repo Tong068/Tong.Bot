@@ -8,6 +8,8 @@
 
 发布版本同步为 0.1.2 后，Rust 全目标/全特性编译检查、格式检查、前端类型检查及生产构建通过。发布包由 `v0.1.2` 标签触发既有 GitHub Actions 流程生成。
 
+同日重新发布 0.1.2：程序及 Compose 默认改为 `TONG_LOG_FORMAT=text`；修正图片附带 ExtraInfo、匿名发送者信息和普通 GeneralFlags 时误报未解析内容，保留真正未知内容、畸形字段和未展开长消息的提示，并在日志详情中提供字段编号。Rust 全工作区 408 项测试通过、1 项真实探针默认忽略，全目标/全特性编译、格式及 diff 检查通过；临时实例验证未设置格式时的重定向输出为文本，以及显式 text/json/auto 三种模式。未执行真实 QQ 收发验收。
+
 ## Tong.sign 12 月 7 日协议适配（2026-12-07）
 
 只读核对 Tong.sign 当日提交 `170b994`、`361d261`、`00ce2dd`，在 Tong.Bot 的 master 上适配 Mac 登录观察、普通/A2 共享通道命令、SSO reserve tag22 状态透传和 feature2 关闭时的空签名。服务端 AES、签名 token 混合与熵源修正不需要客户端复刻。现行契约见 [Mac 协议支持](mac-protocol.md)。

@@ -10,6 +10,50 @@ const OWNER: &str = "12345678";
 const SENDER: u32 = 3457153885;
 
 #[tokio::test]
+async fn image_metadata_is_not_published_as_unparsed_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = Events::new().scoped("image-account");
+    let account = Account::new(temp.path().join(".private"), events.clone(), true);
+    let message = core::message::decode(
+        &[
+            b(1, [u(1, SENDER.into()), b(8, u(1, 123456))].concat()),
+            b(2, [u(1, 82), u(4, 1), u(5, 1), u(6, 100)].concat()),
+            b(
+                3,
+                b(
+                    1,
+                    [
+                        b(2, b(8, [b(2, "picture.jpg"), b(13, [7; 16])].concat())),
+                        b(2, b(16, b(1, "sender info"))),
+                        b(2, b(37, u(6, 0))),
+                    ]
+                    .concat(),
+                ),
+            ),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    account
+        .publish_received(
+            OWNER,
+            1,
+            message,
+            Ok(Some(json!({"post_type":"message","message_id":1}))),
+            &mut VecDeque::new(),
+        )
+        .await;
+    let log = events.recent_logs().pop().unwrap();
+    assert_eq!(log.summary, "[图片]");
+    assert_eq!(
+        log.content.as_deref(),
+        Some("{image:07070707070707070707070707070707}")
+    );
+    assert_eq!(log.details["completeText"], true);
+    assert!(!serde_json::to_string(&log).unwrap().contains("未解析"));
+}
+
+#[tokio::test]
 async fn image_log_reaches_web_and_terminal_projection_and_respects_content_switch() {
     for enabled in [true, false] {
         let temp = tempfile::tempdir().unwrap();

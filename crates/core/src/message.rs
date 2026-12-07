@@ -437,6 +437,23 @@ fn element(field: &Field, text: &mut String) -> Result<(Segment, bool)> {
         }),
     }
 }
+// ICQQ separates ExtraInfo (16) and anonymous sender metadata (21) from
+// content. GeneralFlags (37) is metadata unless it references a long message.
+// Do not hide unknown fields, malformed metadata, or an unexpanded long message.
+fn is_message_metadata(field: &Field) -> bool {
+    if !matches!(field.number, 16 | 21 | 37) {
+        return false;
+    }
+    let Value::Bytes(raw) = &field.value else {
+        return false;
+    };
+    let Ok(part) = fields(raw) else {
+        return false;
+    };
+    field.number != 37
+        || (matches!(codec::scalar(&part, 6), Ok(None | Some(0)))
+            && matches!(codec::blob(&part, 7), Ok(None | Some([]))))
+}
 fn display_name(f: &[Field], n: u32) -> Result<Option<String>> {
     codec::blob(f, n)?
         .filter(|b| !b.is_empty())
@@ -803,6 +820,9 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
             continue;
         };
         for field in &inner {
+            if is_message_metadata(field) {
+                continue;
+            }
             if matches!(field.number, 4 | 8 | 19)
                 && let Value::Bytes(raw) = &field.value
             {
@@ -978,7 +998,7 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
             unsupported_fields.push(0);
         }
     }
-    if count == 0 {
+    if segments.is_empty() && unsupported_fields.is_empty() {
         unsupported_fields.push(0);
     }
     Ok(Message {

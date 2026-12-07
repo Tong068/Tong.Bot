@@ -173,6 +173,15 @@ fn text_formatter_is_one_line_and_json_retains_diagnostic_fields() {
 }
 
 #[test]
+fn unparsed_message_details_retain_only_numeric_field_ids() {
+    let events = Events::new();
+    events.publish("message", json!({"kind":"group","logSummary":"[图片][未解析消息]","completeText":false,"unsupportedFields":[37,99,"private-token",{"raw":"private-payload"}]}));
+    let log = events.recent_logs().pop().unwrap();
+    assert_eq!(log.details["unsupportedFields"], json!([37, 99]));
+    assert!(!serde_json::to_string(&log).unwrap().contains("private-"));
+}
+
+#[test]
 fn terminal_message_uses_icqq_group_and_image_tokens() {
     let buffer = Buffer::default();
     let subscriber = tracing_subscriber::fmt()
