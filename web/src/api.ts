@@ -3,6 +3,7 @@ import type { ActionDescriptor, ConnectionInput, ConnectionView, InstanceStatus,
 export const API_ROOT = '/admin/api';
 export interface SignSettings { url: string; hasToken: boolean; configured: boolean; revision: number }
 export interface SignInput { url: string; token?: string; revision: number }
+export interface MusicSettings { musicSignUrl: string; defaultUrl: string; revision: number }
 export interface AuthSession { csrf: string; username: string }
 let csrf: string | undefined;
 export function setCsrf(value?: string) { csrf = value; }
@@ -86,6 +87,8 @@ export const api = {
   setup: (username: string, password: string) => post<AuthSession & { initialized: boolean }>('/setup', { username, password }),
   changePassword: (currentPassword: string, newPassword: string) => post<void>('/auth/password', { currentPassword, newPassword }),
   signSettings: () => request<SignSettings>('/settings/sign'),
+  musicSettings: () => request<MusicSettings>('/settings/music'),
+  saveMusicSettings: (value: Pick<MusicSettings, 'musicSignUrl' | 'revision'>) => request<MusicSettings>('/settings/music', { method: 'PUT', body: JSON.stringify(value) }),
   saveSignSettings: (value: SignInput) => request<SignSettings>('/settings/sign', { method: 'PUT', body: JSON.stringify(value) }),
   testSignSettings: (value: SignInput, signal?: AbortSignal) => request<{ healthy: boolean; profile: string }>('/settings/sign/test', { method: 'POST', body: JSON.stringify(value), signal, timeoutMs: 12_000 }),
   logout: () => post<void>('/auth/logout'),
@@ -127,6 +130,14 @@ const statusErrors: Record<string, string> = {
   admin_login_rate_limit: '尝试次数过多，请一分钟后重试。',
   admin_origin_rejected: '访问地址与管理台配置不一致，请使用部署时配置的地址。',
   sign_url_invalid: '请填写签名服务的 HTTP(S) 根地址，不要包含账号、查询参数或接口路径。',
+  music_sign_url_invalid: '请填写完整的 HTTP(S) 音卡 API 地址，可包含接口路径和查询参数，不支持用户名、密码或片段。',
+  music_revision_conflict: '音卡配置已被其他页面修改，请重新读取后再保存。',
+  music_segment_invalid: '音卡参数无效：请提供平台和歌曲 ID，或完整的链接、音频地址和标题。',
+  music_sign_http_rejected: '音卡 API 返回失败状态，请检查服务和 API 地址中的密钥。',
+  music_sign_http_io: '无法连接音卡 API，请检查地址及网络。',
+  music_sign_timeout: '音卡 API 请求超时。',
+  music_sign_card_invalid: '音卡 API 未返回有效的 JSON 卡片。',
+  music_sign_card_size: '音卡 API 返回的卡片超过 64 KiB 限制。',
   connection_url_invalid: '签名服务地址无效，请填写 HTTP(S) 根地址。',
   credential_invalid: 'Tong.sign 密钥需要 4–256 位可见 ASCII 字符。',
   sign_protocol_removed: '旧签名协议已移除，请重新配置 Tong.sign 地址和密钥。',

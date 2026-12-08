@@ -32,6 +32,7 @@ mod live_reads;
 mod media;
 mod message_ops;
 mod misc;
+mod music;
 mod operations;
 mod owner_actions;
 mod packet;
@@ -1357,6 +1358,7 @@ async fn execute(
                                 | "video"
                                 | "reply"
                                 | "json"
+                                | "music"
                                 | "xml"
                         )
                     )
@@ -1364,9 +1366,15 @@ async fn execute(
             {
                 return Err(failed(100, "PRIVATE_SEGMENT_UNSUPPORTED"));
             }
+            media::validate_parts(&parts)?;
             let ordinary: Vec<_> = parts
                 .iter()
-                .filter(|p| !matches!(p["type"].as_str(), Some("image" | "record" | "video")))
+                .filter(|p| {
+                    !matches!(
+                        p["type"].as_str(),
+                        Some("image" | "record" | "video" | "music")
+                    )
+                })
                 .cloned()
                 .collect();
             outgoing(&root, group, &ordinary, private)?;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, KeyRound, Radio, RefreshCw, Save, Settings2 } from 'lucide-react';
+import { Check, KeyRound, Music, Radio, RefreshCw, Save, Settings2 } from 'lucide-react';
+import { MusicSettingsPanel } from './MusicSettings';
 import { api, errorText, type SignInput, type SignSettings } from './api';
 import { PasswordField, SignFields, passwordError } from './FormFields';
 import { ThemeToggle } from './tong/components/theme-toggle';
@@ -44,9 +45,10 @@ export function Settings({ username, onPasswordChanged, onSignSaved }: { usernam
   const [reset, setReset] = useState(0);
   const resource = useResource(api.signSettings, true, 0); const reload = useOperation(); const [editing, setEditing] = useState<SignSettings | null>(null); const [tab, setTab] = useState('sign'); const [message, setMessage] = useState('');
   useEffect(() => { if (resource.data && !editing) setEditing(resource.data); }, [resource.data, editing]);
-  return <><div className="page-heading"><div><h1 id="page-title" tabIndex={-1}>系统设置</h1><p>签名服务、管理账号与界面外观</p></div></div>
-    <div className="settings-layout"><nav aria-label="设置分类" className="settings-nav">{[{ id: 'sign', title: '签名服务', icon: Radio }, { id: 'security', title: '账号安全', icon: KeyRound }, { id: 'appearance', title: '界面外观', icon: Settings2 }].map(item => <button key={item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}><item.icon size={18} />{item.title}</button>)}</nav>
+  return <><div className="page-heading"><div><h1 id="page-title" tabIndex={-1}>系统设置</h1><p>签名服务、音乐卡片、管理账号与界面外观</p></div></div>
+    <div className="settings-layout"><nav aria-label="设置分类" className="settings-nav">{[{ id: 'sign', title: '签名服务', icon: Radio }, { id: 'music', title: '音乐卡片', icon: Music }, { id: 'security', title: '账号安全', icon: KeyRound }, { id: 'appearance', title: '界面外观', icon: Settings2 }].map(item => <button key={item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}><item.icon size={18} />{item.title}</button>)}</nav>
     <section className="panel settings-panel">
+    {tab === 'music' && <MusicSettingsPanel />}
     {tab === 'sign' && <><div className="panel-title"><h2>签名服务</h2><Button variant="ghost" size="sm" disabled={resource.loading || reload.busy} onClick={() => void reload.run(async () => { const next = await api.signSettings(); resource.replace(() => next); setEditing(next); setReset(value => value + 1); setMessage(''); })}><RefreshCw size={14} />{resource.loading || reload.busy ? '正在读取…' : '重新读取'}</Button></div><p className="form-description">保存后立即应用。更换服务前请先停止运行中的账号。</p><Notice kind="error">{reload.error || resource.error}</Notice><Notice kind="success">{message}</Notice>{!editing && <p role="status">{resource.loading ? '正在读取签名配置…' : '配置暂不可用，请重新读取。'}</p>}{editing && <SignForm key={`${editing.revision}:${reset}`} value={editing} onSaved={next => { resource.replace(() => next); setEditing(next); setMessage('签名配置已保存并应用，重启后会自动恢复。'); onSignSaved(); }} />}</>}
     {tab === 'security' && <><h2>管理员账号</h2><p className="form-description">当前账号：{username}。修改密码后，所有浏览器需要重新登录。</p><PasswordSettings onChanged={onPasswordChanged} /></>}
     {tab === 'appearance' && <><h2>界面外观</h2><p className="form-description">使用 Tong 的浅紫主题，主题和导航偏好保存在当前浏览器。</p><div className="tong-appearance-options"><ThemeToggle /><label className="check"><input type="checkbox" checked={appearance.sidebarPinned} onChange={event => setAppearance({ sidebarPinned: event.target.checked })} />钉住侧栏展开</label><div className="form-actions"><Button variant="outline" onClick={() => layout.setEditing(true)}>编辑导航</Button><Button variant="ghost" onClick={layout.reset}>恢复默认导航</Button></div></div><div className="settings-about"><h3>关于界面</h3><p>Tong.Bot 使用来自 SnowLuma 的主题与基础控件，业务页面连接 Tong.Bot 管理 API。</p><a href="/admin/licenses/SnowLuma-LICENSE.txt" target="_blank" rel="noreferrer">查看 SnowLuma 原始许可</a></div></>}

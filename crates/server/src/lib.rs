@@ -59,6 +59,7 @@ pub struct App {
     uploads: Arc<debug::Uploads>,
     connection_gate: AsyncMutex<()>,
     settings: AsyncMutex<Option<settings::SignConfig>>,
+    music_settings: AsyncMutex<settings::music::MusicConfig>,
     sign_health: AsyncMutex<sign_health::Health>,
     config: Config,
     events: Events,
@@ -119,6 +120,7 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
     )?);
     let admin = Some(Arc::new(admin::AdminAuth::open(&root)?));
     let settings = settings::load(&root)?;
+    let music_settings = settings::music::load(&root)?;
     if let Some(saved) = &settings {
         *manager
             .as_ref()
@@ -136,6 +138,7 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
         uploads: Default::default(),
         connection_gate: Default::default(),
         settings: AsyncMutex::new(settings),
+        music_settings: AsyncMutex::new(music_settings),
         sign_health: Default::default(),
         http_slots: Arc::new(Semaphore::new(config.max_requests)),
         config,

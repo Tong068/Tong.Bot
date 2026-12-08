@@ -303,18 +303,28 @@ pub(super) async fn send_mixed(
     let root = manager.root_for(r);
     let account = manager.account(Some(r.id)).await.map_err(from_error)?;
     let generation = account.status().await.generation;
-    let (batches, files) = mixed_batches(parts)?;
+    let (mut batches, files) = mixed_batches(parts)?;
     for batch in &batches {
         if let MixedBatch::Ordinary(parts) = batch {
             media::validate_parts(parts)?;
             let plain: Vec<_> = parts
                 .iter()
-                .filter(|p| !matches!(p["type"].as_str(), Some("image" | "record" | "video")))
+                .filter(|p| {
+                    !matches!(
+                        p["type"].as_str(),
+                        Some("image" | "record" | "video" | "music")
+                    )
+                })
                 .cloned()
                 .collect();
             if !plain.is_empty() {
                 outgoing(&root, peer.into(), &plain, group.is_none())?;
             }
+        }
+    }
+    for batch in &mut batches {
+        if let MixedBatch::Ordinary(parts) = batch {
+            music::prepare(app, parts).await?;
         }
     }
     // Validate every local file before any upload or chat publication.

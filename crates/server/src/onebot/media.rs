@@ -217,6 +217,9 @@ pub(super) fn validate_parts(parts: &[Value]) -> Result<(), Value> {
     let mut count = 0;
     for part in parts {
         let kind = part["type"].as_str().unwrap_or("");
+        if kind == "music" {
+            music::payload(&part["data"])?;
+        }
         if !matches!(kind, "image" | "record" | "video") {
             continue;
         }
@@ -265,6 +268,7 @@ async fn prepare_inner(
     quote: Option<(u32, u32)>,
 ) -> Result<Vec<core::message::OutgoingSegment>, Value> {
     validate_parts(parts)?;
+    music::prepare(app, parts).await?;
     let manager = app.manager.as_ref().unwrap();
     let root = manager.root_for(r);
     let account = manager.account(Some(r.id)).await.map_err(from_error)?;

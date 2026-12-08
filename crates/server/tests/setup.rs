@@ -65,6 +65,152 @@ async fn login(http: &Client, base: &str, password: &str) -> (String, String) {
     (cookie, data["csrf"].as_str().unwrap().to_owned())
 }
 
+#[tokio::test]
+async fn music_settings_require_admin_and_survive_restart_with_revision_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let (app, base, task) = launch(root.path()).await;
+    let route = format!("{base}/admin/api/settings/music");
+    assert_eq!(http.get(&route).send().await.unwrap().status(), 401);
+    let password = "music-fixture-password";
+    let response = write(
+        &http,
+        &base,
+        Method::POST,
+        "/setup",
+        "",
+        "",
+        json!({"username":"operator","password":password}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let data: Value = response.json().await.unwrap();
+    let csrf = data["csrf"].as_str().unwrap();
+    let initial: Value = http
+        .get(&route)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["musicSignUrl"], "");
+    assert_eq!(
+        initial["defaultUrl"],
+        "https://api-arksign.9e.nz:442/music_card/card?key=snowluma-wing-tong"
+    );
+    assert_eq!(initial["revision"], 0);
+    let endpoint = "https://example.invalid:442/music_card/card?key=fixture%2Bkey";
+    let save = json!({"musicSignUrl":format!("  {endpoint}  "),"revision":0});
+    assert_eq!(
+        write(
+            &http,
+            &base,
+            Method::PUT,
+            "/settings/music",
+            &cookie,
+            "",
+            save.clone()
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    let response = write(
+        &http,
+        &base,
+        Method::PUT,
+        "/settings/music",
+        &cookie,
+        csrf,
+        save.clone(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let saved: Value = response.json().await.unwrap();
+    assert_eq!(saved["musicSignUrl"], endpoint);
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(
+        write(
+            &http,
+            &base,
+            Method::PUT,
+            "/settings/music",
+            &cookie,
+            csrf,
+            save
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+    assert_eq!(
+        write(
+            &http,
+            &base,
+            Method::PUT,
+            "/settings/music",
+            &cookie,
+            csrf,
+            json!({"musicSignUrl":"ftp://example.invalid","revision":1})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        422
+    );
+    app.close().await.unwrap();
+    task.await.unwrap();
+    drop(app);
+    let (app, base, task) = launch(root.path()).await;
+    let (cookie, csrf) = login(&http, &base, password).await;
+    let restored: Value = http
+        .get(format!("{base}/admin/api/settings/music"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored, saved);
+    let reset = write(
+        &http,
+        &base,
+        Method::PUT,
+        "/settings/music",
+        &cookie,
+        &csrf,
+        json!({"musicSignUrl":"","revision":1}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(reset.status(), 200);
+    let reset: Value = reset.json().await.unwrap();
+    assert_eq!(reset["musicSignUrl"], "");
+    assert_eq!(reset["revision"], 2);
+    app.close().await.unwrap();
+    task.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_signing_contexts() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

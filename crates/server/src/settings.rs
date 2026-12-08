@@ -3,6 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use tong_runtime::remote::Endpoint;
 use zeroize::Zeroizing;
+pub(super) mod music;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -122,6 +123,7 @@ pub(super) fn load(root: &std::path::Path) -> core::Result<Option<SignConfig>> {
 }
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
+        .merge(music::routes())
         .route("/admin/api/settings/sign", get(read).put(save))
         .route("/admin/api/settings/sign/test", post(test))
 }
