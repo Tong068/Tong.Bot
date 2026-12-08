@@ -119,6 +119,8 @@ impl Endpoint {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| Error {
                 code: "HTTP_INIT_FAILED",

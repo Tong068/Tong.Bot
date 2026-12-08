@@ -7,14 +7,61 @@
 - Protobuf 的消息、通知、群列表、好友和成员分页解码使用借用切片。嵌套字段引用原始包，最终业务对象仍独立持有数据。现有需要修改字段的接口继续提供拥有所有权的解码。
 - 编码字段按实际长度一次分配；未加密 SSO 数据直接借用输入，压缩数据直接解压原始切片。网络收包在解码完成后立即释放原始帧。
 - 名单缓存保留 60 秒，到期主动释放；每账号最多 16 项、估算 4 MiB，所有账号共享估算 32 MiB 预算。超过预算的查询仍完整返回，只跳过缓存。预算计算包括字符串容量、向量容量和 JSON 对象开销，不是整个进程的硬内存上限；调用方正在使用的快照不在缓存预算之内。
-- SQLite 每个连接的页缓存目标为 256 KiB；每账号最多保留 1 个空闲连接，进程最多保留 64 个。维护任务每 30 秒回收已空闲 60 秒的连接，活跃请求继续使用现有事务与连接。缓存变小可能增加大历史查询的磁盘读取。
+- SQLite 每个连接的页缓存目标为 256 KiB；每账号最多保留 1 个空闲连接，进程最多保留 16 个。每连接 lookaside 调整为 64 个 128 B 槽位，较大分配仍使用 SQLite 分配器。维护任务每 30 秒回收已空闲 60 秒的连接，活跃请求继续使用现有事务与连接。缓存变小可能增加大历史查询的磁盘读取。
 - 日志仍保留最近 2000 条，历史事件和管理台快照共享日志对象。无人订阅时跳过 OneBot 调试事件的 JSON 克隆及脱敏副本；32 KiB 事件限制通过计数写入器检查，不再先分配序列化缓冲区。
 - HTTP 下载和内存文件分块共享 `Bytes` 存储，保留原有长度、摘要和断点续传校验。图片上传在读取文件前检查 8 MiB 上限，避免先加载最大 1.5 GiB 的通用上传文件再拒绝。文件上传组帧后提前释放输入块。
 - 服务和桌面客户端默认使用 `min(可用 CPU 数, 4)` 个 Tokio 工作线程，保留 `TOKIO_WORKER_THREADS` 显式覆盖；阻塞工作线程最多 32 个，空闲 5 秒退出。媒体编解码子进程最多并行 2 个，排队最多 45 秒；大量并发转码会增加等待时间。
+- 账号通知环及 OneBot 活动环在首次订阅时创建，最后一个订阅者离开后回收；仍保留原来的 128 项容量、慢消费者缺口和账号隔离。无人订阅账号内部消息通知时跳过 JSON 深拷贝。
+- QR、设备确认和恢复登录的大型 future 单独装箱，上线后释放登录阶段的空间。消息写库共享 `Arc<Message>`，提交后才发布；取消期间仍持有数据库、账号目录和内存额度。
+- 所有账号共享 8 MiB 的解码中消息估算预算和 8 MiB 的已打包数据预算。解码额度根据完整展开后的字符串、卡片、引用消息、资源及容量估算；单条超额消息独占全部额度，仍完整处理。至少 4 KiB 的大包先试压缩 2 KiB，收益足够时再快速无损 DEFLATE；超出已打包预算的数据写入账号私有目录的匿名临时文件，每个账号复用一个文件并回收空洞。读取后逐字节还原，不截断消息。
+- 原始 FIFO、打包中任务、已打包 FIFO、等待解码任务及昵称查询共同受每账号 64 条限制，写库中最多另有 1 条，与原来的处理容量一致。原始 FIFO 让暂存 I/O 等待期间仍能处理控制推送，但其原始字节及传输层队列不在 8 MiB 已打包预算内。100 个账号各积压 64 条 64 KiB 原始消息时，仅这部分就可能达到约 400 MiB；因此不能将该预算理解为整条接收链的硬上限。
+- 压缩、暂存和恢复最多有 4 个阻塞任务同时运行，心跳和签名继续在网络线程推进。最后一个暂存包释放时文件关闭；断线、取消及错误路径也释放额度。磁盘写入失败时保留内存副本并记录警告，优先保证消息不因暂存失败而丢弃。
+- 最近消息仍按完整 SHA-256 身份去重，保留 4096 项、600 秒窗口；标准摘要使用 32 B 二进制形式，非标准 ID 保留原文比较，过期后主动释放容量。
+- QQ Web 共用无 cookie jar 的 HTTP 传输池，凭据和会话代次仍由各账号持有。签名和 Web HTTP 空闲连接分别限制为每主机 4/2 个、15 秒回收。OneBot 正向和反向 WebSocket 初始读写缓冲区为 4 KiB，大消息按需增长，协议大小限制不变。
+- Linux GNU 环境每 5 秒在阻塞线程调用 `malloc_trim` 归还空闲页。其他平台不执行此操作，也不替换系统分配器。
 
-这些策略不删除持久消息、媒体索引或账号数据。分配器可能暂时保留已释放的内存，操作系统工作集不一定立即下降。
+这些策略不删除持久消息、媒体索引或账号数据。预算是排队与解码的准入估算，不是整个进程 RSS 上限；原始收包、慢订阅者保留的事件、调用者持有的历史/名单快照和媒体操作也会占内存。暂存以 CPU 和磁盘 I/O 换取内存；暂存文件使用普通文件读写，文件缓存可能计入容器内存，必须另行观察，不能只看进程 RSS。暂存写入失败时保留原始数据会突破预算；已写入数据若读取失败则报告 `MESSAGE_BUFFER_IO`，不能保证磁盘损坏情况下仍然无损。分配器可能保留仍包含活对象的页，工作集不一定立即回落。
 
-## 可重复基准
+## 100 账号完整服务基准（2026-12-08）
+
+本轮只通过 SSH 在 `/opt/Tong/memory-20261208` 构建和测试，未在本地构建或运行测试。对照源码为 `ee4ebdc281719eb5cd58d8445a4b4ce21f04007d`，优化前后使用同一套 fixture、Rust 1.97.1、release 构建及相同参数。该基线已经包含上一轮优化，下面测量的是此次新增优化的收益。
+
+`memory_server` 启动真实 App/Manager、HTTP 路由、100 个独立账号状态机、100 条 QQ 协议 TCP 连接、SQLite 和每账号一条反向 OneBot WebSocket。生成的独立账号会完成保存会话恢复、注册和心跳；QQ/签名协议对端及 WebSocket 消费端放在独立子进程，不计入被测服务 RSS。基准打开消息日志，逐条校验账号归属、消息 ID、序号、完整正文和顺序，再读取持久历史，检查账号仍在线及接收计数。
+
+三种场景均为 100 个账号各连续接收 20 条、合计 2000 条消息：1 KiB 伪随机文本、64 KiB 伪随机文本、64 KiB 重复文本。文本内容可确定性重建；“伪随机”使用 64 字符字母表，不能代表所有二进制媒体。采样器每约 25 ms 读取 `/proc/<pid>/smaps_rollup`，记录 RSS、PSS、Swap 和文件描述符峰值；阶段快照的 RSS 来自 `/proc/self/status`。处理后等待 6 秒再记录回落值，不强制测试专用 GC 或 trim。
+
+| 完整服务场景 | 优化前峰值 RSS | 优化后峰值 RSS | 峰值下降 | 优化前回落 RSS | 优化后回落 RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 账号 × 20 条 × 1 KiB 伪随机文本 | 86.1 MiB | 55.8 MiB | 35.2% | 86.1 MiB | 54.2 MiB |
+| 100 账号 × 20 条 × 64 KiB 伪随机文本 | 370.1 MiB | 136.2 MiB | 63.2% | 368.3 MiB | 66.9 MiB |
+| 100 账号 × 20 条 × 64 KiB 重复文本 | 372.0 MiB | 126.3 MiB | 66.1% | 371.5 MiB | 68.8 MiB |
+
+空闲在线 RSS 从约 50.7–50.9 MiB 降至约 35.5–35.7 MiB。64 KiB 伪随机场景的回落值降低 81.8%，Rust 请求堆峰值从 299.1 MiB 降至 98.6 MiB。采样峰值与 `/proc/self/status` 的 VmHWM 统计方式不同，表内统一使用采样器的 `peak_Rss_KiB`；MiB 为 1024² 字节。结果未达到整体 100 倍下降，也不能保证大文本突发峰值低于 100 MB。
+
+六次完整服务运行均通过 2000 条消息和历史校验，采样 Swap 均为 0。优化后小文本、伪随机大文本、重复大文本的文件描述符峰值分别为 351、452、352；大随机包暂存最多增加每账号一个文件，未再出现逐消息打开暂存文件导致的描述符耗尽。原始 JSON、日志及二进制保留在服务器 `/opt/Tong/memory-20261208/artifacts`，本地证据副本在 Git 忽略目录 `artifacts/memory-20261208/`。
+
+可在测试服务器复现：
+
+```sh
+cargo build --locked --release -p tong-server -p tong-runtime \
+  --features tong-server/synthetic-peer \
+  --example memory_server --example memory_accounts
+python3 scripts/memory-benchmark.py \
+  target/release/examples/memory_server /opt/Tong/result-random.json \
+  100 20 65536 random
+python3 scripts/memory-benchmark.py \
+  target/release/examples/memory_server /opt/Tong/result-small.json \
+  100 20 1024 random
+python3 scripts/memory-benchmark.py \
+  target/release/examples/memory_server /opt/Tong/result-repeat.json \
+  100 20 65536 repeat
+```
+
+如果设置了 `CARGO_TARGET_DIR`，将命令中的 `target/` 替换为该目录。基准使用新建临时账号目录，不读取线上账号；`synthetic-peer` 仅为显式启用的测试功能，正式发布另行按默认功能构建。`memory_accounts` 提供不包含 App/HTTP/OneBot 网络层的运行时基准，不能与完整服务 RSS 混为一谈。
+
+这不是 100 个真实 QQ 账号的线上验收，也未覆盖同时转码、大规模历史查询、慢消费者或持续磁盘阻塞。FFmpeg、外部签名服务、浏览器和文件缓存不包含在本进程 RSS 内。服务器存在共享磁盘负载，耗时只记录作诊断，不据此宣称吞吐提升；任意流量下的 100 MB 硬上限和整体降低 100 倍都需要独立证据。
+
+## 历史微基准
 
 ```sh
 cargo run --locked -p tong-runtime --example memory_profile
@@ -22,7 +69,7 @@ cargo run --locked -p tong-runtime --example memory_profile
 
 基准只使用生成的测试数据，不登录 QQ 或连接签名服务。输入在测量前构造；单线程包装系统分配器，统计测量期间新增的 Rust 请求堆内存峰值、输出保留量、累计申请字节数和分配次数。`realloc` 按新的请求大小统计累计量。
 
-Windows x64、Rust 1.97.1、开发构建的实测结果（优化前源码为 `fba26ee`，同一基准输入）：
+此前 Windows x64、Rust 1.97.1、开发构建的实测结果（优化前源码为 `fba26ee`，同一基准输入；不是 2026-12-08 本轮测试，本轮构建与测试全部在 SSH 服务器执行）：
 
 | 场景 | 优化前峰值 | 优化后峰值 | 峰值下降 |
 | --- | ---: | ---: | ---: |
@@ -40,12 +87,20 @@ Windows x64、Rust 1.97.1、开发构建的实测结果（优化前源码为 `fb
 
 ```sh
 cargo fmt --all -- --check
-cargo test --locked --workspace
+cargo test --locked --workspace -- --test-threads=1
+cargo check --locked --workspace --all-targets --all-features
+cargo clippy --locked --workspace --all-targets
 cargo build --locked --release -p tong-server -p tong-client -p tong-media-tool
 ```
 
 新增回归覆盖借用字段的原包引用、旧解码器一致性、编码边界、缓存过期与跨账号预算回收、数据库空闲回收后数据完整性、日志对象共享、事件订阅隔离、文件分块完整性和超限上传提前拒绝。已有协议、登录、OneBot、存储和媒体测试一同运行。Windows 构建 `tong-media-tool` 需要可用的 libclang；按本机安装位置设置 `LIBCLANG_PATH`。
 
-本次验证：workspace 全量 469 项通过、2 项默认忽略；随后新增的 Highway 帧回归、缓存预算检查及文件上传回归通过，并单独运行通过需要 FFmpeg 的视频测试。`cargo clippy --locked --workspace --all-targets` 完成，仓库其他位置的既有风格告警仍存在，因此不声明 `-D warnings` 全绿。
+历史验证：workspace 全量 469 项通过、2 项默认忽略；随后新增的 Highway 帧回归、缓存预算检查及文件上传回归通过，并单独运行通过需要 FFmpeg 的视频测试。`cargo clippy --locked --workspace --all-targets` 完成，仓库其他位置的既有风格告警仍存在，因此不声明 `-D warnings` 全绿。本轮验证见下文及 [验证记录](validation.md)。
+
+2026-12-08 本轮全量测试：486 项通过，2 项保持默认忽略（授权真实账号只读验收及需要完整 FFmpeg 编码器的视频测试）。新增回归覆盖压缩卡片的展开额度、嵌套引用与资源容量、额度取消与错误回收、2000 个暂存槽共享单文件、空洞复用及持续流量下文件不持续增长、慢 I/O 时控制推送与落库顺序、等待 I/O 时取消退出、摘要去重边界、订阅环回收及大 Unicode WebSocket 消息。
+
+全部目标及全部功能编译检查、正式 `tong-server` / `tong-client` / `tong-media-tool` release 构建和格式检查通过。正式构建未开启 `synthetic-peer`，两个隔离实例通过 `scripts/linux-smoke.py` 的管理 API、鉴权、静态资源及文件权限检查。Clippy 完成，仍有风格和类型复杂度等告警。产物位于服务器 `/opt/Tong/memory-20261208/artifacts/release/`，没有替换或重启现有服务。
+
+共享服务器磁盘拥塞导致最初并行运行出现 6 项超时，串行磁盘运行也出现昵称用例超时；独立跟踪该用例通过，但单次 `fsync` 达 0.3–0.6 秒。最终全量功能测试串行运行，临时数据使用 `/opt/Tong/memory-20261208/test-tmp` 的隔离 256 MiB tmpfs，完成后卸载；未放宽用例断言或超时。100 账号性能基准仍使用服务器真实磁盘目录，不使用该 tmpfs。
 
 实现使用 [Bytes 的共享切片接口](https://docs.rs/bytes/latest/bytes/struct.Bytes.html#method.split_to) 和 [Tokio 的线程池配置](https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.worker_threads)。

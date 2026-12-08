@@ -12,7 +12,7 @@ use std::{
 type Pools = Mutex<HashMap<PathBuf, Weak<Pool>>>;
 static POOLS: OnceLock<Pools> = OnceLock::new();
 static IDLE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 struct Idle {
     at: Instant,
     connection: Connection,
@@ -110,6 +110,26 @@ pub(super) fn open(root: &Path) -> Result<Lease> {
         Some(entry) => entry.connection,
         None => {
             let connection = Connection::open(path).map_err(db_error)?;
+            // SQLite's default lookaside reserves memory for every connection.
+            // A small arena still serves common statements; larger allocations
+            // fall back to SQLite's normal allocator without changing SQL limits.
+            // SAFETY: a fresh, exclusively owned connection has no statements
+            // or outstanding lookaside allocations. SQLite owns the null-buffer
+            // allocation and frees it with the connection.
+            let status = unsafe {
+                rusqlite::ffi::sqlite3_db_config(
+                    connection.handle(),
+                    rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+                    std::ptr::null_mut::<std::ffi::c_void>(),
+                    128i32,
+                    64i32,
+                )
+            };
+            if status != rusqlite::ffi::SQLITE_OK {
+                return Err(Error {
+                    code: "MESSAGE_INDEX_IO",
+                });
+            }
             connection
                 .busy_timeout(std::time::Duration::from_secs(5))
                 .map_err(db_error)?;

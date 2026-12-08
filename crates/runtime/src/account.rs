@@ -6,12 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::Mutex,
     task::JoinHandle,
@@ -19,6 +14,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 mod incoming;
+mod incoming_memory;
 #[cfg(test)]
 mod incoming_tests;
 #[cfg(test)]
@@ -28,6 +24,8 @@ mod linux_saved_tests;
 mod mac_tests;
 mod online_devices;
 mod recent;
+mod recent_ids;
+use recent_ids::RecentIds;
 mod saved;
 #[cfg(test)]
 mod web_tests;
@@ -235,7 +233,7 @@ pub struct Account {
     _database: crate::messages::Database,
     storage_owner: std::sync::Mutex<Option<Store>>,
     profile: core::profile::Profile,
-    owner_pushes: tokio::sync::broadcast::Sender<(u64, OwnerPush)>,
+    owner_pushes: crate::lazy_broadcast::LazyBroadcast<(u64, OwnerPush)>,
     traffic: std::sync::Mutex<Option<Arc<crate::transport::Traffic>>>,
     created: Instant,
     address: String,
@@ -284,7 +282,7 @@ impl Account {
             _database: crate::messages::Database::new(&root),
             storage_owner: Default::default(),
             profile: core::profile::Profile::Linux,
-            owner_pushes: tokio::sync::broadcast::channel(128).0,
+            owner_pushes: crate::lazy_broadcast::LazyBroadcast::new(128),
             traffic: Default::default(),
             created: Instant::now(),
             #[cfg(feature = "synthetic-peer")]
@@ -693,7 +691,7 @@ impl Account {
                         Some(s) => {
                             let generation = this.status.lock().await.generation + 1;
                             let (session, signer, connection) = if confirm_device {
-                                crate::login::resume_device(
+                                Box::pin(crate::login::resume_device(
                                     &store,
                                     this.endpoint.as_ref().unwrap(),
                                     s,
@@ -704,17 +702,17 @@ impl Account {
                                         status: this.status.clone(),
                                     },
                                     generation,
-                                )
+                                ))
                                 .await?
                             } else {
-                                crate::login::resume(
+                                Box::pin(crate::login::resume(
                                     &store,
                                     this.endpoint.as_ref().unwrap(),
                                     s,
                                     &cancel,
                                     generation,
                                     &this.address,
-                                )
+                                ))
                                 .await?
                             };
                             (session, signer, Some(connection))
@@ -727,7 +725,9 @@ impl Account {
                                 .unwrap()
                                 .clone()
                                 .unwrap_or_else(|| "0".into());
-                            let (session, signer) = crate::login::perform(
+                            // Large QR/crypto futures should be freed once
+                            // login finishes instead of sizing every live task.
+                            let (session, signer) = Box::pin(crate::login::perform(
                                 &store,
                                 this.endpoint.as_ref().unwrap(),
                                 &expected_uin,
@@ -735,7 +735,7 @@ impl Account {
                                 this.qr.clone(),
                                 this.events.clone(),
                                 this.status.clone(),
-                            )
+                            ))
                             .await?;
                             (session, signer, None)
                         }
@@ -832,7 +832,7 @@ impl Account {
         initial_connection: &mut Option<crate::login::ReadyConnection>,
         saved_unverified: &mut bool,
     ) -> Result<()> {
-        let mut seen = VecDeque::new();
+        let mut seen = RecentIds::default();
         let mut attempt = 0;
         loop {
             if cancel.is_cancelled() {
@@ -915,7 +915,7 @@ impl Account {
         s: &Session,
         store: &Store,
         cancel: &CancellationToken,
-        seen: &mut VecDeque<(String, Instant)>,
+        seen: &mut RecentIds,
         initial_signer: &mut Option<crate::remote::Context>,
         initial_connection: Option<crate::login::ReadyConnection>,
         saved_unverified: &mut bool,
@@ -1010,7 +1010,17 @@ impl Account {
         let mut storing: Option<
             futures_util::future::BoxFuture<
                 '_,
-                (core::message::Message, Result<Option<serde_json::Value>>),
+                (
+                    Arc<core::message::Message>,
+                    Result<Option<serde_json::Value>>,
+                    Arc<tokio::sync::OwnedSemaphorePermit>,
+                ),
+            >,
+        > = None;
+        let mut packing: Option<
+            futures_util::future::BoxFuture<
+                '_,
+                Result<(incoming_memory::Buffer, incoming_memory::Pending)>,
             >,
         > = None;
         let result=async {
@@ -1043,13 +1053,27 @@ impl Account {
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
             let mut acks: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'_,(u32,std::result::Result<(),RequestError>)>>=futures_util::stream::FuturesUnordered::new();
-            let mut incoming=futures_util::stream::FuturesOrdered::new();
+            let mut queued=std::collections::VecDeque::<incoming_memory::Pending>::new();
+            let mut raw_queue=std::collections::VecDeque::<incoming_memory::Raw>::new();
+            let mut buffer=Some(incoming_memory::Buffer::default());
+            let mut admitting: Option<futures_util::future::BoxFuture<'_,Result<(core::message::Message,tokio::sync::OwnedSemaphorePermit)>>> = None;
+            let mut incoming: futures_util::stream::FuturesOrdered<futures_util::future::BoxFuture<'_,(core::message::Message,tokio::sync::OwnedSemaphorePermit)>>=futures_util::stream::FuturesOrdered::new();
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
             let roster = crate::roster::serve(channel(), roster_rx);
             tokio::pin!(roster);
             let packets = crate::business::serve(channel(), packet_rx);
             tokio::pin!(packets);
             loop {
+                // Slow disk work must not stop draining control pushes. The
+                // raw and packed FIFOs share the original 64-message limit.
+                if packing.is_none() && let Some(raw)=raw_queue.pop_front() {
+                    packing=Some(Box::pin(buffer.take().unwrap().enqueue(raw,store.clone(),cancel)));
+                }
+                // Admit the head of each owner's queue only. Later messages
+                // must not hold the shared budget ahead of an earlier waiter.
+                if admitting.is_none() && let Some(message)=queued.pop_front() {
+                    admitting=Some(Box::pin(message.admit()));
+                }
                 // work/packets/roster are polled by this loop and may hold the
                 // signer while awaiting HTTP or a security response. Awaiting
                 // that lock here would stop polling its owner after a push or
@@ -1094,24 +1118,39 @@ impl Account {
                 result=&mut health=>{result.map_err(convert)?;return Ok(())},
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
-                Some(message)=futures_util::StreamExt::next(&mut incoming),if !incoming.is_empty() && storing.is_none()=>{
-                    let message: core::message::Message = message;
-                    if seen.iter().any(|(id,at)|id==&message.event_id && at.elapsed()<Duration::from_secs(600)) { continue; }
+                packed=async { packing.as_mut().unwrap().await },if packing.is_some()=>{
+                    packing=None;
+                    let (ready,message)=packed.map_err(convert)?;
+                    buffer=Some(ready);
+                    queued.push_back(message);
+                },
+                message=async { admitting.as_mut().unwrap().await },if admitting.is_some()=>{
+                    admitting=None;
+                    let (message,permit)=message.map_err(convert)?;
+                    let owner=&s.uin;
+                    incoming.push_back(Box::pin(async move {(self.resolve_message_sender(message,owner).await,permit)}));
+                },
+                Some((message,permit))=futures_util::StreamExt::next(&mut incoming),if !incoming.is_empty() && storing.is_none()=>{
+                    if seen.contains(&message.event_id, Instant::now()) { continue; }
                     let held_store = store.clone();
                     let root = held_store.root.clone();
                     let owner = s.uin.clone();
                     storing = Some(Box::pin(async move {
+                        let permit = Arc::new(permit);
+                        let held_permit = permit.clone();
+                        let message = Arc::new(message);
                         let copy = message.clone();
                         let stored = crate::messages::run(root, move |root| {
                             let _held_store = held_store;
+                            let _held_permit = held_permit;
                             crate::messages::receive(root, &owner, &copy)
                         }).await;
-                        (message, stored)
+                        (message, stored, permit)
                     }));
                 },
-                (message, stored)=async { storing.as_mut().unwrap().await }, if storing.is_some()=>{
+                (message, stored, _permit)=async { storing.as_mut().unwrap().await }, if storing.is_some()=>{
                     storing = None;
-                    self.publish_received(&s.uin,generation,message,stored,seen).await;
+                    self.publish_received(&s.uin,generation,&message,stored,seen).await;
                 },
                 complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
                     work=None;let (reply,result)=complete;
@@ -1128,6 +1167,8 @@ impl Account {
                 },
                 _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){let seq=conn.sequence()?;let r=conn.exchange(seq,sso::ALIVE,if self.profile==core::profile::Profile::Mac {sso::alive_mac(seq,&s.device_id,started,Some(&uid),s.uin.parse().unwrap())} else {sso::alive_for(self.profile,seq,&s.device_id,started,Some(&uid))}.map_err(convert)?,Duration::from_secs(3),cancel).await?;
                     (if self.profile==core::profile::Profile::Mac {sso::check_alive_mac(&r,s.uin.parse().unwrap())} else {sso::check_alive(&r)}).map_err(convert)?;self.status.lock().await.transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
+                    self.owner_pushes.reap_idle();
+                    seen.expire(Instant::now());
                     let status = self.status().await;
                     let metrics = (status.transport_heartbeat_count, status.received_messages, status.online);
                     if last_metrics != Some(metrics) {
@@ -1144,7 +1185,7 @@ impl Account {
                 Some((sequence,ack))=futures_util::StreamExt::next(&mut acks),if !acks.is_empty()=>{
                     match ack {Ok(())=>self.events.publish("message-status",json!({"state":"push-ack-written","sequence":sequence,"generation":generation})),Err(e)=>return Err(e)}
                 },
-                push=conn.next_push(),if incoming.len()<64=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
+                push=conn.next_push(),if raw_queue.len()+queued.len()+incoming.len()+usize::from(admitting.is_some())+usize::from(packing.is_some())<64=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
                     if p.command=="ConfigPushSvc.PushReq"{
                         match sso::config_push::parse(&p.body) {
                             Ok(config)=>{
@@ -1183,7 +1224,9 @@ impl Account {
                     if let Some(raw)=raw {match core::message::decode(&raw){Ok(m)=>{
                         // Poll lookups alongside the roster service; awaiting one
                         // in this branch would stop the service answering it.
-                        incoming.push_back(self.resolve_message_sender(m,&s.uin));
+                        let raw=incoming_memory::Raw::new(raw,&m);
+                        drop(m);
+                        raw_queue.push_back(raw);
                     },Err(e)=>{
                         let converted=if e.code=="MESSAGE_TYPE_UNSUPPORTED" {
                             use crate::core::message::PushNotification;
@@ -1236,11 +1279,17 @@ impl Account {
                 }
             }}
         }.await;
+        // A started spool write owns the store until its blocking job finishes.
+        // A job still waiting for an I/O slot returns ABORTED immediately when
+        // cancelled; it has no disk work to drain or owner lock to retain.
+        if let Some(packing) = packing.take() {
+            let _ = packing.await;
+        }
         // A started blocking commit cannot be cancelled. Drain it before the
         // owner releases its store lock or another generation can start.
         if let Some(storing) = storing.take() {
-            let (message, stored) = storing.await;
-            self.publish_received(&s.uin, generation, message, stored, seen)
+            let (message, stored, _permit) = storing.await;
+            self.publish_received(&s.uin, generation, &message, stored, seen)
                 .await;
         }
         *self.roster_queries.lock().await = None;
@@ -1596,10 +1645,8 @@ mod synthetic_peer {
     async fn linux_reused_login_socket_preserves_d2_verification_and_pushes() {
         register_and_push(true).await;
     }
-    async fn register_and_push(reuse: bool) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join(".private/account");
-        let store = Store::acquire(&root).unwrap();
+    fn session_fixture(root: &std::path::Path) -> Session {
+        let store = Store::acquire(root).unwrap();
         let tickets = HashMap::from([
             ("323".into(), "01".into()),
             ("773".into(), hex::encode(KEY)),
@@ -1641,7 +1688,206 @@ mod synthetic_peer {
         store
             .write("device.json", &serde_json::to_vec(&device).unwrap())
             .unwrap();
-        drop(store);
+        session
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_buffer_io_preserves_push_intake_control_and_commit_order() {
+        slow_buffer_io(false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_queued_buffer_io_releases_store_without_an_io_slot() {
+        slow_buffer_io(true).await;
+    }
+    async fn slow_buffer_io(cancel_while_waiting: bool) {
+        const COUNT: u32 = 40;
+        const CONTROL: &[u8] = b"control-during-slow-buffer-io";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private/account");
+        let session = session_fixture(&root);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let events = Events::new();
+        let mut messages = events.onebot_events(UIN);
+        let mut account = Account::with_remote(
+            root.clone(),
+            events,
+            false,
+            crate::remote::Endpoint::new_tong("http://127.0.0.1:1", &"s".repeat(40)).unwrap(),
+            UIN.into(),
+        );
+        Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+        let mut owner = account.owner_pushes();
+        let (start, started) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut p, _) = listener.accept().await.unwrap();
+            for command in [sso::ALIVE, sso::REGISTER, sso::D2_HEARTBEAT] {
+                let (seq, actual) = request(&mut p).await;
+                assert_eq!(actual, command);
+                let body = if command == sso::ALIVE {
+                    4u32.to_be_bytes().to_vec()
+                } else if command == sso::REGISTER {
+                    [codec::uint(1, 0), codec::uint(4, 120)].concat()
+                } else {
+                    codec::uint(3, 120)
+                };
+                p.write_all(&response(command, seq, body, UIN))
+                    .await
+                    .unwrap();
+            }
+            started.await.unwrap();
+            for sequence in 1..=COUNT {
+                let raw = [
+                    codec::bytes(
+                        1,
+                        [
+                            codec::uint(1, 12345679),
+                            codec::bytes(8, codec::uint(1, 123456)),
+                        ]
+                        .concat(),
+                    ),
+                    codec::bytes(
+                        2,
+                        [
+                            codec::uint(1, 82),
+                            codec::uint(4, sequence.into()),
+                            codec::uint(5, sequence.into()),
+                            codec::uint(6, 1795943500),
+                        ]
+                        .concat(),
+                    ),
+                    codec::bytes(
+                        3,
+                        codec::bytes(
+                            1,
+                            codec::bytes(
+                                2,
+                                codec::bytes(
+                                    1,
+                                    codec::bytes(1, format!("buffer-message-{sequence}")),
+                                ),
+                            ),
+                        ),
+                    ),
+                ]
+                .concat();
+                p.write_all(&response(
+                    sso::PUSH,
+                    100 + sequence,
+                    codec::bytes(1, raw),
+                    UIN,
+                ))
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            p.write_all(&response(sso::sync::PUSH, 200, CONTROL.to_vec(), UIN))
+                .await
+                .unwrap();
+            let mut bytes = [0; 128];
+            while p.read(&mut bytes).await.unwrap() != 0 {}
+        });
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let this = account.clone();
+        let running = tokio::spawn(async move {
+            let store = Store::acquire(&this.root).unwrap();
+            this.status.lock().await.running = true;
+            let result = this.run(session, &store, &stop, None, None).await;
+            this.status.lock().await.running = false;
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !account.status().await.online {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Block every compression/spool worker. Forty paced pushes exceed the
+        // transport's 32-push queue, but fit the account's 64-message budget.
+        let hold = tokio::time::timeout(Duration::from_secs(3), incoming_memory::hold_io())
+            .await
+            .unwrap();
+        start.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let OwnerPush::InfoSync(body) = owner.recv().await.unwrap().1 {
+                    assert_eq!(body.as_slice(), CONTROL);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("control push must be delivered while buffer I/O is blocked");
+        assert!(account.status().await.online);
+        assert!(!running.is_finished());
+        assert_eq!(account.status().await.received_messages, 0);
+        assert!(matches!(
+            messages.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        if cancel_while_waiting {
+            // The control marker follows all forty messages in wire order, so
+            // intake has already reached packing while every I/O slot is held.
+            // Stop and reacquire the owner before making any slot available.
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), running)
+                .await
+                .expect("waiting for unrelated I/O must not delay cancellation")
+                .unwrap()
+                .unwrap();
+            assert!(!account.status().await.online);
+            assert_eq!(account.status().await.received_messages, 0);
+            let store = Store::acquire(&root).expect("cancelled packing must release its Store");
+            tokio::time::timeout(Duration::from_secs(2), peer)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(store);
+            drop(hold);
+            return;
+        }
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut previous_id = 0;
+            for sequence in 1..=COUNT {
+                let event = messages.recv().await.unwrap();
+                assert_eq!(event["post_type"], "message");
+                assert_eq!(event["message_seq"], sequence);
+                assert_eq!(
+                    event["message"][0]["data"]["text"],
+                    format!("buffer-message-{sequence}")
+                );
+                let id = event["message_id"].as_i64().unwrap();
+                assert!(id > previous_id);
+                previous_id = id;
+                // Delivery must follow the SQLite commit, even after a backlog.
+                let stored = crate::messages::get(&root, id).unwrap();
+                assert_eq!(stored["message_seq"], sequence);
+                assert_eq!(stored["message"], event["message"]);
+            }
+            while account.status().await.received_messages != u64::from(COUNT) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(account.status().await.online);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(3), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        Store::acquire(&root).unwrap();
+    }
+    async fn register_and_push(reuse: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private/account");
+        let session = session_fixture(&root);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let events = Events::new();
         let mut account = Account::with_remote(

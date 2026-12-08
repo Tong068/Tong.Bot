@@ -106,14 +106,29 @@ impl Session {
         if !status.online {
             return Err(fail("ACCOUNT_OFFLINE", Delivery::NotSent));
         }
-        let client = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent("Mozilla/5.0 QQ/9.9.32 Tong/0.3")
-            .build()
-            .map_err(|_| fail("WEB_CLIENT", Delivery::NotSent))?;
+        // Cookies and generation checks stay in Session. This shared transport
+        // has no cookie jar or default credentials.
+        static HTTP: std::sync::Mutex<Option<Client>> = std::sync::Mutex::new(None);
+        let client = {
+            let mut shared = HTTP.lock().unwrap();
+            if shared.is_none() {
+                // Cache success only, so a failed initialization can be retried.
+                // Serialize construction to avoid concurrent duplicate pools.
+                *shared = Some(
+                    Client::builder()
+                        .timeout(Duration::from_secs(15))
+                        .connect_timeout(Duration::from_secs(5))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
+                        .user_agent("Mozilla/5.0 QQ/9.9.32 Tong/0.3")
+                        .pool_max_idle_per_host(2)
+                        .pool_idle_timeout(Duration::from_secs(15))
+                        .build()
+                        .map_err(|_| fail("WEB_CLIENT", Delivery::NotSent))?,
+                );
+            }
+            shared.as_ref().unwrap().clone()
+        };
         Ok(Self {
             account,
             generation: status.generation,

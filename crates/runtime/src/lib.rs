@@ -6,10 +6,12 @@ pub mod device;
 pub mod event_stream;
 pub mod executor;
 pub mod http_transport;
+mod lazy_broadcast;
 pub mod logging;
 pub mod login;
 pub mod manager;
 mod memory;
+mod memory_maintenance;
 pub mod messages;
 pub mod remote;
 pub mod roster;
@@ -36,17 +38,10 @@ pub struct Events {
     logs: Arc<Mutex<std::collections::VecDeque<Arc<logging::LogRecord>>>>,
 }
 type JsonFeed = broadcast::Sender<Arc<serde_json::Value>>;
+#[derive(Default)]
 struct OwnerFeeds {
-    activity: JsonFeed,
-    events: JsonFeed,
-}
-impl Default for OwnerFeeds {
-    fn default() -> Self {
-        Self {
-            activity: broadcast::channel(128).0,
-            events: broadcast::channel(128).0,
-        }
-    }
+    activity: Option<JsonFeed>,
+    events: Option<JsonFeed>,
 }
 struct Feed {
     tx: broadcast::Sender<Arc<Event>>,
@@ -135,6 +130,7 @@ impl Events {
             .entry(self.owner_key(uin))
             .or_default()
             .activity
+            .get_or_insert_with(|| broadcast::channel(128).0)
             .clone()
     }
     /// Authenticated developer console: bounded live OneBot events and calls.
@@ -154,8 +150,14 @@ impl Events {
             obj.insert("accountId".into(), serde_json::json!(id));
         }
         let value = Arc::new(value);
-        if let Some(owner) = self.owners.lock().unwrap().get(&self.owner_key(uin)) {
-            let _ = owner.activity.send(value.clone());
+        if let Some(feed) = self
+            .owners
+            .lock()
+            .unwrap()
+            .get(&self.owner_key(uin))
+            .and_then(|owner| owner.activity.as_ref())
+        {
+            let _ = feed.send(value.clone());
         }
         let _ = self.activity_all.send(value);
     }
@@ -168,7 +170,8 @@ impl Events {
                 .lock()
                 .unwrap()
                 .get(&self.owner_key(uin))
-                .is_some_and(|owner| owner.activity.receiver_count() > 0);
+                .and_then(|owner| owner.activity.as_ref())
+                .is_some_and(|feed| feed.receiver_count() > 0);
         if watching {
             self.publish_activity(uin, build());
         }
@@ -180,6 +183,7 @@ impl Events {
             .entry(self.owner_key(uin))
             .or_default()
             .events
+            .get_or_insert_with(|| broadcast::channel(128).0)
             .subscribe()
     }
     pub fn publish_onebot(&self, uin: &str, event: serde_json::Value) {
@@ -187,9 +191,30 @@ impl Events {
             uin,
             || serde_json::json!({"kind":"event","uin":uin,"event":event}),
         );
-        if let Some(owner) = self.owners.lock().unwrap().get(&self.owner_key(uin)) {
-            let _ = owner.events.send(Arc::new(event));
+        if let Some(feed) = self
+            .owners
+            .lock()
+            .unwrap()
+            .get(&self.owner_key(uin))
+            .and_then(|owner| owner.events.as_ref())
+        {
+            let _ = feed.send(Arc::new(event));
         }
+    }
+    /// Remove unused owner rings, including deleted accounts. A caller holding
+    /// an activity sender can still subscribe later, so retain those senders.
+    pub fn reap_idle(&self) {
+        self.owners.lock().unwrap().retain(|_, owner| {
+            for feed in [&mut owner.activity, &mut owner.events] {
+                if feed
+                    .as_ref()
+                    .is_some_and(|tx| tx.receiver_count() == 0 && tx.strong_count() == 1)
+                {
+                    *feed = None;
+                }
+            }
+            owner.activity.is_some() || owner.events.is_some()
+        });
     }
     pub fn signature_result(&self, request_id: &str, error: Option<&'static str>) {
         self.publish(
@@ -295,6 +320,32 @@ impl Events {
 mod event_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reclaim_owner_feeds_preserves_live_receivers_and_held_senders() {
+        let events = Events::new();
+        for n in 0..100 {
+            drop(events.scoped(&n.to_string()).onebot_events("123"));
+        }
+        let active = events.scoped("active");
+        let mut receiver = active.onebot_events("123");
+        let held = events.scoped("held");
+        let sender = held.activity("123");
+        events.reap_idle();
+        assert_eq!(events.owners.lock().unwrap().len(), 2);
+        active.publish_onebot("123", json!({"number":1}));
+        assert_eq!(receiver.try_recv().unwrap()["number"], 1);
+        let mut later = sender.subscribe();
+        held.publish_activity("123", json!({"number":2}));
+        assert_eq!(later.try_recv().unwrap()["number"], 2);
+        drop((sender, later, receiver));
+        events.reap_idle();
+        assert!(events.owners.lock().unwrap().is_empty());
+        let mut again = active.onebot_events("123");
+        assert!(again.try_recv().is_err());
+        active.publish_onebot("123", json!({"number":3}));
+        assert_eq!(again.try_recv().unwrap()["number"], 3);
+    }
 
     #[test]
     fn activity_is_lazy_and_onebot_delivery_remains_owner_scoped() {

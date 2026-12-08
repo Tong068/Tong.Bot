@@ -102,14 +102,14 @@ impl Account {
         self.events.set_log_uin(&session.uin);
         self.state("restoring", "SAVED_TICKETS_CONNECTING").await;
         let generation = self.status.lock().await.generation + 1;
-        let (signer, connection) = crate::login::restore(
+        let (signer, connection) = Box::pin(crate::login::restore(
             store,
             self.endpoint.as_ref().unwrap(),
             &session,
             cancel,
             generation,
             &self.address,
-        )
+        ))
         .await?;
         let mut signer = Some(signer);
         let mut connection = Some(connection);
@@ -147,14 +147,14 @@ impl Account {
             code = "SAVED_TICKETS_REJECTED"
         );
         let generation = self.status.lock().await.generation + 1;
-        let (session, signer, connection) = crate::login::resume(
+        let (session, signer, connection) = Box::pin(crate::login::resume(
             store,
             self.endpoint.as_ref().unwrap(),
             session,
             cancel,
             generation,
             &self.address,
-        )
+        ))
         .await?;
         self.run(session, store, cancel, signer, Some(connection))
             .await

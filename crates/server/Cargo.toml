@@ -5,6 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+synthetic-peer = ["tong-runtime/synthetic-peer"]
+
+[[example]]
+name = "memory_server"
+required-features = ["synthetic-peer"]
+
 [dependencies]
 tong-runtime = { path = "../runtime" }
 axum = { workspace = true, features = ["ws", "multipart"] }

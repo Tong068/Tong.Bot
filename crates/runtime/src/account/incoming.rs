@@ -74,7 +74,7 @@ impl Account {
         owner: &str,
         generation: u64,
         message: Message,
-        seen: &mut VecDeque<(String, Instant)>,
+        seen: &mut RecentIds,
     ) {
         let copy = message.clone();
         let owner_copy = owner.to_owned();
@@ -82,39 +82,32 @@ impl Account {
             crate::messages::receive(root, &owner_copy, &copy)
         })
         .await;
-        self.publish_received(owner, generation, message, stored, seen)
+        self.publish_received(owner, generation, &message, stored, seen)
             .await;
     }
     pub(super) async fn publish_received(
         &self,
         owner: &str,
         generation: u64,
-        message: Message,
+        message: &Message,
         stored: Result<Option<serde_json::Value>>,
-        seen: &mut VecDeque<(String, Instant)>,
+        seen: &mut RecentIds,
     ) {
         let now = Instant::now();
-        while seen
-            .front()
-            .is_some_and(|(_, at)| now.duration_since(*at) > Duration::from_secs(600))
-            || seen.len() >= 4096
-        {
-            seen.pop_front();
-        }
-        if seen.iter().any(|(id, _)| id == &message.event_id) {
+        seen.expire(now);
+        if seen.contains(&message.event_id, now) {
             return;
         }
         match stored {
             Ok(Some(event)) => {
-                seen.push_back((message.event_id.clone(), now));
+                seen.insert(&message.event_id, now);
                 self.status.lock().await.received_this_generation = true;
-                let _ = self
-                    .owner_pushes
-                    .send((generation, OwnerPush::Message(event.clone())));
+                self.owner_pushes
+                    .send_lazy(|| (generation, OwnerPush::Message(event.clone())));
                 self.events.publish_onebot(owner, event);
             }
             Ok(None) => {
-                seen.push_back((message.event_id.clone(), now));
+                seen.insert(&message.event_id, now);
                 return;
             }
             Err(error) => self.events.publish(

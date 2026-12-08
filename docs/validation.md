@@ -464,3 +464,37 @@ Linux 部署可使用 `scripts/linux-startup-check.sh <发布目录>` 检查静�
 | 脚本与差异 | 三份 PowerShell 启停脚本语法检查及 `git diff --check` 通过；旧包名、模块名、前端目录引用、环境变量、CSS 前缀及迁移扩展名在源码中均已清除 |
 
 本轮沿用 `master`，未部署服务；浏览器 smoke 使用临时数据和回环签名对端，没有连接真实 QQ。
+
+## 多账号内存优化与完整服务对照（2026-12-08）
+
+本轮继续在现有 `master` 修改，所有构建、测试和性能测量均通过 `sshServers` 在服务器 `/opt/Tong/memory-20261208` 执行。本地只编辑、审查和同步证据。对照版本为 `ee4ebdc281719eb5cd58d8445a4b4ce21f04007d`，基线与优化版本的五份基准源码 SHA-256 完全相同，均使用 Rust 1.97.1 release 构建。
+
+实现包含：订阅环按需分配及回收、登录 future 上线后释放、完整摘要的紧凑去重、写库共享消息、全局解码与已打包数据预算、无损压缩与每账号一个匿名暂存文件、有限并发的阻塞 I/O、SQLite 空闲连接及 lookaside 缩减、HTTP 连接池共享、OneBot 初始缓冲区缩小、Linux GNU 空闲页归还。未缩减消息内容、历史存储、协议大小限制或原有订阅容量；详细边界见 [内存策略与测量](memory.md)。
+
+| 检查 | 结果 |
+| --- | --- |
+| 全工作区回归 | `cargo test --locked --workspace -- --test-threads=1`：486 项通过，2 项默认忽略（授权真实账号只读验收、完整 FFmpeg 编码器的视频用例） |
+| 全目标及全部功能 | `cargo check --locked --workspace --all-targets --all-features` 通过 |
+| Clippy | `cargo clippy --locked --workspace --all-targets` 完成；有既有风格及账号存储 future 类型复杂度等告警，不声明 `-D warnings` 通过 |
+| 正式 release 构建 | `cargo build --locked --release -p tong-server -p tong-client -p tong-media-tool` 通过，未启用 `synthetic-peer`；产物及 SHA-256 保留在服务器证据目录 |
+| 正式版本 smoke | 两个隔离实例通过账号 CRUD、OneBot 分发器、鉴权、签名健康、Origin/CSRF、目录及不支持 profile 拒绝、退出、静态 JS 和 Linux 0600/0700 权限检查 |
+| 格式与差异 | 服务器 `cargo fmt --all -- --check` 通过；格式化源码同步回本地，本地 `git diff --check` 通过 |
+| 慢 I/O 与取消 | 占满全部 4 个暂存槽位，40 条推送后的控制消息仍及时收到；释放后逐条按序交付且数据库已提交；取消等待中的账号无需释放 I/O 槽即可退出、交还 Store |
+| 暂存与额度 | 2000 槽共享一个文件、任意释放/空洞复用、持续流量不持续扩大文件、压缩与回读逐字节一致、写失败保留原文、解码错误/取消释放预算均通过 |
+| 大消息与隔离 | 压缩 JSON/XML 按展开内容计费；嵌套引用和资源容量回归通过；大 Unicode WebSocket 消息、动作、事件及账号隔离回归通过 |
+
+完整服务基准使用真实 App/Manager、HTTP、账号状态机、SQLite、协议 TCP 连接和每账号一条反向 OneBot WebSocket；QQ/签名及 WebSocket 消费 fixture 在独立子进程，被测 RSS 不包含这些测试对端。100 个账号各 20 条消息，每个场景逐条校验正文、归属、ID、序号和顺序，并检查持久历史、账号在线状态及接收计数。优化前后共六次运行均通过 2000 条消息校验，采样 Swap 均为 0。
+
+| 场景 | 优化前峰值 RSS | 优化后峰值 RSS | 优化前处理后 RSS | 优化后处理后 RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB 伪随机文本 | 86.1 MiB | 55.8 MiB | 86.1 MiB | 54.2 MiB |
+| 64 KiB 伪随机文本 | 370.1 MiB | 136.2 MiB | 368.3 MiB | 66.9 MiB |
+| 64 KiB 重复文本 | 372.0 MiB | 126.3 MiB | 371.5 MiB | 68.8 MiB |
+
+空闲在线 RSS 约从 51 MiB 降至 36 MiB；表中“处理后”为完成消息验证后等待 6 秒的快照。大文本峰值下降约 63%–66%，回落值下降约 82%。结果不等于整体下降 100 倍，大消息突发峰值仍超过 100 MB。原始收包队列、慢消费者、媒体处理和磁盘写失败兜底仍可能突破估算预算；暂存文件缓存可能计入容器内存，需另外测量。
+
+服务器共享磁盘拥塞使最初并行测试有 6 项超时；串行磁盘运行也有昵称用例超时。独立跟踪同一用例通过，但观察到单次 `fsync` 约 0.3–0.6 秒。最终全量功能测试使用 `/opt/Tong/memory-20261208/test-tmp` 的隔离 256 MiB tmpfs，串行执行，完成后卸载，未放宽断言或超时。完整服务压力测试始终使用真实磁盘目录；磁盘负载不一致，因此本轮不据耗时宣称吞吐提升。
+
+首次 smoke 指定的历史前端目录只有 `app.js`，缺少入口页面，导致 `/admin/` 404；更换为服务器已有完整发布资源 `/opt/Tong/recovery-20261206/artifacts/Tong.Bot-linux-x64/web/dist` 后通过。本轮后端优化没有修改前端，也没有重建前端；smoke 验证的是静态资源服务和管理接口，不是浏览器视觉验收。
+
+结果 JSON、日志及二进制在服务器 `/opt/Tong/memory-20261208/artifacts`，证据副本在本地忽略目录 `artifacts/memory-20261208/`。本轮没有登录 100 个真实 QQ 账号，RSS 不含外部签名服务、浏览器、FFmpeg 和文件缓存；未替换或重启现有服务。

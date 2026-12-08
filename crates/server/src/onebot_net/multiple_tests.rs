@@ -61,6 +61,51 @@ async fn roundtrip(socket: &mut Socket, echo: &str) {
         .unwrap();
     assert_eq!(receive(socket).await["echo"], echo);
 }
+
+#[tokio::test]
+async fn small_socket_buffers_preserve_large_actions_events_and_owner_isolation() {
+    let (_temp, app, record) = fixture().await;
+    let reverse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = forward.local_addr().unwrap();
+    drop(forward);
+    let settings = [
+        ("reverse".into(), reverse(&reverse_listener, "fixture")),
+        (
+            "forward".into(),
+            Settings {
+                ws: true,
+                ws_listen: Some(address),
+                event_types: ["notice".into()].into(),
+                ..Settings::default()
+            },
+        ),
+    ]
+    .into();
+    configure(&app, record.clone(), settings, Some(1))
+        .await
+        .unwrap();
+    let mut reverse = accept(&reverse_listener, "fixture").await;
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut forward, _) = tokio_tungstenite::client_async(format!("ws://{address}/ws"), stream)
+        .await
+        .unwrap();
+    let text = "边界🙂".repeat(20000);
+    roundtrip(&mut forward, &text).await;
+    roundtrip(&mut reverse, &text).await;
+    app.events.scoped("different-owner").publish_onebot(
+        &record.uin,
+        json!({"post_type":"notice","text":"wrong owner"}),
+    );
+    app.events
+        .scoped(&record.id.to_string())
+        .publish_onebot(&record.uin, json!({"post_type":"notice","text":text}));
+    assert_eq!(receive(&mut forward).await["text"], text);
+    assert_eq!(receive(&mut reverse).await["text"], text);
+    forward.close(None).await.unwrap();
+    reverse.close(None).await.unwrap();
+    app.close().await.unwrap();
+}
 async fn closed(socket: &mut Socket) {
     let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
         .await

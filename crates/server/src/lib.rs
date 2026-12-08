@@ -155,6 +155,7 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
             tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(30))=>{
                 let Some(app)=weak.upgrade()else{break};
                 app.uploads.reap();
+                app.events.reap_idle();
                 let _ = tokio::task::spawn_blocking(tong_runtime::messages::reap_idle).await;
             }}
         }

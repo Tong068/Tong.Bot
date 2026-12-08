@@ -8,6 +8,10 @@ publish.workspace = true
 [features]
 synthetic-peer = []
 
+[[example]]
+name = "memory_accounts"
+required-features = ["synthetic-peer"]
+
 [dependencies]
 tong-core = { path = "../core" }
 serde.workspace = true
@@ -26,12 +30,16 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 tracing-appender = "0.2"
 md-5 = "0.10"
 futures-util = "0.3"
+flate2 = "1"
+tempfile = "3"
 aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 p256 = { version = "0.13", features = ["ecdh"] }
-tempfile = "3"
 

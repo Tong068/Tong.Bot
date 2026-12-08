@@ -13,6 +13,18 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 use tong_runtime::manager::Record;
 
+// The read buffer grows for large frames; protocol limits remain unchanged.
+const WS_READ_BUFFER: usize = 4 * 1024;
+const WS_WRITE_BUFFER: usize = 4 * 1024;
+
+fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    config.read_buffer_size = WS_READ_BUFFER;
+    config.write_buffer_size = WS_WRITE_BUFFER;
+    config.max_message_size = Some(onebot::ACTION_BODY_BYTES);
+    config
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
@@ -721,7 +733,9 @@ async fn upgrade(State(ep): State<Endpoint>, ws: WebSocketUpgrade) -> Response {
     let Ok(permit) = ep.slots.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    ws.max_message_size(onebot::ACTION_BODY_BYTES)
+    ws.read_buffer_size(WS_READ_BUFFER)
+        .write_buffer_size(WS_WRITE_BUFFER)
+        .max_message_size(onebot::ACTION_BODY_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             session(ep, socket).await
@@ -847,11 +861,9 @@ async fn reverse(ep: Endpoint) {
                         .unwrap(),
                 );
             }
-            let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-            cfg.max_message_size = Some(onebot::ACTION_BODY_BYTES);
             match tokio::time::timeout(
                 Duration::from_secs(8),
-                tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
+                tokio_tungstenite::connect_async_with_config(req, Some(websocket_config()), false),
             )
             .await
             {

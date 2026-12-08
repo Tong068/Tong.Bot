@@ -38,9 +38,9 @@ async fn image_metadata_is_not_published_as_unparsed_content() {
         .publish_received(
             OWNER,
             1,
-            message,
+            &message,
             Ok(Some(json!({"post_type":"message","message_id":1}))),
-            &mut VecDeque::new(),
+            &mut RecentIds::default(),
         )
         .await;
     let log = events.recent_logs().pop().unwrap();
@@ -68,9 +68,9 @@ async fn image_log_reaches_web_and_terminal_projection_and_respects_content_swit
             .publish_received(
                 OWNER,
                 1,
-                message,
+                &message,
                 Ok(Some(json!({"post_type":"message","message_id":1}))),
-                &mut VecDeque::new(),
+                &mut RecentIds::default(),
             )
             .await;
         let log = events.recent_logs().pop().unwrap();
@@ -195,7 +195,7 @@ async fn failed_empty_or_mismatched_profiles_do_not_drop_or_mislabel_private_mes
     let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
     *account.roster_queries.lock().await = Some(tx);
     let mut output = events.onebot_events(OWNER);
-    let mut seen = VecDeque::new();
+    let mut seen = RecentIds::default();
     for (index, result) in [
         Err(Error {
             code: "REQUEST_TIMEOUT",

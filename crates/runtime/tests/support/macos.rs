@@ -81,7 +81,7 @@ impl State {
     fn progress(&self) -> Value {
         json!({"generation":self.generation,"connection_generation":self.connection,"closed":self.closed,"token_ready":self.token,"short_mode":2,"security_ready":(self.security>0 || self.force_refresh) && self.pending.is_none(),"report_ready":self.reports>0 && self.pending.is_none(),"pending":self.pending.as_ref().map(|p|&p.0),"configured_commands":["Custom.MacSigned"],"reports":{}})
     }
-    fn apply(&mut self, path: &str, v: &Value) -> Value {
+    pub(crate) fn apply(&mut self, path: &str, v: &Value) -> Value {
         if path == "/api/tong/macos/v1/contexts" {
             fields(v, &["device_id"]);
             let label = v["device_id"].as_str().unwrap();
