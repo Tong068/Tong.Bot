@@ -7,28 +7,10 @@ pub(super) async fn stage(
     source: &str,
 ) -> Result<(file_upload::Staged, transcode::Video), Value> {
     let root = app.manager.as_ref().unwrap().root_for(r);
-    let mut staged = file_upload::stage(app, r, source, "").await?;
-    let mut metadata = transcode::video(&root, &staged.path).await?;
-    let mut header = [0; 12];
-    staged
-        .file
-        .read_exact(&mut header)
-        .await
-        .map_err(|_| bad())?;
-    staged
-        .file
-        .rewind()
-        .await
-        .map_err(|_| failed(100, "MEDIA_FILE_IO"))?;
-    if !metadata.h264 || &header[4..8] != b"ftyp" {
-        let (_directory, path) =
-            transcode::normalize_video(&root, &staged.path, metadata.h264).await?;
-        staged = file_upload::stage(app, r, path.to_str().ok_or_else(bad)?, "video.mp4").await?;
-        metadata = transcode::video(&root, &staged.path).await?;
-        if !metadata.h264 {
-            return Err(failed(100, "VIDEO_CODEC_MISMATCH"));
-        }
-    }
+    let staged = file_upload::stage(app, r, source, "").await?;
+    // Upload the original video, as other QQ adapters do. Probing and extracting
+    // a cover must not turn HEVC/AV1 or other containers into a full transcode.
+    let metadata = transcode::video(&root, &staged.path).await?;
     Ok((staged, metadata))
 }
 pub(super) async fn prepare(
@@ -142,4 +124,101 @@ pub(super) async fn prepare(
         business,
         compatibility: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Digest;
+
+    async fn assert_original(app: &App, record: &Record, source: &std::path::Path) {
+        let original = tokio::fs::read(source).await.unwrap();
+        let started = Instant::now();
+        let (mut staged, metadata) = stage(app, record, source.to_str().unwrap())
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+        let mut bytes = Vec::new();
+        // The upload reader must still be at offset zero after metadata probing.
+        staged.file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes.len(), original.len());
+        assert!(bytes == original, "video staging changed the source bytes");
+        assert_eq!(staged.info.size as usize, original.len());
+        assert_eq!(staged.info.md5, md5::Md5::digest(&original).to_vec());
+        assert_eq!(staged.info.sha1, sha1::Sha1::digest(&original).to_vec());
+        assert!(metadata.width > 0 && metadata.height > 0);
+        assert!(metadata.duration > 0 && metadata.duration_ms > 0);
+        wire::image(&metadata.thumbnail).unwrap();
+        eprintln!(
+            "{}: preserved {} bytes, {}x{}, {} ms, staged in {:?}",
+            source.file_name().unwrap().to_string_lossy(),
+            bytes.len(),
+            metadata.width,
+            metadata.height,
+            metadata.duration_ms,
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg/ffprobe with libx264, libx265 and libaom-av1"]
+    async fn video_staging_preserves_original_bytes_and_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::open_client(Config {
+            private_dir: temp.path().join(".private/video"),
+            ui_dir: temp.path().join("web"),
+            log_messages: false,
+            max_requests: 4,
+        })
+        .unwrap();
+        let manager = app.manager.as_ref().unwrap();
+        let id = manager
+            .add("12345678".into(), "video fixture".into(), "test-kernel")
+            .await
+            .unwrap();
+        let record = manager.record_by_id(id).await.unwrap();
+        for (codec, extension) in [
+            ("libx264", "mp4"),
+            ("libx265", "mp4"),
+            ("libaom-av1", "mp4"),
+            ("libx265", "mkv"),
+        ] {
+            let input = temp.path().join(format!("{codec}.{extension}"));
+            let mut command = tokio::process::Command::new("ffmpeg");
+            command.kill_on_drop(true);
+            #[cfg(windows)]
+            command.creation_flags(0x08000000);
+            command.args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x48:r=2:d=1",
+                "-c:v",
+                codec,
+                "-threads",
+                "1",
+            ]);
+            if codec == "libx265" {
+                command.args(["-x265-params", "pools=1:frame-threads=1"]);
+            }
+            let output =
+                tokio::time::timeout(Duration::from_secs(45), command.arg(&input).output())
+                    .await
+                    .expect("fixture generation timed out")
+                    .expect("ffmpeg is required for this regression test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_original(&app, &record, &input).await;
+        }
+        // Also exercise a real incident sample without adding private media to Git.
+        if let Some(input) = std::env::var_os("TONG_TEST_VIDEO_INPUT") {
+            assert_original(&app, &record, std::path::Path::new(&input)).await;
+        }
+        app.close().await.unwrap();
+    }
 }

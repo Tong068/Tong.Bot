@@ -95,7 +95,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           apt-get update
-          apt-get install --no-install-recommends -y python3 python-is-python3 libclang-dev
+          apt-get install --no-install-recommends -y python3 python-is-python3 libclang-dev ffmpeg
       - name: Install repository Rust toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@v2
@@ -107,6 +107,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Rust tests
         run: cargo test --locked --workspace --target ${{ matrix.target }}
+      - name: Verify original video upload bytes
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p tong-server --lib --target ${{ matrix.target }} video_staging_preserves_original_bytes_and_metadata -- --ignored
       - name: Check all Rust features
         run: cargo check --locked --workspace --all-targets --all-features --target ${{ matrix.target }}
       - name: Build release binaries

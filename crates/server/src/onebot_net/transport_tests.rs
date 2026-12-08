@@ -931,11 +931,14 @@ async fn other_accounts_connection_changes_preserve_existing_reverse_websocket()
         "updating another account closed the old WS"
     );
     let updated = updated.json::<Value>().await.unwrap();
-    let deleted = request(reqwest::Method::DELETE, &format!("/onebot/connections/{id}"))
-        .json(&json!({"revision":updated["revision"]}))
-        .send()
-        .await
-        .unwrap();
+    let deleted = request(
+        reqwest::Method::DELETE,
+        &format!("/onebot/connections/{id}"),
+    )
+    .json(&json!({"revision":updated["revision"]}))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(deleted.status(), 200);
     assert!(
         !original_stop.is_cancelled(),

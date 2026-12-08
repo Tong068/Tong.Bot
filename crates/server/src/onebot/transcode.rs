@@ -318,7 +318,6 @@ pub(super) async fn convert(root: &Path, source: &[u8], format: &str) -> Result<
         .map_err(|_| failed(100, "MEDIA_CODEC_IO"))
 }
 pub(super) struct Video {
-    pub h264: bool,
     pub width: u32,
     pub height: u32,
     pub duration: u32,
@@ -336,7 +335,7 @@ pub(super) async fn video(root: &Path, input: &Path) -> Result<Video, Value> {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,duration,codec_name:format=duration,format_name",
+        "stream=width,height,duration:format=duration",
         "-of",
         "json",
         "-o",
@@ -418,60 +417,10 @@ pub(super) async fn video(root: &Path, input: &Path) -> Result<Video, Value> {
         .await
         .map_err(|_| failed(100, "MEDIA_CODEC_IO"))?;
     Ok(Video {
-        h264: stream["codec_name"] == "h264",
         width: width as u32,
         height: height as u32,
         duration: duration.ceil() as u32,
         duration_ms: (duration * 1000.0).round() as u64,
         thumbnail,
     })
-}
-pub(super) async fn normalize_video(
-    root: &Path,
-    input: &Path,
-    copy_video: bool,
-) -> Result<(tempfile::TempDir, PathBuf), Value> {
-    let directory = tempfile::tempdir_in(root).map_err(|_| failed(100, "MEDIA_CODEC_IO"))?;
-    let output = directory.path().join("normalized.mp4");
-    let mut args = [
-        "-nostdin",
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-i",
-    ]
-    .map(OsStr::new)
-    .to_vec();
-    args.push(input.as_os_str());
-    args.extend(
-        [
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c:a",
-            "aac",
-            "-c:v",
-            if copy_video { "copy" } else { "libx264" },
-        ]
-        .map(OsStr::new),
-    );
-    if !copy_video {
-        args.extend(
-            [
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            ]
-            .map(OsStr::new),
-        );
-    }
-    args.extend(["-movflags", "+faststart", "-f", "mp4"].map(OsStr::new));
-    args.push(output.as_os_str());
-    run("ffmpeg", &args).await?;
-    Ok((directory, output))
 }
