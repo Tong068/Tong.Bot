@@ -51,41 +51,57 @@ pub fn sized16(data: impl AsRef<[u8]>) -> Result<Vec<u8>> {
     check(b.len() <= u16::MAX as usize, "PACKET_LENGTH")?;
     Ok([(b.len() as u16).to_be_bytes().as_slice(), b].concat())
 }
-pub fn varint(mut n: u64) -> Vec<u8> {
-    let mut b = Vec::new();
+fn varint_len(n: u64) -> usize {
+    (64 - n.leading_zeros()).max(1).div_ceil(7) as usize
+}
+fn write_varint(b: &mut Vec<u8>, mut n: u64) {
     loop {
         let v = (n & 127) as u8;
         n >>= 7;
         b.push(v | if n == 0 { 0 } else { 128 });
         if n == 0 {
-            return b;
+            return;
         }
     }
 }
-fn tag(n: u32, wire: u8) -> Vec<u8> {
+pub fn varint(n: u64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(varint_len(n));
+    write_varint(&mut b, n);
+    b
+}
+fn tag(n: u32, wire: u8) -> u64 {
     assert!((1..=0x1fffffff).contains(&n));
-    varint((n as u64) * 8 + wire as u64)
+    (n as u64) * 8 + wire as u64
 }
 pub fn uint(n: u32, v: u64) -> Vec<u8> {
-    [tag(n, 0), varint(v)].concat()
+    let key = tag(n, 0);
+    let mut out = Vec::with_capacity(varint_len(key) + varint_len(v));
+    write_varint(&mut out, key);
+    write_varint(&mut out, v);
+    out
 }
 pub fn bytes(n: u32, v: impl AsRef<[u8]>) -> Vec<u8> {
     let v = v.as_ref();
-    [tag(n, 2), varint(v.len() as u64), v.to_vec()].concat()
+    let key = tag(n, 2);
+    let mut out = Vec::with_capacity(varint_len(key) + varint_len(v.len() as u64) + v.len());
+    write_varint(&mut out, key);
+    write_varint(&mut out, v.len() as u64);
+    out.extend_from_slice(v);
+    out
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
+pub enum Value<B = Vec<u8>> {
     UInt(u64),
-    Bytes(Vec<u8>),
+    Bytes(B),
     Fixed64([u8; 8]),
     Fixed32([u8; 4]),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Field {
+pub struct Field<B = Vec<u8>> {
     pub number: u32,
-    pub value: Value,
+    pub value: Value<B>,
 }
-impl Field {
+impl<B> Field<B> {
     pub fn wire(&self) -> u8 {
         match self.value {
             Value::UInt(_) => 0,
@@ -110,6 +126,13 @@ fn read_varint(r: &mut Reader<'_>) -> Result<u64> {
     })
 }
 pub fn decode(data: &[u8], limit: usize) -> Result<Vec<Field>> {
+    decode_with(data, limit, <[u8]>::to_vec)
+}
+fn decode_with<'a, B>(
+    data: &'a [u8],
+    limit: usize,
+    bytes: impl Fn(&'a [u8]) -> B,
+) -> Result<Vec<Field<B>>> {
     check(data.len() <= 16 * 1024 * 1024, "PROTO_SIZE_LIMIT")?;
     let mut r = Reader::new(data);
     let mut out = Vec::new();
@@ -124,7 +147,7 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<Field>> {
                 let n = usize::try_from(read_varint(&mut r)?).map_err(|_| Error {
                     code: "PROTO_SIZE_LIMIT",
                 })?;
-                Value::Bytes(r.bytes(n)?.to_vec())
+                Value::Bytes(bytes(r.bytes(n)?))
             }
             5 => Value::Fixed32(r.bytes(4)?.try_into().unwrap()),
             _ => {
@@ -140,13 +163,13 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<Field>> {
     }
     Ok(out)
 }
-pub fn unique(fields: &[Field], n: u32) -> Result<Option<&Value>> {
+pub fn unique<B>(fields: &[Field<B>], n: u32) -> Result<Option<&Value<B>>> {
     let mut it = fields.iter().filter(|f| f.number == n);
     let v = it.next().map(|f| &f.value);
     check(it.next().is_none(), "PROTO_DUPLICATE")?;
     Ok(v)
 }
-pub fn scalar(fields: &[Field], n: u32) -> Result<Option<u64>> {
+pub fn scalar<B>(fields: &[Field<B>], n: u32) -> Result<Option<u64>> {
     match unique(fields, n)? {
         Some(Value::UInt(v)) => Ok(Some(*v)),
         None => Ok(None),
@@ -156,13 +179,13 @@ pub fn scalar(fields: &[Field], n: u32) -> Result<Option<u64>> {
     }
 }
 /// Protobuf repeated integers may use either packed or unpacked encoding.
-pub fn repeated_uint(fields: &[Field], n: u32) -> Result<Vec<u64>> {
+pub fn repeated_uint<B: AsRef<[u8]>>(fields: &[Field<B>], n: u32) -> Result<Vec<u64>> {
     let mut out = Vec::new();
     for f in fields.iter().filter(|f| f.number == n) {
         match &f.value {
             Value::UInt(v) => out.push(*v),
             Value::Bytes(b) => {
-                let mut r = Reader::new(b);
+                let mut r = Reader::new(b.as_ref());
                 while r.remaining() > 0 {
                     check(out.len() < 4096, "PROTO_FIELD_LIMIT")?;
                     out.push(read_varint(&mut r)?);
@@ -184,5 +207,27 @@ pub fn blob(fields: &[Field], n: u32) -> Result<Option<&[u8]>> {
         _ => Err(Error {
             code: "PROTO_WIRE_MISMATCH",
         }),
+    }
+}
+
+/// Read-only protobuf views. Nested fields borrow the original packet; only
+/// field descriptors and the final domain objects allocate.
+pub mod borrowed {
+    use super::{Error, Result};
+    pub use super::{bytes, repeated_uint, scalar, uint, unique, varint};
+    pub type Field<'a> = super::Field<&'a [u8]>;
+    pub type Value<'a> = super::Value<&'a [u8]>;
+
+    pub fn decode(data: &[u8], limit: usize) -> Result<Vec<Field<'_>>> {
+        super::decode_with(data, limit, |bytes| bytes)
+    }
+    pub fn blob<'a>(fields: &[Field<'a>], n: u32) -> Result<Option<&'a [u8]>> {
+        match unique(fields, n)? {
+            Some(Value::Bytes(v)) => Ok(Some(*v)),
+            None => Ok(None),
+            _ => Err(Error {
+                code: "PROTO_WIRE_MISMATCH",
+            }),
+        }
     }
 }

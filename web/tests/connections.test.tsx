@@ -117,6 +117,22 @@ describe('connection editor', () => {
 });
 
 describe('managed connection list', () => {
+  it.each([32, 64])('allows creating another connection with %i existing connections', async count => {
+    const rows = Array.from({ length: count }, (_, index) => view({ id: `c-${index}`, name: `应用 ${index}` }));
+    vi.spyOn(api, 'connections').mockResolvedValue(rows);
+    const create = vi.spyOn(api, 'createConnection').mockResolvedValue(view({ id: 'new', name: '新增应用', instanceId: 'two' }));
+    render(<Connections instances={instances} initialAccount="two" />);
+    await screen.findByText(`${count} 个连接 · 0 个已启用`);
+    const add = screen.getByRole('button', { name: '新增连接' });
+    expect(add).toBeEnabled();
+    expect(screen.queryByText(/连接上限/)).not.toBeInTheDocument();
+    fireEvent.click(add);
+    fireEvent.change(screen.getByLabelText('连接名称（必填）'), { target: { value: '新增应用' } });
+    submit();
+    await screen.findByRole('heading', { name: '新增应用' });
+    expect(create).toHaveBeenCalledOnce();
+    expect(screen.getByRole('button', { name: '新增连接' })).toBeEnabled();
+  });
   it('supports four tabs and filters multiple connections for the same account', async () => {
     const user = userEvent.setup(); vi.spyOn(api, 'connections').mockResolvedValue([view(), view({ id: 'c-two', name: '应用二' }), view({ id: 'other', name: '另一账号', instanceId: 'two' }), view({ id: 'ws', name: 'WS入口', kind: 'forward_ws', port: 3002 })]);
     render(<Connections instances={instances} />); await screen.findByRole('heading', { name: '应用一' });

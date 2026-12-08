@@ -9,7 +9,7 @@ use std::path::Path;
 
 mod database;
 use database::open;
-pub use database::{Database, run};
+pub use database::{Database, reap_idle, run};
 mod operations;
 mod recall;
 mod recent;
@@ -201,8 +201,7 @@ fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Valu
         }] = name.clone().into();
     }
     let mut event = json!({"post_type":"message","message_type":m.kind,"sub_type":if m.kind=="group"{"normal"}else if m.temporary_group_uin.is_some(){"group"}else{"friend"},
-        "self_id":owner,"user_id":user,"sender":sender,"time":number(&m.time_seconds)?,"message":m.segments,
-        "raw_message":m.segments.iter().map(|s|s.cq()).collect::<String>(),"font":0,
+        "self_id":owner,"user_id":user,"sender":sender,"time":number(&m.time_seconds)?,"font":0,
         "message_seq":number(&m.sequence)?,"completeText":m.complete_text,"unsupportedFields":m.unsupported_fields});
     event["client_sequence"] = m.client_sequence.into();
     event["unsupportedDetails"] = json!(m.unsupported_details);

@@ -360,8 +360,13 @@ async fn shutdown_request(State(app): State<Arc<App>>) -> Json<serde_json::Value
     app.stop.cancel();
     Json(json!({"accepted":true}))
 }
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    tong_runtime::executor::build()
+        .expect("runtime initialization")
+        .block_on(run())
+}
+
+async fn run() -> std::process::ExitCode {
     let _logs = tong_runtime::logging::init().expect("logging");
     let a = Args::parse();
     #[cfg(feature = "synthetic-peer")]

@@ -5,13 +5,21 @@ use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
 };
 
 type Pools = Mutex<HashMap<PathBuf, Weak<Pool>>>;
 static POOLS: OnceLock<Pools> = OnceLock::new();
+static IDLE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
+struct Idle {
+    at: Instant,
+    connection: Connection,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
 struct Pool {
-    idle: Mutex<Vec<Connection>>,
+    idle: Mutex<Option<Idle>>,
 }
 
 #[derive(Clone)]
@@ -25,7 +33,7 @@ impl Database {
         pools.retain(|_, pool| pool.strong_count() > 0);
         let pool = pools.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
             let pool = Arc::new(Pool {
-                idle: Mutex::new(Vec::new()),
+                idle: Mutex::new(None),
             });
             pools.insert(key, Arc::downgrade(&pool));
             pool
@@ -33,7 +41,29 @@ impl Database {
         Self { pool }
     }
     pub fn close_idle(&self) {
-        self.pool.idle.lock().unwrap().clear();
+        self.pool.idle.lock().unwrap().take();
+    }
+}
+
+/// Called by the service's existing maintenance task. Busy handles are never
+/// touched; active workloads retain their small hot page cache.
+pub fn reap_idle() {
+    let Some(pools) = POOLS.get() else { return };
+    let pools: Vec<_> = pools
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    let now = Instant::now();
+    for pool in pools {
+        let mut idle = pool.idle.lock().unwrap();
+        if idle
+            .as_ref()
+            .is_some_and(|entry| now.saturating_duration_since(entry.at) >= Duration::from_secs(60))
+        {
+            idle.take();
+        }
     }
 }
 
@@ -59,8 +89,14 @@ impl Drop for Lease {
             return;
         }
         let mut idle = self.pool.idle.lock().unwrap();
-        if idle.len() < 2 {
-            idle.push(connection);
+        if idle.is_none()
+            && let Ok(slot) = IDLE_SLOTS.clone().try_acquire_owned()
+        {
+            *idle = Some(Idle {
+                at: Instant::now(),
+                connection,
+                _slot: slot,
+            });
         }
     }
 }
@@ -69,13 +105,16 @@ pub(super) fn open(root: &Path) -> Result<Lease> {
     let directory = store::private_directory(root)?;
     let path = store::target(&directory, "messages.sqlite")?;
     let database = Database::new(root);
-    let cached = database.pool.idle.lock().unwrap().pop();
+    let cached = database.pool.idle.lock().unwrap().take();
     let connection = match cached {
-        Some(connection) => connection,
+        Some(entry) => entry.connection,
         None => {
             let connection = Connection::open(path).map_err(db_error)?;
             connection
                 .busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(db_error)?;
+            connection
+                .execute_batch("PRAGMA cache_size=-256; PRAGMA mmap_size=0;")
                 .map_err(db_error)?;
             super::initialize(&connection)?;
             connection
@@ -111,4 +150,43 @@ pub async fn run<T: Send + 'static>(
     .map_err(|_| Error {
         code: "MESSAGE_INDEX_IO",
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle_pool_is_small_and_expiry_preserves_committed_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private");
+        let db = Database::new(&root);
+        let first = open(&root).unwrap();
+        let second = open(&root).unwrap();
+        assert_eq!(
+            first
+                .pragma_query_value(None, "cache_size", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            -256
+        );
+        first
+            .execute("INSERT INTO identities VALUES('fixture',42)", [])
+            .unwrap();
+        drop(first);
+        drop(second);
+        {
+            let mut idle = db.pool.idle.lock().unwrap();
+            idle.as_mut().unwrap().at = Instant::now() - Duration::from_secs(61);
+        }
+        reap_idle();
+        assert!(db.pool.idle.lock().unwrap().is_none());
+        assert_eq!(
+            open(&root)
+                .unwrap()
+                .query_row("SELECT uin FROM identities WHERE uid='fixture'", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap(),
+            42
+        );
+    }
 }

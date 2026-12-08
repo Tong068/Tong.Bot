@@ -1058,10 +1058,9 @@ async fn nodes(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
     Ok(Json(Value::Array(result)))
 }
 fn validate_connection_set(rows: &[StoredConnection]) -> ApiResult<()> {
-    if rows.len() > 32 {
-        return Err(ApiError("ONEBOT_CONNECTION_LIMIT", 429));
-    }
-    for (index, row) in rows.iter().enumerate() {
+    let mut names = std::collections::HashSet::new();
+    let mut ports = std::collections::HashSet::new();
+    for row in rows {
         core::check(
             !row.name.trim().is_empty()
                 && row.name.len() <= 64
@@ -1113,20 +1112,10 @@ fn validate_connection_set(rows: &[StoredConnection]) -> ApiResult<()> {
                 "ONEBOT_URL_INVALID",
             )?;
         }
-        if rows[..index].iter().any(|previous| {
-            previous.instance_id == row.instance_id && previous.name.eq_ignore_ascii_case(&row.name)
-        }) {
+        if !names.insert((row.instance_id.as_str(), row.name.to_ascii_lowercase())) {
             return Err(ApiError("ONEBOT_NAME_CONFLICT", 409));
         }
-        if row.enabled
-            && listener
-            && rows[..index].iter().any(|previous| {
-                previous.enabled
-                    && matches!(previous.kind.as_str(), "http_api" | "forward_ws")
-                    && previous.host == row.host
-                    && previous.port == row.port
-            })
-        {
+        if row.enabled && listener && !ports.insert((row.host.as_str(), row.port)) {
             return Err(ApiError("ONEBOT_PORT_CONFLICT", 409));
         }
     }
@@ -1369,6 +1358,8 @@ async fn debug_upload(mut multipart: Multipart) -> ApiResult<Json<Value>> {
         json!({"file":format!("base64://{}",base64::engine::general_purpose::STANDARD.encode(&data)),"size":data.len(),"mediaType":kind}),
     ))
 }
+#[cfg(test)]
+mod connection_tests;
 mod debug_console;
 mod event_stream;
 use event_stream::{events, logs, stream_status};

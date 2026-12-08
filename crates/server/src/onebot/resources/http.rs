@@ -149,12 +149,12 @@ impl Download {
         Err(failed(100, "MEDIA_HTTP_RESUME_LIMIT"))
     }
 
-    pub async fn chunk(&mut self, received: usize) -> Result<Vec<u8>, Value> {
+    pub async fn chunk(&mut self, received: usize) -> Result<Bytes, Value> {
         loop {
             match self.response.chunk().await {
                 Ok(Some(bytes)) if bytes.is_empty() => continue,
-                Ok(Some(bytes)) => return Ok(bytes.to_vec()),
-                Ok(None) if self.size.is_none_or(|n| n == received) => return Ok(Vec::new()),
+                Ok(Some(bytes)) => return Ok(bytes),
+                Ok(None) if self.size.is_none_or(|n| n == received) => return Ok(Bytes::new()),
                 Ok(None) | Err(_) => {
                     if received == 0 || self.validator.is_none() {
                         return Err(failed(100, "MEDIA_HTTP_IO"));

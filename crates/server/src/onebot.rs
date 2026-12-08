@@ -1554,6 +1554,7 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
                 result["data"] = json!({"type":"error","message":result["message"]});
             }
         }
+        app.events.scoped(&record.id.to_string()).publish_activity_lazy(&record.uin, || {
         // Omit arbitrary params and echo from activity. Both may contain credentials.
         let mut public_params = json!({});
         for field in ["message_id", "user_id", "group_id", "count"] {
@@ -1576,9 +1577,9 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
         if matches!(Handler::for_name(canonical),Handler::Resource|Handler::Download|Handler::Upload) {public_result["data"]=json!({"redacted":true});}
         if matches!(Handler::for_name(canonical),Handler::Extra|Handler::FileUpload|Handler::Owner|Handler::CustomFace|Handler::Collection|Handler::FriendDress|Handler::FlashDownload|Handler::FlashUpload|Handler::AlbumUpload|Handler::Interactions | Handler::Legacy) {public_result["data"]=json!({"redacted":true});}
         if matches!(Handler::for_name(canonical),Handler::Web|Handler::Qzone|Handler::QzonePublic|Handler::GroupWeb|Handler::QzoneFeeds|Handler::Album|Handler::Misc|Handler::Flash|Handler::ProfileLike) {public_result["data"]=json!({"redacted":true});}
-        let activity = json!({"kind":"action","uin":record.uin,"action":canonical,"params":public_params,
-            "response":public_result,"ms":started.elapsed().as_millis()});
-        app.events.scoped(&record.id.to_string()).publish_activity(&record.uin, activity);
+        json!({"kind":"action","uin":record.uin,"action":canonical,"params":public_params,
+            "response":public_result,"ms":started.elapsed().as_millis()})
+        });
         app.events.scoped(&record.id.to_string()).publish("onebot", json!({"uin":record.uin,"accountName":record.label,
             "action":canonical,"requestId":request_id,"durationMs":started.elapsed().as_millis() as u64,
             "domain":cookie_domain,"remoteCode":result["remoteCode"],

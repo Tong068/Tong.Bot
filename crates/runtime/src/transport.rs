@@ -178,6 +178,7 @@ impl Connection {
             tokio::select!{_=task_inner.stop.cancelled()=>break,r=timeout(Duration::from_secs(15),read.read_exact(&mut frame[4..]))=>{r.map_err(|_|Error{code:"FRAME_TIMEOUT"})?.map_err(|_|Error{code:"CONNECTION_CLOSED"})?;}}
             task_inner.traffic.received.fetch_add(1,Ordering::Relaxed);task_inner.traffic.received_bytes.fetch_add(frame.len() as u64,Ordering::Relaxed);
             *task_inner.last_rx.lock().await=Instant::now();let mut response=core::sso::decode(&frame,task_inner.decode_key.get())?;received_order+=1;response.received_order=received_order;
+            drop(frame);
             *task_inner.traffic.last_response.lock().unwrap()=Some(Instant::now());
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
             let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|core::sso::sync::PARAMS|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");

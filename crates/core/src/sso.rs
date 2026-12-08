@@ -90,15 +90,16 @@ pub fn decode(frame: &[u8], key: Option<&[u8; 16]>) -> Result<Response> {
     let uin = String::from_utf8(r.sized32()?.to_vec()).map_err(|_| Error { code: "SSO_UIN" })?;
     check(uin.bytes().all(|b| b.is_ascii_digit()), "SSO_UIN")?;
     let encrypted = r.bytes(r.remaining())?;
+    use std::borrow::Cow;
     let plain = match encryption {
-        0 => encrypted.to_vec(),
-        2 => tea_decrypt(encrypted, &[0; 16])?,
-        1 => tea_decrypt(
+        0 => Cow::Borrowed(encrypted),
+        2 => Cow::Owned(tea_decrypt(encrypted, &[0; 16])?),
+        1 => Cow::Owned(tea_decrypt(
             encrypted,
             key.ok_or(Error {
                 code: "SSO_KEY_UNAVAILABLE",
             })?,
-        )?,
+        )?),
         _ => {
             return Err(Error {
                 code: "SSO_KEY_UNAVAILABLE",
@@ -128,7 +129,7 @@ pub fn decode(frame: &[u8], key: Option<&[u8; 16]>) -> Result<Response> {
         h.u32()?;
     }
     h.end()?;
-    let mut body = r.sized32()?.to_vec();
+    let body = r.sized32()?;
     let error_trailer = if return_code != 0 && r.remaining() == 4 {
         let b = r.bytes(4)?;
         check(b == 4u32.to_be_bytes(), "SSO_ERROR_TRAILER")?;
@@ -137,17 +138,19 @@ pub fn decode(frame: &[u8], key: Option<&[u8; 16]>) -> Result<Response> {
         vec![]
     };
     r.end()?;
-    if compression & 1 != 0 {
+    let body = if compression & 1 != 0 {
         let mut inflated = Vec::new();
-        flate2::read::ZlibDecoder::new(body.as_slice())
+        flate2::read::ZlibDecoder::new(body)
             .take(16 * 1024 * 1024 + 1)
             .read_to_end(&mut inflated)
             .map_err(|_| Error {
                 code: "SSO_COMPRESSION",
             })?;
         check(inflated.len() <= 16 * 1024 * 1024, "SSO_BODY_LIMIT")?;
-        body = inflated;
-    }
+        inflated
+    } else {
+        body.to_vec()
+    };
     Ok(Response {
         received_order: 0,
         protocol,

@@ -1,26 +1,26 @@
 use crate::{
     Error, Result, check,
-    codec::{self, Field, Value},
+    codec::borrowed::{self as codec, Field, Value},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub mod recall;
 mod sync_notice;
-fn fields(b: &[u8]) -> Result<Vec<Field>> {
+fn fields(b: &[u8]) -> Result<Vec<Field<'_>>> {
     check(b.len() <= 1024 * 1024, "MESSAGE_SIZE_LIMIT")?;
     codec::decode(b, 2048)
 }
-fn required(f: &[Field], n: u32) -> Result<&[u8]> {
+fn required<'a>(f: &[Field<'a>], n: u32) -> Result<&'a [u8]> {
     codec::blob(f, n)?.ok_or(Error {
         code: "MESSAGE_FORMAT",
     })
 }
-fn required_u(f: &[Field], n: u32) -> Result<u64> {
+fn required_u(f: &[Field<'_>], n: u32) -> Result<u64> {
     codec::scalar(f, n)?.ok_or(Error {
         code: "MESSAGE_FORMAT",
     })
 }
-fn uin(f: &[Field], n: u32) -> Result<Option<String>> {
+fn uin(f: &[Field<'_>], n: u32) -> Result<Option<String>> {
     match codec::scalar(f, n)? {
         None | Some(0) => Ok(None),
         Some(v) => {
@@ -29,7 +29,7 @@ fn uin(f: &[Field], n: u32) -> Result<Option<String>> {
         }
     }
 }
-fn uid(f: &[Field], n: u32) -> Result<Option<String>> {
+fn uid(f: &[Field<'_>], n: u32) -> Result<Option<String>> {
     match codec::blob(f, n)? {
         None => Ok(None),
         Some(b) => {
@@ -239,12 +239,12 @@ fn card_data(bytes: &[u8]) -> Result<String> {
         code: "CARD_FORMAT",
     })
 }
-fn media_name(f: &[Field], tag: u32) -> Result<String> {
+fn media_name(f: &[Field<'_>], tag: u32) -> Result<String> {
     display_name(f, tag)?.ok_or(Error {
         code: "MEDIA_NAME_MISSING",
     })
 }
-fn source_seq(f: &[Field]) -> Result<u32> {
+fn source_seq(f: &[Field<'_>]) -> Result<u32> {
     // Readers accept the packed and unpacked protobuf forms for a single source.
     let n = match codec::scalar(f, 1) {
         Ok(Some(n)) => n,
@@ -260,7 +260,7 @@ fn source_seq(f: &[Field]) -> Result<u32> {
         code: "MESSAGE_FORMAT",
     })
 }
-fn element(field: &Field, text: &mut String) -> Result<(Segment, bool)> {
+fn element(field: &Field<'_>, text: &mut String) -> Result<(Segment, bool)> {
     let Value::Bytes(bytes) = &field.value else {
         return Err(Error {
             code: "MESSAGE_FORMAT",
@@ -447,7 +447,7 @@ fn element(field: &Field, text: &mut String) -> Result<(Segment, bool)> {
 // GeneralFlags (37) only when field 6 is 1. Flag 2 can carry a resource ID
 // beside complete image content; it is metadata, not an unexpanded message.
 // Do not hide unknown fields, malformed metadata, or an unexpanded long message.
-fn is_message_metadata(field: &Field) -> bool {
+fn is_message_metadata(field: &Field<'_>) -> bool {
     if !matches!(field.number, 9 | 16 | 21 | 37) {
         return false;
     }
@@ -460,13 +460,12 @@ fn is_message_metadata(field: &Field) -> bool {
     if field.number != 37 {
         return true;
     }
-    match (codec::scalar(&part, 6), codec::blob(&part, 7)) {
-        (Ok(None | Some(0)), Ok(None | Some([]))) => true,
-        (Ok(Some(2)), Ok(_)) => true,
-        _ => false,
-    }
+    matches!(
+        (codec::scalar(&part, 6), codec::blob(&part, 7)),
+        (Ok(None | Some(0)), Ok(None | Some([]))) | (Ok(Some(2)), Ok(_))
+    )
 }
-fn element_diagnostics(field: &Field) -> serde_json::Value {
+fn element_diagnostics(field: &Field<'_>) -> serde_json::Value {
     let mut detail = serde_json::json!({"field":field.number,"wire":field.wire()});
     if let Value::Bytes(raw) = &field.value {
         detail["length"] = raw.len().into();
@@ -506,7 +505,7 @@ fn element_diagnostics(field: &Field) -> serde_json::Value {
     }
     detail
 }
-fn display_name(f: &[Field], n: u32) -> Result<Option<String>> {
+fn display_name(f: &[Field<'_>], n: u32) -> Result<Option<String>> {
     codec::blob(f, n)?
         .filter(|b| !b.is_empty())
         .map(|b| {
@@ -695,7 +694,7 @@ pub fn push_diagnostics(raw: &[u8]) -> serde_json::Value {
         // Record field layout only for recall failures; UID/text/sequence
         // values are deliberately excluded. This distinguishes absent routing
         // from a different notification payload without dumping chat data.
-        let shape = |f: &[Field]| {
+        let shape = |f: &[Field<'_>]| {
             f.iter()
                 .take(32)
                 .map(|f| format!("{}/{}", f.number, f.wire()))
@@ -838,7 +837,10 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
     {
         // msgContent owns the authoritative C2C file; avoid duplicating a legacy copy.
         rich.retain(|f| f.number != 3);
-        rich.extend(fields(&codec::bytes(3, file))?);
+        rich.push(Field {
+            number: 3,
+            value: Value::Bytes(file),
+        });
     }
     let nt_voice = rich.iter().filter(|f| f.number == 2).any(|f| {
         let Value::Bytes(raw) = &f.value else {
@@ -1261,7 +1263,7 @@ pub struct FriendRequest {
     pub comment: String,
 }
 
-fn online_devices(content: &[Field]) -> Result<Vec<OnlineDevice>> {
+fn online_devices(content: &[Field<'_>]) -> Result<Vec<OnlineDevice>> {
     let mut devices = Vec::<OnlineDevice>::new();
     for entry in content.iter().filter(|f| f.number == 5) {
         let Value::Bytes(raw) = &entry.value else {
@@ -1904,7 +1906,7 @@ pub fn send_result_for(
         return Ok(out);
     }
     let f = fields(&r.body)?;
-    let word = |f: &[Field], n| -> Result<Option<u32>> {
+    let word = |f: &[Field<'_>], n| -> Result<Option<u32>> {
         let v = codec::scalar(f, n)?;
         check(
             v.is_none_or(|v| v <= u32::MAX as u64),
@@ -1912,7 +1914,7 @@ pub fn send_result_for(
         )?;
         Ok(v.map(|v| v as u32))
     };
-    let blob = |f: &[Field], n| -> Result<()> {
+    let blob = |f: &[Field<'_>], n| -> Result<()> {
         if let Some(b) = codec::blob(f, n)? {
             check(b.len() <= 65536, "SEND_RESPONSE_LIMIT")?;
         }

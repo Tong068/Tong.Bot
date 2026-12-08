@@ -4,10 +4,12 @@ pub mod account;
 pub mod business;
 pub mod device;
 pub mod event_stream;
+pub mod executor;
 pub mod http_transport;
 pub mod logging;
 pub mod login;
 pub mod manager;
+mod memory;
 pub mod messages;
 pub mod remote;
 pub mod roster;
@@ -31,7 +33,7 @@ pub struct Events {
     account_id: Option<String>,
     log_identity: Arc<Mutex<(String, String)>>,
     log_gate: Arc<Mutex<logging::LogGate>>,
-    logs: Arc<Mutex<std::collections::VecDeque<logging::LogRecord>>>,
+    logs: Arc<Mutex<std::collections::VecDeque<Arc<logging::LogRecord>>>>,
 }
 type JsonFeed = broadcast::Sender<Arc<serde_json::Value>>;
 struct OwnerFeeds {
@@ -80,7 +82,7 @@ pub struct Event {
     pub kind: String,
     pub data: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub log: Option<logging::LogRecord>,
+    pub log: Option<Arc<logging::LogRecord>>,
 }
 impl Default for Events {
     fn default() -> Self {
@@ -117,6 +119,13 @@ impl Events {
         self.account_id.as_deref().unwrap_or("")
     }
     pub fn recent_logs(&self) -> Vec<logging::LogRecord> {
+        self.log_snapshot()
+            .iter()
+            .map(|log| (**log).clone())
+            .collect()
+    }
+    /// Keep snapshot serialization outside the lock without copying log bodies.
+    pub fn log_snapshot(&self) -> Vec<Arc<logging::LogRecord>> {
         self.logs.lock().unwrap().iter().cloned().collect()
     }
     pub fn activity(&self, uin: &str) -> broadcast::Sender<Arc<serde_json::Value>> {
@@ -145,8 +154,24 @@ impl Events {
             obj.insert("accountId".into(), serde_json::json!(id));
         }
         let value = Arc::new(value);
-        let _ = self.activity(uin).send(value.clone());
+        if let Some(owner) = self.owners.lock().unwrap().get(&self.owner_key(uin)) {
+            let _ = owner.activity.send(value.clone());
+        }
         let _ = self.activity_all.send(value);
+    }
+    /// Developer diagnostics have no replay; don't build large JSON copies when
+    /// nobody is watching. Subscription races have the same live-only semantics.
+    pub fn publish_activity_lazy(&self, uin: &str, build: impl FnOnce() -> serde_json::Value) {
+        let watching = self.activity_all.receiver_count() > 0
+            || self
+                .owners
+                .lock()
+                .unwrap()
+                .get(&self.owner_key(uin))
+                .is_some_and(|owner| owner.activity.receiver_count() > 0);
+        if watching {
+            self.publish_activity(uin, build());
+        }
     }
     pub fn onebot_events(&self, uin: &str) -> broadcast::Receiver<Arc<serde_json::Value>> {
         self.owners
@@ -158,13 +183,13 @@ impl Events {
             .subscribe()
     }
     pub fn publish_onebot(&self, uin: &str, event: serde_json::Value) {
-        self.publish_activity(
+        self.publish_activity_lazy(
             uin,
-            serde_json::json!({"kind":"event","uin":uin,"event":event}),
+            || serde_json::json!({"kind":"event","uin":uin,"event":event}),
         );
-        let mut owners = self.owners.lock().unwrap();
-        let owner = owners.entry(self.owner_key(uin)).or_default();
-        let _ = owner.events.send(Arc::new(event));
+        if let Some(owner) = self.owners.lock().unwrap().get(&self.owner_key(uin)) {
+            let _ = owner.events.send(Arc::new(event));
+        }
     }
     pub fn signature_result(&self, request_id: &str, error: Option<&'static str>) {
         self.publish(
@@ -204,7 +229,7 @@ impl Events {
             data,
             log: None,
         };
-        if serde_json::to_vec(&e).is_ok_and(|b| b.len() > 32768) {
+        if !memory::json_fits(&e, 32768) {
             tracing::warn!(code = "EVENT_TOO_LARGE", operation = "event-drop");
             return;
         }
@@ -220,7 +245,7 @@ impl Events {
             if self.log_gate.lock().unwrap().admit(&mut log, e.at) {
                 log.emit();
                 if !matches!(log.level, "DEBUG" | "TRACE") {
-                    e.log = Some(log);
+                    e.log = Some(Arc::new(log));
                 }
             }
         }
@@ -270,6 +295,47 @@ impl Events {
 mod event_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn activity_is_lazy_and_onebot_delivery_remains_owner_scoped() {
+        let events = Events::new();
+        events.publish_activity_lazy("123", || panic!("no diagnostic subscribers"));
+        events.publish_onebot("123", json!({"message":"unused"}));
+        assert!(events.owners.lock().unwrap().is_empty());
+        let owner = events.scoped("one");
+        let other = events.scoped("two");
+        let mut onebot = owner.onebot_events("123");
+        let mut unrelated = other.onebot_events("123");
+        owner.publish_activity_lazy("123", || panic!("OneBot is not a diagnostic subscriber"));
+        let mut activity = events.subscribe_activity();
+        owner.publish_onebot("123", json!({"message":"delivered"}));
+        assert_eq!(onebot.try_recv().unwrap()["message"], "delivered");
+        assert!(unrelated.try_recv().is_err());
+        let diagnostic = activity.try_recv().unwrap();
+        assert_eq!(diagnostic["accountId"], "one");
+        assert_eq!(diagnostic["event"]["message"], "delivered");
+        drop(activity);
+        let mut owner_activity = owner.activity("123").subscribe();
+        owner.publish_activity_lazy("123", || json!({"kind":"action"}));
+        assert_eq!(owner_activity.try_recv().unwrap()["kind"], "action");
+    }
+
+    #[test]
+    fn history_and_log_snapshots_share_bodies_without_changing_wire_json() {
+        let events = Events::new();
+        events.publish(
+            "message",
+            json!({"direction":"receive","summary":"hello","uin":"123"}),
+        );
+        let history = events.recent();
+        let logs = events.log_snapshot();
+        assert_eq!(logs.len(), 1);
+        assert!(Arc::ptr_eq(history[0].log.as_ref().unwrap(), &logs[0]));
+        assert_eq!(
+            serde_json::to_value(&logs).unwrap(),
+            serde_json::to_value(events.recent_logs()).unwrap()
+        );
+    }
 
     #[test]
     fn control_updates_reach_subscribers_without_evicting_protocol_history() {

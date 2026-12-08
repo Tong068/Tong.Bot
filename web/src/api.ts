@@ -164,7 +164,6 @@ const statusErrors: Record<string, string> = {
   onebot_revision_conflict: '配置版本已变更，请读取最新版本后重试',
   onebot_name_conflict: '同一账号已有此名称，请更换连接名称',
   onebot_port_conflict: '端口已被其他已启用连接占用，请更换端口或停用该连接',
-  onebot_connection_limit: '最多保存 32 个连接，请删除不需要的连接后重试',
   onebot_connection_not_found: '连接已不存在，请刷新列表',
   onebot_kind_immutable: '连接类型不可修改，请新建另一类型的连接',
   onebot_name_invalid: '连接名称需为 1–64 个字符且不含控制字符',

@@ -4,6 +4,8 @@ use base64::Engine;
 use sha2::Digest;
 use tong_runtime::core::media::Resource;
 mod http;
+#[cfg(test)]
+mod memory_tests;
 mod refresh;
 fn expected_sha256(p: &Value) -> Result<Option<Vec<u8>>, Value> {
     p.get("expected_sha256")
@@ -296,15 +298,14 @@ enum Input {
     Upload(Arc<debug::Upload>),
     Http(Box<http::Download>),
     Local(tokio::fs::File),
-    Memory(std::io::Cursor<Vec<u8>>),
+    Memory(Bytes),
 }
 pub(super) struct Reader {
     input: Input,
     pub name: String,
     pub size: Option<usize>,
     pub received: usize,
-    pending: Vec<u8>,
-    offset: usize,
+    pending: Bytes,
     ended: bool,
     expected: Option<Vec<u8>>,
     hash: sha2::Sha256,
@@ -326,7 +327,7 @@ impl Reader {
             let bytes = media::load(app, r, source).await?;
             let size = bytes.len();
             (
-                Input::Memory(std::io::Cursor::new(bytes)),
+                Input::Memory(Bytes::from(bytes)),
                 "file.bin".to_string(),
                 size,
             )
@@ -363,8 +364,7 @@ impl Reader {
             name,
             size: Some(size),
             received: 0,
-            pending: Vec::new(),
-            offset: 0,
+            pending: Bytes::new(),
             ended: false,
             expected: None,
             hash: Default::default(),
@@ -467,8 +467,7 @@ impl Reader {
             name,
             size,
             received: 0,
-            pending: Vec::new(),
-            offset: 0,
+            pending: Bytes::new(),
             ended: false,
             expected,
             hash: Default::default(),
@@ -501,8 +500,7 @@ impl Reader {
                 size: Some(file.size),
                 input: Input::Upload(file),
                 received: 0,
-                pending: Vec::new(),
-                offset: 0,
+                pending: Bytes::new(),
                 ended: false,
                 expected,
                 hash: Default::default(),
@@ -545,7 +543,7 @@ impl Reader {
         reader.fingerprint = Some((resource.md5, resource.sha1));
         Ok(reader)
     }
-    pub(super) async fn read(&mut self, count: usize) -> Result<Option<Vec<u8>>, Value> {
+    pub(super) async fn read(&mut self, count: usize) -> Result<Option<Bytes>, Value> {
         if self.ended {
             return Ok(None);
         }
@@ -558,16 +556,14 @@ impl Reader {
                     .await
                     .map_err(|_| failed(100, "MEDIA_FILE_IO"))?;
                 bytes.truncate(n);
-                bytes
+                Bytes::from(bytes)
             }
             Input::Memory(file) => {
-                use std::io::Read;
-                let mut bytes = vec![0; count];
-                let n = file
-                    .read(&mut bytes)
-                    .map_err(|_| failed(100, "MEDIA_FILE_IO"))?;
-                bytes.truncate(n);
-                bytes
+                let chunk = file.split_to(count.min(file.len()));
+                if file.is_empty() {
+                    *file = Bytes::new();
+                }
+                chunk
             }
             Input::Upload(file) => {
                 let mut chunk = vec![0u8; count.min(file.size.saturating_sub(self.received))];
@@ -575,17 +571,18 @@ impl Reader {
                     .read_at(self.received as u64, &mut chunk)
                     .map_err(|_| failed(100, "UPLOAD_IO"))?;
                 chunk.truncate(n);
-                chunk
+                Bytes::from(chunk)
             }
             Input::Http(download) => {
-                if self.offset == self.pending.len() {
+                if self.pending.is_empty() {
                     self.pending = download.chunk(self.received).await?;
                     self.size = download.size;
-                    self.offset = 0;
                 }
-                let end = (self.offset + count).min(self.pending.len());
-                let chunk = self.pending[self.offset..end].to_vec();
-                self.offset = end;
+                let count = count.min(self.pending.len());
+                let chunk = self.pending.split_to(count);
+                if self.pending.is_empty() {
+                    self.pending = Bytes::new();
+                }
                 chunk
             }
         };

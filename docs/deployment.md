@@ -40,6 +40,7 @@ Linux 发布二进制位于 `target/release/tong-server`。将 `web/dist` 与二
 | `TONG_BOT_HOST` / `TONG_BOT_PORT` | HTTP 监听地址与端口；容器默认 `0.0.0.0:8080`，本机默认 `127.0.0.1:8080` |
 | `TONG_BOT_DATA` | 私有账号、管理凭据与连接配置的根目录 |
 | `TONG_BOT_WEB_DIR` | React 构建产物目录，默认 `web/dist` |
+| `TOKIO_WORKER_THREADS` | Tokio 工作线程数；默认取可用 CPU 数与 4 的较小值，内存紧张时可设为 1 或 2，高吞吐部署可显式增加 |
 | `TONG_BOT_ADMIN_USERNAME` / `TONG_BOT_ADMIN_PASSWORD` | 旧部署兼容：仅无管理员时导入 |
 | `TONG_BOT_ADMIN_ORIGIN` | 可选固定 CSRF Origin；未设置时允许同源 IP/localhost HTTP 或同源 HTTPS |
 | `TONG_BOT_SIGN_TOKEN_FILE` | 直接启动时可用私有 token 文件替代 token 环境变量 |

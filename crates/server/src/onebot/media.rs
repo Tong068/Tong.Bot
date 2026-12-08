@@ -116,13 +116,7 @@ pub(super) async fn load(app: &App, r: &Record, source: &str) -> Result<Vec<u8>,
         && !source.starts_with("upload:")
         && !source.starts_with("data:")
         && messages::resource(&root, source, None).is_ok();
-    let data = if source.starts_with("upload:") {
-        app.uploads
-            .find(r.id, source)
-            .ok_or_else(|| failed(100, "OWNER_UPLOAD_NOT_FOUND"))?
-            .bytes()
-            .map_err(|_| failed(100, "MEDIA_FILE_IO"))?
-    } else if let Some(s) = source.strip_prefix("base64://").or_else(|| {
+    let data = if let Some(s) = source.strip_prefix("base64://").or_else(|| {
         source
             .strip_prefix("data:")
             .and_then(|s| s.split_once(";base64,").map(|(_, s)| s))
@@ -133,7 +127,11 @@ pub(super) async fn load(app: &App, r: &Record, source: &str) -> Result<Vec<u8>,
         base64::engine::general_purpose::STANDARD
             .decode(s)
             .map_err(|_| bad())?
-    } else if indexed || source.starts_with("https://") || source.starts_with("http://") {
+    } else if indexed
+        || source.starts_with("upload:")
+        || source.starts_with("https://")
+        || source.starts_with("http://")
+    {
         // Keep the owner's resource identity through download so forwarding
         // verifies the original size/hash before negotiating a new upload.
         let mut reader =
@@ -463,6 +461,45 @@ async fn prepare_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn uploaded_images_are_size_checked_before_reading_and_small_uploads_still_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::open_client(crate::Config {
+            private_dir: temp.path().join(".private"),
+            ui_dir: temp.path().join("web"),
+            log_messages: false,
+            max_requests: 8,
+        })
+        .unwrap();
+        let manager = app.manager.as_ref().unwrap();
+        let id = manager
+            .add("12345678".into(), "memory-test".into(), "6.8.0")
+            .await
+            .unwrap();
+        let record = manager
+            .records()
+            .await
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        let root = manager.root_for(&record);
+        let file = tempfile::tempfile_in(&root).unwrap();
+        file.set_len(LIMIT as u64 + 1).unwrap();
+        let large = app
+            .uploads
+            .store_file(id, "large.bin", file, LIMIT + 1, 300_000)
+            .unwrap();
+        assert_eq!(
+            load(&app, &record, &large).await.unwrap_err()["message"],
+            "MEDIA_SIZE_LIMIT"
+        );
+        let small = app
+            .uploads
+            .store(id, &root, "small.bin", b"fixture", 300_000)
+            .unwrap();
+        assert_eq!(load(&app, &record, &small).await.unwrap(), b"fixture");
+        app.close().await.unwrap();
+    }
     #[tokio::test]
     async fn interrupted_upload_preserves_chat_unsent_and_unknown_upload_with_previous_receipts() {
         let error = progress::run(

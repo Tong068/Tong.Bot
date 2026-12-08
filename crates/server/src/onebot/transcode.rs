@@ -30,6 +30,13 @@ pub(super) fn available() -> bool {
     })
 }
 async fn run(name: &str, args: &[&OsStr]) -> Result<(), Value> {
+    // Decoders allocate outside the Rust heap. Bound child processes globally,
+    // including across accounts, instead of multiplying their frame buffers.
+    static SLOTS: Semaphore = Semaphore::const_new(2);
+    let _slot = tokio::time::timeout(Duration::from_secs(45), SLOTS.acquire())
+        .await
+        .map_err(|_| failed(100, "MEDIA_CODEC_TIMEOUT"))?
+        .map_err(|_| failed(100, "MEDIA_CODEC_UNAVAILABLE"))?;
     let mut command = tokio::process::Command::new(executable(name));
     command
         .args(args)

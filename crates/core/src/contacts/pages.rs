@@ -1,6 +1,6 @@
 use crate::{
     Error, Result, check,
-    codec::{self, Field, bytes, uint},
+    codec::borrowed::{self as codec, Field, bytes, uint},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -25,7 +25,7 @@ fn envelope(service: u32, method: u32, body: Vec<u8>) -> Vec<u8> {
     .concat()
 }
 
-fn response(data: &[u8], service: u32, method: u32) -> Result<Vec<Field>> {
+fn response(data: &[u8], service: u32, method: u32) -> Result<Vec<Field<'_>>> {
     let env = codec::decode(data, 128)?;
     check(
         codec::scalar(&env, 1)?.is_none_or(|n| n == u64::from(service))
@@ -36,7 +36,10 @@ fn response(data: &[u8], service: u32, method: u32) -> Result<Vec<Field>> {
     codec::decode(codec::blob(&env, 4)?.ok_or_else(invalid)?, 65536)
 }
 
-fn children(fields: &[Field], tag: u32) -> impl Iterator<Item = Result<Vec<Field>>> + '_ {
+fn children<'f, 'a>(
+    fields: &'f [Field<'a>],
+    tag: u32,
+) -> impl Iterator<Item = Result<Vec<Field<'a>>>> + 'f {
     fields.iter().filter(move |f| f.number == tag).map(|f| {
         let codec::Value::Bytes(b) = &f.value else {
             return Err(invalid());
@@ -45,21 +48,21 @@ fn children(fields: &[Field], tag: u32) -> impl Iterator<Item = Result<Vec<Field
     })
 }
 
-fn nested(fields: &[Field], tag: u32) -> Result<Vec<Field>> {
+fn nested<'a>(fields: &[Field<'a>], tag: u32) -> Result<Vec<Field<'a>>> {
     codec::decode(codec::blob(fields, tag)?.unwrap_or_default(), 1024)
 }
-fn number(fields: &[Field], tag: u32) -> Result<u32> {
+fn number(fields: &[Field<'_>], tag: u32) -> Result<u32> {
     codec::scalar(fields, tag)?
         .unwrap_or(0)
         .try_into()
         .map_err(|_| invalid())
 }
-fn id(fields: &[Field], tag: u32) -> Result<u32> {
+fn id(fields: &[Field<'_>], tag: u32) -> Result<u32> {
     let n = number(fields, tag)?;
     check(n != 0, "ROSTER_PAGE_INVALID")?;
     Ok(n)
 }
-fn text(fields: &[Field], tag: u32) -> Result<String> {
+fn text(fields: &[Field<'_>], tag: u32) -> Result<String> {
     std::str::from_utf8(codec::blob(fields, tag)?.unwrap_or_default())
         .map(String::from)
         .map_err(|_| invalid())

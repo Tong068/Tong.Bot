@@ -25,7 +25,7 @@ fn log_value(log: &tong_runtime::logging::LogRecord, stream_id: &str) -> Value {
 pub(super) async fn logs(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!(
         app.events
-            .recent_logs()
+            .log_snapshot()
             .iter()
             .map(|log| log_value(log, app.events.stream_id()))
             .collect::<Vec<_>>()

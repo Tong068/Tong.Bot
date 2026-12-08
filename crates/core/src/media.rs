@@ -1080,15 +1080,14 @@ pub fn frame(context: &FrameContext<'_>, seq: u32, offset: usize, chunk: &[u8]) 
         b(5, [u(1, 8), u(3, 1600001604)].concat()),
     ]
     .concat();
-    [
-        vec![0x28],
-        (head.len() as u32).to_be_bytes().to_vec(),
-        (chunk.len() as u32).to_be_bytes().to_vec(),
-        head,
-        chunk.to_vec(),
-        vec![0x29],
-    ]
-    .concat()
+    let mut frame = Vec::with_capacity(head.len() + chunk.len() + 10);
+    frame.push(0x28);
+    frame.extend_from_slice(&(head.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&head);
+    frame.extend_from_slice(chunk);
+    frame.push(0x29);
+    frame
 }
 pub fn acknowledgment(data: &[u8], size: u32, offset: usize, len: usize, seq: u32) -> Result<()> {
     check(

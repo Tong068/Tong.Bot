@@ -12,6 +12,7 @@ use tokio::{
     sync::{OnceCell, mpsc, oneshot},
     time::{Instant, timeout},
 };
+mod cache;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum Kind {
@@ -143,7 +144,9 @@ async fn load(
                         for k in ["user_id", "uid", "nickname", "remark"] {
                             profile.as_object_mut().unwrap().remove(k);
                         }
-                        friend.profile.extend(profile.as_object().unwrap().clone());
+                        if let serde_json::Value::Object(profile) = profile {
+                            friend.profile.extend(profile);
+                        }
                         Ok::<_, Error>(friend)
                     }))
                     .buffered(8)
@@ -214,7 +217,7 @@ async fn profile(channel: &Channel<'_>, uin: u32) -> Result<serde_json::Value> {
 
 /// Each authenticated connection owns its cache, its readers and its pending exchanges.
 pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Query>) {
-    let mut cache = HashMap::<Kind, (Instant, Arc<Snapshot>)>::new();
+    let mut cache = cache::Cache::default();
     let mut waiters = HashMap::<Kind, Vec<Reply>>::new();
     let ranges = OnceCell::new();
     let mut pending = FuturesUnordered::new();
@@ -243,7 +246,14 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
         }
     };
     loop {
+        let expiry = cache.deadline();
         tokio::select! {
+            _ = async {
+                match expiry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => cache.expire(Instant::now()),
             next = queries.recv() => {
                 let Some(query) = next else { return };
                 let current=channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
@@ -256,8 +266,7 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
                     } else {
                         let _ = query.reply.send(Err(Error { code: "ROSTER_BUSY" }));
                     }
-                } else if !query.refresh && let Some((at, snapshot)) = cache.get(&query.kind)
-                    && at.elapsed() < Duration::from_secs(60)
+                } else if !query.refresh && let Some(snapshot) = cache.get(&query.kind, Instant::now())
                     && query.lookup.is_none_or(|id| snapshot.contains(id)) {
                     let _ = query.reply.send(Ok(snapshot.clone()));
                 } else if waiters.len() < 4 {
@@ -269,10 +278,6 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
             }
             Some((kind, version, result)) = pending.next(), if !pending.is_empty() => {
                 if let Ok(snapshot) = &result && version==channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst) {
-                    if !cache.contains_key(&kind) && cache.len() >= 16
-                        && let Some((&oldest, _)) = cache.iter().min_by_key(|(_, entry)| entry.0) {
-                        cache.remove(&oldest);
-                    }
                     cache.insert(kind, (Instant::now(), snapshot.clone()));
                 }
                 for reader in waiters.remove(&kind).unwrap_or_default() {

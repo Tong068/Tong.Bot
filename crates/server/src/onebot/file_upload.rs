@@ -138,16 +138,18 @@ pub(super) async fn upload(
             offset,
             &chunk,
         );
+        let chunk_len = chunk.len();
+        drop(chunk);
         let response = highway::post(client, &session.servers, &mut server, &r.uin, frame).await?;
         core::media::acknowledgment(
             &media::bounded(response, 1024 * 1024).await?,
             staged.info.size,
             offset,
-            chunk.len(),
+            chunk_len,
             sequence,
         )
         .map_err(operations::business_error)?;
-        offset += chunk.len();
+        offset += chunk_len;
         sequence += 1;
     }
     Ok(())
@@ -695,6 +697,14 @@ fn accepted_index_conflict() -> Value {
 mod tests {
     use super::*;
 
+    async fn receive_headers(socket: &mut tokio::net::TcpStream) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+            assert!(request.len() <= 8192);
+        }
+    }
+
     #[tokio::test]
     async fn indexed_file_staging_preserves_name_and_checks_identity_before_upload() {
         for mode in 0..4 {
@@ -703,8 +713,7 @@ mod tests {
             let url = format!("http://{}/opaque", listener.local_addr().unwrap());
             let task = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = [0; 8192];
-                socket.read(&mut request).await.unwrap();
+                receive_headers(&mut socket).await;
                 socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
@@ -770,8 +779,7 @@ mod tests {
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 8192];
-            socket.read(&mut request).await.unwrap();
+            receive_headers(&mut socket).await;
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"same\"\r\n\r\nabc")
                 .await

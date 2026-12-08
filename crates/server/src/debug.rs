@@ -351,6 +351,7 @@ impl Upload {
     fn expired(&self) -> bool {
         self.retention_ms != 0 && self.created.elapsed() >= Duration::from_millis(self.retention_ms)
     }
+    #[cfg(test)]
     pub fn bytes(&self) -> std::io::Result<Vec<u8>> {
         let mut file = self.file.lock().unwrap();
         file.rewind()?;

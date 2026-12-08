@@ -44,6 +44,7 @@ GitHub Actions 在 `master` 提交、PR 和手动运行时自动测试并构建 
 ## 文档
 
 - [部署指南（Linux / Docker）](docs/deployment.md)
+- [内存策略与可重复基准](docs/memory.md)
 - [OneBot 连接配置](docs/onebot-web-config.md)
 - [管理 API 与调试](docs/admin-api.md)
 - [加密登录态迁移](docs/migration.md)

@@ -152,7 +152,11 @@ pub fn open_client(mut config: Config) -> core::Result<Arc<App>> {
     let stop = app.stop.clone();
     let reaper = tokio::spawn(async move {
         loop {
-            tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(30))=>{let Some(app)=weak.upgrade()else{break};app.uploads.reap();}}
+            tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(30))=>{
+                let Some(app)=weak.upgrade()else{break};
+                app.uploads.reap();
+                let _ = tokio::task::spawn_blocking(tong_runtime::messages::reap_idle).await;
+            }}
         }
     });
     *app.reaper.lock().unwrap() = Some(reaper);
@@ -343,7 +347,14 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
         route.as_str(),
         "/admin/api/debug/call" | "/admin/api/debug/call-stream"
     );
-    let response_limit = if action {
+    let connection_list = method == "GET"
+        && matches!(
+            route.as_str(),
+            "/admin/api/onebot/connections" | "/admin/api/nodes"
+        );
+    let response_limit = if connection_list {
+        usize::MAX
+    } else if action {
         96 * 1024 * 1024
     } else {
         4 * 1024 * 1024
@@ -382,15 +393,7 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
         }
     } else if known_api && ((!is_stream && !raw_response) || !status.is_success()) {
         let (parts, body) = response.into_parts();
-        let data = to_bytes(
-            body,
-            if action {
-                96 * 1024 * 1024
-            } else {
-                4 * 1024 * 1024
-            },
-        )
-        .await;
+        let data = to_bytes(body, response_limit).await;
         response = match data {
             Ok(data) => {
                 let mut value = serde_json::from_slice::<Value>(&data).unwrap_or_else(|_| {

@@ -127,11 +127,13 @@ pub(crate) fn target(root: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(p)
 }
-fn size_limit(name: &str) -> usize {
+fn size_limit(name: &str) -> Option<usize> {
     match name {
+        // Connection collections have no fixed count or aggregate file-size cap.
+        "onebot-connections.json" | "onebot.json" => None,
         // 3000 account records, including JSON-escaped labels up to 128 bytes.
-        "accounts.json" => 2 * 1024 * 1024,
-        _ => 1024 * 1024,
+        "accounts.json" => Some(2 * 1024 * 1024),
+        _ => Some(1024 * 1024),
     }
 }
 pub fn read_private(root: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -142,19 +144,26 @@ pub fn read_private(root: &Path, name: &str) -> Result<Option<Vec<u8>>> {
         Err(_) => return Err(Error { code: "STATE_IO" }),
     };
     let limit = size_limit(name);
+    let file_size = f.metadata().map_err(|_| Error { code: "STATE_IO" })?.len();
     check(
-        f.metadata().map_err(|_| Error { code: "STATE_IO" })?.len() <= limit as u64,
+        limit.is_none_or(|limit| file_size <= limit as u64),
         "STATE_SIZE_LIMIT",
     )?;
     let mut b = Vec::new();
-    f.take(limit as u64 + 1)
+    f.take(limit.map_or(u64::MAX, |limit| limit as u64 + 1))
         .read_to_end(&mut b)
         .map_err(|_| Error { code: "STATE_IO" })?;
-    check(b.len() <= limit, "STATE_SIZE_LIMIT")?;
+    check(
+        limit.is_none_or(|limit| b.len() <= limit),
+        "STATE_SIZE_LIMIT",
+    )?;
     Ok(Some(b))
 }
 pub fn write_private(root: &Path, name: &str, data: &[u8]) -> Result<()> {
-    check(data.len() <= size_limit(name), "STATE_SIZE_LIMIT")?;
+    check(
+        size_limit(name).is_none_or(|limit| data.len() <= limit),
+        "STATE_SIZE_LIMIT",
+    )?;
     let p = target(root, name)?;
     let tmp = root.join(format!("{}-{}.tmp", name, uuid::Uuid::new_v4()));
     let mut f = file_options()
@@ -185,6 +194,20 @@ pub fn remove_private(root: &Path, name: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_collections_round_trip_above_the_default_file_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::acquire(&temp.path().join(".private/connections")).unwrap();
+        let data = vec![b' '; 3 * 1024 * 1024];
+        for name in ["onebot-connections.json", "onebot.json"] {
+            store.write(name, &data).unwrap();
+            assert_eq!(store.read(name).unwrap().unwrap(), data);
+        }
+        assert_eq!(
+            store.write("state.json", &data).unwrap_err().code,
+            "STATE_SIZE_LIMIT"
+        );
+    }
     #[test]
     fn large_registry_has_a_separate_bounded_size_limit() {
         let temp = tempfile::tempdir().unwrap();

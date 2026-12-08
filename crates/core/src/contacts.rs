@@ -1,6 +1,6 @@
 //! Business payload for the joined-group query. Transport, owner binding and
 //! authentication are the responsibility of the account connection.
-use crate::{Error, Result, check, codec};
+use crate::{Error, Result, check, codec::borrowed as codec};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -59,13 +59,13 @@ fn invalid() -> Error {
         code: "GROUP_LIST_INVALID",
     }
 }
-fn number(fields: &[codec::Field], tag: u32) -> Result<u32> {
+fn number(fields: &[codec::Field<'_>], tag: u32) -> Result<u32> {
     codec::scalar(fields, tag)?
         .unwrap_or(0)
         .try_into()
         .map_err(|_| invalid())
 }
-fn string(fields: &[codec::Field], tag: u32) -> Result<String> {
+fn string(fields: &[codec::Field<'_>], tag: u32) -> Result<String> {
     let data = codec::blob(fields, tag)?.unwrap_or_default();
     std::str::from_utf8(data)
         .map(str::to_owned)
@@ -102,7 +102,7 @@ pub fn joined_groups_response(
         let codec::Value::Bytes(row) = entry.value else {
             return Err(invalid());
         };
-        let row = codec::decode(&row, 256)?;
+        let row = codec::decode(row, 256)?;
         let group_id = number(&row, 3)?;
         check(group_id != 0 && ids.insert(group_id), "GROUP_LIST_INVALID")?;
         let info = codec::decode(codec::blob(&row, 4)?.unwrap_or_default(), 512)?;
@@ -143,12 +143,14 @@ mod tests {
     }
     #[test]
     fn joined_group_request_selects_name_counts_remark_and_mute() {
-        let env = codec::decode(&joined_groups_request(), 10).unwrap();
+        let request = joined_groups_request();
+        let env = codec::decode(&request, 10).unwrap();
         assert_eq!(number(&env, 1).unwrap(), 0xfe5);
         assert_eq!(number(&env, 2).unwrap(), 2);
         assert_eq!(number(&env, 12).unwrap(), 1);
-        let nested =
-            |f: &[codec::Field], n| codec::decode(codec::blob(f, n).unwrap().unwrap(), 64).unwrap();
+        fn nested<'a>(f: &[codec::Field<'a>], n: u32) -> Vec<codec::Field<'a>> {
+            codec::decode(codec::blob(f, n).unwrap().unwrap(), 64).unwrap()
+        }
         let config = nested(&nested(&env, 4), 1);
         let info = nested(&config, 1);
         for tag in [2, 3, 4, 5, 10, 18, 30] {
