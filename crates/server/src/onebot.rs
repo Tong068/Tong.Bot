@@ -859,16 +859,13 @@ fn outgoing(
                     })
                     .transpose()?
                     .unwrap_or_default();
+                let count = d
+                    .get("count")
+                    .map(|_| number(d, "count", None).map(|count| count.max(1) as usize))
+                    .transpose()?;
+                let card = forward::Card::new(d, !private, count)?;
                 S::Xml {
-                    data: core::forward::preview(
-                        resource,
-                        &Uuid::new_v4().to_string(),
-                        number(d, "count", Some(1))?.max(1) as usize,
-                        operations::string(d, "source", Some("聊天记录"))?,
-                        operations::string(d, "summary", Some("查看转发消息"))?,
-                        operations::string(d, "prompt", Some("[聊天记录]"))?,
-                        &news,
-                    ),
+                    data: card.xml(resource, &Uuid::new_v4().to_string(), &news),
                     service: 35,
                 }
             }

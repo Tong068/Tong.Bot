@@ -1,6 +1,8 @@
 use super::*;
 use operations::{business_error, string};
+mod preview;
 mod read;
+pub(super) use preview::Card;
 struct Level {
     raw: Vec<Vec<u8>>,
     extra: Vec<(String, Vec<Vec<u8>>)>,
@@ -399,21 +401,11 @@ async fn encode_tree(
             uploaded.push(id.clone());
             progress::append("uploaded_resources", json!(id));
             let key = Uuid::new_v4().to_string();
-            let source = string(d, "source", d["title"].as_str().or(Some("聊天记录")))?;
-            let summary = string(d, "summary", Some("查看转发消息"))?;
-            let prompt = string(d, "prompt", Some("[聊天记录]"))?;
+            let card = Card::new(d, group.is_some(), Some(children.len()))?;
             if let Some(news) = preview_news(d)? {
                 inner.previews = news;
             }
-            let xml = core::forward::preview(
-                &id,
-                &key,
-                children.len(),
-                source,
-                summary,
-                prompt,
-                &inner.previews,
-            );
+            let xml = card.xml(&id, &key, &inner.previews);
             level.extra.push((key, inner.raw));
             level.extra.extend(inner.extra);
             (
@@ -421,7 +413,7 @@ async fn encode_tree(
                     data: xml,
                     service: 35,
                 }],
-                prompt.to_owned(),
+                card.prompt.to_owned(),
             )
         } else {
             let mut parts = segments(&json!({"message":content}))?;
@@ -429,10 +421,7 @@ async fn encode_tree(
             let elements =
                 media::prepare_forward(app, r, group, peer, &mut parts, sender, time, temporary)
                     .await?;
-            (
-                elements,
-                raw_output(&parts).chars().take(40).collect::<String>(),
-            )
+            (elements, preview::message(&parts))
         };
         level.raw.push(
             core::forward::node_with_group(uid, sender, &nick, time, &elements, group)
@@ -888,9 +877,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
     if temporary.is_some() {
         reject_temporary_files(&json!(nodes), &root, 0)?;
     }
-    let source = string(p, "source", Some("聊天记录"))?;
-    let summary = string(p, "summary", Some("查看转发消息"))?;
-    let prompt = string(p, "prompt", Some("[聊天记录]"))?;
+    let card = Card::new(p, group.is_some(), Some(nodes.len()))?;
     let news = preview_news(p)?;
     let account = manager.account(Some(r.id)).await.map_err(from_error)?;
     let uid = account.own_uid().map_err(from_error)?;
@@ -926,15 +913,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
     if let Some(news) = news {
         previews = news;
     }
-    let probe = core::forward::preview(
-        "probe",
-        "probe",
-        nodes.len(),
-        source,
-        summary,
-        prompt,
-        &previews,
-    );
+    let probe = card.xml("probe", "probe", &previews);
     core::forward::deflated(&probe)
         .map_err(|error| preparation_error(from_error(error), &uploaded))?;
     if account.status().await.generation != generation {
@@ -968,7 +947,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             &uploaded,
         ));
     }
-    let message = json!([{"type":"forward","data":{"id":resource,"source":source,"summary":summary,"prompt":prompt,"news":previews,"count":nodes.len()}}]);
+    let message = json!([{"type":"forward","data":{"id":resource,"source":card.source,"summary":card.summary,"prompt":card.prompt,"news":previews,"count":nodes.len()}}]);
     let mut params = destination(group, peer, temporary);
     params["message"] = message;
     progress::checkpoint(
