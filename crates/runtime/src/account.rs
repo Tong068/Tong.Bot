@@ -26,6 +26,7 @@ mod linux_saved_tests;
 #[cfg(test)]
 #[path = "account/mac_tests.rs"]
 mod mac_tests;
+mod online_devices;
 mod recent;
 mod saved;
 #[cfg(test)]
@@ -253,12 +254,14 @@ pub struct Account {
     cache_epoch: Arc<std::sync::atomic::AtomicU64>,
     history_next: Mutex<Instant>,
     recent_generation: Mutex<Option<u64>>,
+    online_devices_refresh: Mutex<()>,
 }
 #[derive(Clone)]
 pub enum OwnerPush {
     Message(serde_json::Value),
     Transcription(core::interactions::PttResult),
     InfoSync(Arc<Vec<u8>>),
+    OnlineDevices(Option<u32>, Result<()>),
 }
 impl Account {
     pub fn set_log_identity(&self, uin: &str, name: &str) {
@@ -309,6 +312,7 @@ impl Account {
             cache_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             history_next: Mutex::new(Instant::now()),
             recent_generation: Mutex::new(None),
+            online_devices_refresh: Mutex::new(()),
         })
     }
     pub fn with_remote(
@@ -1038,7 +1042,7 @@ impl Account {
             let mut next_d2=Instant::now();let mut trigger=started;let mut tick=tokio::time::interval(Duration::from_secs(5));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
-            let mut acks=futures_util::stream::FuturesUnordered::new();
+            let mut acks: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'_,(u32,std::result::Result<(),RequestError>)>>=futures_util::stream::FuturesUnordered::new();
             let mut incoming=futures_util::stream::FuturesOrdered::new();
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
             let roster = crate::roster::serve(channel(), roster_rx);
@@ -1138,18 +1142,43 @@ impl Account {
                     if work.is_none()&&signer.try_lock().is_ok_and(|s|s.as_ref().is_some_and(crate::remote::Context::task_ready)){work=Some(Box::pin(crate::business::work(channel(),None)));}
                 },
                 Some((sequence,ack))=futures_util::StreamExt::next(&mut acks),if !acks.is_empty()=>{
-                    match ack {Ok(r)=>{sso::require_d2(&r,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;self.events.publish("message-status",json!({"state":"push-acknowledged","sequence":sequence,"generation":generation}));},
-                    Err(e)if crate::transport::ack_unconfirmed(&e)=>{self.events.publish("message-status",json!({"state":"push-ack-unconfirmed","sequence":sequence,"code":e.code,"delivery":"unknown","generation":generation}));tracing::warn!(operation="push-ack",code=e.code,delivery="unknown",sequence,command=sso::ACK,generation);},Err(e)=>return Err(e)}
+                    match ack {Ok(())=>self.events.publish("message-status",json!({"state":"push-ack-written","sequence":sequence,"generation":generation})),Err(e)=>return Err(e)}
                 },
                 push=conn.next_push(),if incoming.len()<64=>{let p=push.ok_or(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown})?;sso::require_d2(&p,&s.uin).map_err(convert)?;metadata.lock().unwrap().observe(&p,false).map_err(convert)?;
-                    if p.command=="ConfigPushSvc.PushReq"{self.events.publish("message-status",json!({"state":"config-push-unapplied","code":"CONFIG_PUSH_SERVER_LIST_UNSUPPORTED","generation":generation}));continue}
+                    if p.command=="ConfigPushSvc.PushReq"{
+                        match sso::config_push::parse(&p.body) {
+                            Ok(config)=>{
+                                if acks.len()>=32{return Err(RequestError{code:"MESSAGE_ACK_LIMIT",delivery:Delivery::NotSent})}
+                                let c=&conn;let k=&key;let d=&d2;let t=&tgt;let u=&uid;let (sid,mode)=metadata.lock().unwrap().snapshot();let push_sequence=p.sequence;
+                                let body=config.acknowledgement(push_sequence);let push_reserve=p.reserve.clone();
+                                acks.push(Box::pin(async move {(push_sequence,write_push_response(c,s,k,d,t,u,&sid,started,family,mode,"ConfigPushSvc.PushResp",&body,&push_reserve,cancel).await)}));
+                                self.events.publish("message-status",json!({"state":"config-push-received","configType":config.kind,"generation":generation}));
+                            },
+                            Err(error)=>self.events.publish("message-status",json!({"state":"config-push-unapplied","code":error.code,"generation":generation})),
+                        }
+                        continue
+                    }
                     if p.command==sso::sync::PUSH{let _=self.owner_pushes.send((generation,OwnerPush::InfoSync(Arc::new(p.body))));continue}
+                    if p.command==sso::sync::PARAMS {
+                        match sso::sync::params_nonce(&p.body) {
+                            Ok(nonce)=>{
+                                let result=match sso::sync::online_devices(&p.body) {
+                                    Ok(devices)=>{self.status.lock().await.online_devices=Some(devices);Ok(())},
+                                    Err(error)=>{self.events.publish("message-status",json!({"state":"online-devices-unavailable","code":error.code}));Err(error)},
+                                };
+                                let _=self.owner_pushes.send((generation,OwnerPush::OnlineDevices(nonce,result)));
+                            },
+                            Err(error)=>self.events.publish("message-status",json!({"state":"online-devices-unavailable","code":error.code})),
+                        }
+                        continue
+                    }
                     if p.command!=sso::PUSH{return Err(RequestError{code:"ACCOUNT_KICKED",delivery:Delivery::Unknown})}
                     let (cookie,raw)=core::message::envelope(&p.body).map_err(convert)?;
                     if let Some(cookie)=cookie {
                         if acks.len()>=32{return Err(RequestError{code:"MESSAGE_ACK_LIMIT",delivery:Delivery::NotSent})}
                         let c=&conn;let k=&key;let d=&d2;let t=&tgt;let u=&uid;let (sid,mode)=metadata.lock().unwrap().snapshot();let push_sequence=p.sequence;
-                        acks.push(async move {(push_sequence,exchange(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&codec::bytes(1,cookie),cancel).await)});
+                        let push_reserve=p.reserve.clone();let body=codec::bytes(1,cookie);
+                        acks.push(Box::pin(async move {(push_sequence,write_push_response(c,s,k,d,t,u,&sid,started,family,mode,sso::ACK,&body,&push_reserve,cancel).await)}));
                     }
                     if let Some(raw)=raw {match core::message::decode(&raw){Ok(m)=>{
                         // Poll lookups alongside the roster service; awaiting one
@@ -1171,6 +1200,24 @@ impl Account {
                                 Ok(Some(PushNotification::FriendRequest(request))) =>
                                     crate::messages::friend_request(&store.root, s.uin.parse().expect("validated account UIN"), &uid, request),
                                 Ok(Some(PushNotification::Group(n))) => crate::messages::notify(&store.root,&s.uin,&uid,n),
+                                Ok(Some(PushNotification::RosterChanged(operations))) => {
+                                    self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                                    self.events.publish("message-status",json!({"state":"roster-cache-invalidated","operations":operations}));
+                                    Ok(None)
+                                },
+                                Ok(Some(PushNotification::GroupAppUpdate))=>{
+                                    self.events.publish("message-status",json!({"state":"group-app-update"}));Ok(None)
+                                },
+                                Ok(Some(PushNotification::Recall(notices))) => {
+                                    let mut failure=None;
+                                    for notice in notices {
+                                        match crate::messages::recall(&store.root,s.uin.parse().unwrap(),&uid,notice) {
+                                            Ok(Some(event))=>self.events.publish_onebot(&s.uin,event),
+                                            Ok(None)=>{},Err(e)=>failure=Some(e),
+                                        }
+                                    }
+                                    failure.map_or(Ok(None),Err)
+                                },
                                 Ok(None) => Err(e),
                                 Err(error) => Err(error),
                                 }
@@ -1179,7 +1226,11 @@ impl Account {
                         match converted{
                             Ok(Some(event))=>{self.events.publish_onebot(&s.uin,event);},
                             Ok(None)=>{},
-                            Err(e)=>self.events.publish("message-status",json!({"state":"message-unsupported","code":e.code})),
+                            Err(e)=>{
+                                let mut detail=core::message::push_diagnostics(&raw);
+                                detail["state"]="message-unsupported".into();detail["code"]=e.code.into();
+                                self.events.publish("message-status",detail);
+                            },
                         }
                     }}}
                 }
@@ -1210,7 +1261,7 @@ impl Account {
     }
 }
 #[allow(clippy::too_many_arguments)]
-async fn exchange(
+async fn write_push_response(
     c: &Connection,
     s: &Session,
     key: &[u8; 16],
@@ -1223,13 +1274,46 @@ async fn exchange(
     mode: u8,
     command: &str,
     body: &[u8],
+    push_reserve: &[u8],
     cancel: &CancellationToken,
-) -> std::result::Result<sso::Response, RequestError> {
+) -> std::result::Result<(), RequestError> {
+    let convert = |e: Error| RequestError {
+        code: e.code,
+        delivery: Delivery::NotSent,
+    };
     let seq = c.sequence()?;
-    exchange_at(
-        c, s, key, d2, tgt, uid, sid, started, family, mode, command, body, cancel, seq,
+    let reserve = sso::reserve_for(
+        core::profile::Profile::parse(&s.profile).map_err(convert)?,
+        &s.device_id,
+        started,
+        Some(uid),
+        true,
     )
-    .await
+    .map_err(convert)?;
+    let reserve = sso::push_ack_reserve(&reserve, push_reserve).map_err(convert)?;
+    let frame = sso::encode_authenticated(
+        &sso::Request {
+            command,
+            sequence: seq,
+            body,
+            app_id: s.sso_app_id,
+            device: &s.device_id,
+            reserve: &reserve,
+            family,
+        },
+        &sso::Tickets {
+            uin: &s.uin,
+            d2,
+            key,
+            tgt,
+            session_id: sid,
+        },
+        mode,
+        None,
+    )
+    .map_err(convert)?;
+    c.write_oneway(seq, command, frame, Duration::from_secs(15), cancel)
+        .await
 }
 #[allow(clippy::too_many_arguments)]
 async fn exchange_at(
@@ -1281,20 +1365,8 @@ async fn exchange_at(
         None,
     )
     .map_err(convert)?;
-    c.exchange(
-        seq,
-        command,
-        frame,
-        // Only the deliberately unacknowledged push ACKs need a short test
-        // deadline. Registration and heartbeats retain their production budget.
-        if cfg!(test) && command == sso::ACK {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(15)
-        },
-        cancel,
-    )
-    .await
+    c.exchange(seq, command, frame, Duration::from_secs(15), cancel)
+        .await
 }
 fn registration(s: &Session, store: &Store) -> Result<Vec<u8>> {
     let device = crate::device::Device::load(store)?;
@@ -1517,7 +1589,7 @@ mod synthetic_peer {
         .concat()
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn register_d2_duplicate_push_ack_unknown_and_auth_failure() {
+    async fn register_d2_duplicate_push_oneway_ack_and_auth_failure() {
         register_and_push(false).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1660,7 +1732,7 @@ mod synthetic_peer {
                 if events
                     .recent()
                     .iter()
-                    .filter(|e| e.data["state"] == "push-ack-unconfirmed")
+                    .filter(|e| e.data["state"] == "push-ack-written")
                     .count()
                     == 2
                     && account.status().await.received_messages == 1

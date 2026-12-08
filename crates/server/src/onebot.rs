@@ -1117,15 +1117,12 @@ async fn execute(
             .await
         }
         Handler::OnlineClients => {
-            if boolean(p, "no_cache", false)? {
-                return Err(failed(100, "ONLINE_CLIENT_REFRESH_UNAVAILABLE"));
-            }
-            let clients = manager
-                .active_status(record)
+            let refresh = boolean(p, "no_cache", false)?;
+            let account = manager.account(Some(record.id)).await.map_err(from_error)?;
+            let clients = account
+                .online_clients(refresh)
                 .await
-                .filter(|s| s.online)
-                .and_then(|s| s.online_devices)
-                .ok_or_else(|| failed(100, "ONLINE_CLIENT_SNAPSHOT_UNAVAILABLE"))?;
+                .map_err(|e| failed(100, e.code))?;
             Ok(json!({"clients": clients}))
         }
         Handler::Get => {
@@ -1540,7 +1537,9 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
         } else {
             failed(1404, "UNKNOWN_ACTION")
         };
-        let canonical = doc.map_or("(unknown)", |d| d["name"].as_str().unwrap());
+        // Keep the requested name for unsupported capability probes. Restrict
+        // it to an action identifier so arbitrary input cannot leak into logs.
+        let canonical = doc.map_or_else(|| diagnostic_action(name), |d| d["name"].as_str().unwrap());
         let cookie_domain = if matches!(Handler::for_name(canonical), Handler::Web) {
             web::cookie_domain(canonical, params).ok()
         } else { None };
@@ -1598,9 +1597,37 @@ pub(super) async fn last(app: Arc<App>, record: Record, request: Value) -> Value
     result
 }
 
+fn diagnostic_action(name: &str) -> &str {
+    if !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        name
+    } else {
+        "(invalid action)"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsupported_actions_keep_their_name_without_logging_arbitrary_input() {
+        assert_eq!(
+            diagnostic_action("get_guild_service_profile"),
+            "get_guild_service_profile"
+        );
+        for name in [
+            "",
+            "secret\nnext-line",
+            "https://host?token=secret",
+            &"a".repeat(129),
+        ] {
+            assert_eq!(diagnostic_action(name), "(invalid action)");
+        }
+    }
     #[test]
     fn raw_packet_preflight_checks_hex_lifecycle_and_rsp_before_connecting() {
         assert_eq!(

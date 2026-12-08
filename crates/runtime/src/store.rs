@@ -127,6 +127,13 @@ pub(crate) fn target(root: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(p)
 }
+fn size_limit(name: &str) -> usize {
+    match name {
+        // 3000 account records, including JSON-escaped labels up to 128 bytes.
+        "accounts.json" => 2 * 1024 * 1024,
+        _ => 1024 * 1024,
+    }
+}
 pub fn read_private(root: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     let p = target(root, name)?;
     let f = match File::open(p) {
@@ -134,19 +141,20 @@ pub fn read_private(root: &Path, name: &str) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error { code: "STATE_IO" }),
     };
+    let limit = size_limit(name);
     check(
-        f.metadata().map_err(|_| Error { code: "STATE_IO" })?.len() <= 1024 * 1024,
+        f.metadata().map_err(|_| Error { code: "STATE_IO" })?.len() <= limit as u64,
         "STATE_SIZE_LIMIT",
     )?;
     let mut b = Vec::new();
-    f.take(1024 * 1024 + 1)
+    f.take(limit as u64 + 1)
         .read_to_end(&mut b)
         .map_err(|_| Error { code: "STATE_IO" })?;
-    check(b.len() <= 1024 * 1024, "STATE_SIZE_LIMIT")?;
+    check(b.len() <= limit, "STATE_SIZE_LIMIT")?;
     Ok(Some(b))
 }
 pub fn write_private(root: &Path, name: &str, data: &[u8]) -> Result<()> {
-    check(data.len() <= 1024 * 1024, "STATE_SIZE_LIMIT")?;
+    check(data.len() <= size_limit(name), "STATE_SIZE_LIMIT")?;
     let p = target(root, name)?;
     let tmp = root.join(format!("{}-{}.tmp", name, uuid::Uuid::new_v4()));
     let mut f = file_options()
@@ -177,6 +185,27 @@ pub fn remove_private(root: &Path, name: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_registry_has_a_separate_bounded_size_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::acquire(&temp.path().join(".private/accounts")).unwrap();
+        let data = vec![b' '; 2 * 1024 * 1024];
+        store.write("accounts.json", &data).unwrap();
+        assert_eq!(store.read("accounts.json").unwrap().unwrap(), data);
+        assert_eq!(
+            store.write("state.json", &data).unwrap_err().code,
+            "STATE_SIZE_LIMIT"
+        );
+        let oversized = vec![b' '; data.len() + 1];
+        assert_eq!(
+            store.write("accounts.json", &oversized).unwrap_err().code,
+            "STATE_SIZE_LIMIT"
+        );
+        for name in ["accounts.json", "state.json"] {
+            std::fs::write(store.root.join(name), &oversized).unwrap();
+            assert_eq!(store.read(name).unwrap_err().code, "STATE_SIZE_LIMIT");
+        }
+    }
     #[test]
     fn account_lock_write_replace_release() {
         let tmp = tempfile::tempdir().unwrap();

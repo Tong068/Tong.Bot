@@ -11,8 +11,10 @@ mod database;
 use database::open;
 pub use database::{Database, run};
 mod operations;
+mod recall;
 mod recent;
 pub use operations::{claim_operation, finish_operation};
+pub use recall::recall;
 pub use recent::{
     recent, recent_local, recent_with_details, recent_with_metadata, save_recent,
     save_recent_details, save_sync,
@@ -203,6 +205,7 @@ fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Valu
         "raw_message":m.segments.iter().map(|s|s.cq()).collect::<String>(),"font":0,
         "message_seq":number(&m.sequence)?,"completeText":m.complete_text,"unsupportedFields":m.unsupported_fields});
     event["client_sequence"] = m.client_sequence.into();
+    event["unsupportedDetails"] = json!(m.unsupported_details);
     event["nt_sequence"] = json!(m.nt_sequence);
     event["message_random"] = m.random.into();
     event["qq_message_id"] = m.message_id.clone().into();

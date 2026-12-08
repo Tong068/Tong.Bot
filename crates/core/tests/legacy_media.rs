@@ -36,27 +36,32 @@ fn image_metadata_does_not_add_an_unparsed_message() {
     );
     let nt = b(53, [u(1, 48), b(2, info), u(3, 20)].concat());
     let metadata = [
+        b(9, [u(1, 0), u(2, 0), u(3, 0)].concat()),
         b(16, b(1, "sender info")),
         b(21, b(3, "anonymous name")),
         b(37, [u(6, 0), b(19, b(53, u(1, 4)))].concat()),
     ]
     .concat();
     for image in [legacy.clone(), nt.clone(), [legacy, nt].concat()] {
-        for grouped in [false, true] {
-            let elements = if grouped {
-                b(2, [&image[..], &metadata[..]].concat())
-            } else {
-                [b(2, image.clone()), b(2, metadata.clone())].concat()
-            };
-            let msg = message::decode(&packet(elements)).unwrap();
-            assert!(msg.complete_text, "{:?}", msg.unsupported_fields);
-            assert!(msg.unsupported_fields.is_empty());
-            assert_eq!(msg.segments.len(), 1);
-            assert_eq!(msg.log_summary(), "[图片]");
-            assert_eq!(
-                msg.log_content(),
-                format!("{{image:{}}}", hex::encode_upper(hash))
-            );
+        // Same structure as the live Mac image: flag=2 and a 64-byte resid.
+        for general in [vec![], b(37, [u(6, 2), b(7, "r".repeat(64))].concat())] {
+            let metadata = [metadata.clone(), general].concat();
+            for grouped in [false, true] {
+                let elements = if grouped {
+                    b(2, [&image[..], &metadata[..]].concat())
+                } else {
+                    [b(2, image.clone()), b(2, metadata.clone())].concat()
+                };
+                let msg = message::decode(&packet(elements)).unwrap();
+                assert!(msg.complete_text, "{:?}", msg.unsupported_fields);
+                assert!(msg.unsupported_fields.is_empty());
+                assert_eq!(msg.segments.len(), 1);
+                assert_eq!(msg.log_summary(), "[图片]");
+                assert_eq!(
+                    msg.log_content(),
+                    format!("{{image:{}}}", hex::encode_upper(hash))
+                );
+            }
         }
     }
 }
@@ -66,12 +71,21 @@ fn image_logs_keep_unknown_content_and_long_message_references_visible() {
     let image = b(2, b(8, [b(2, "picture.jpg"), b(13, [7; 16])].concat()));
     for (extra, tag) in [
         (b(2, b(99, u(1, 1))), 99),
+        (b(2, b(9, [0xff])), 9),
+        (b(2, u(9, 1)), 9),
         (b(2, b(16, [0xff])), 16),
         (b(2, u(21, 1)), 21),
         (
-            b(2, b(37, [u(6, 2), b(7, "long-message-resource")].concat())),
+            b(2, b(37, [u(6, 1), b(7, "long-message-resource")].concat())),
             37,
         ),
+        (b(2, b(37, u(6, 1))), 37),
+        (
+            b(2, b(37, [u(6, 3), b(7, "unknown-resource")].concat())),
+            37,
+        ),
+        (b(2, b(37, [u(6, 2), u(7, 1)].concat())), 37),
+        (b(2, b(37, [u(6, 2), u(6, 2)].concat())), 37),
         (b(2, b(37, b(7, "long-message-resource"))), 37),
     ] {
         let msg = message::decode(&packet([image.clone(), extra].concat())).unwrap();
@@ -82,6 +96,46 @@ fn image_logs_keep_unknown_content_and_long_message_references_visible() {
     let empty = message::decode(&packet(b(2, b(16, b(1, "sender info"))))).unwrap();
     assert!(!empty.complete_text);
     assert_eq!(empty.log_summary(), "[未解析消息]");
+}
+
+#[test]
+fn unsupported_extension_and_quote_diagnostics_exclude_content() {
+    let extension = b(
+        53,
+        [u(1, 999), b(2, b(1, "private-resource")), u(3, 7)].concat(),
+    );
+    let msg = message::decode(&packet(b(2, &extension))).unwrap();
+    assert_eq!(msg.unsupported_fields, vec![53]);
+    assert_eq!(msg.unsupported_details[0]["serviceType"], 999);
+    assert_eq!(msg.unsupported_details[0]["businessType"], 7);
+    assert_eq!(
+        msg.unsupported_details[0]["code"],
+        "MESSAGE_ELEMENT_UNSUPPORTED"
+    );
+    assert!(
+        !serde_json::to_string(&msg.unsupported_details)
+            .unwrap()
+            .contains("private-resource")
+    );
+    let quoted = b(
+        45,
+        [u(1, 9), u(2, 12345679), u(3, 1700000000), b(5, extension)].concat(),
+    );
+    let msg = message::decode(&packet(b(2, quoted))).unwrap();
+    assert_eq!(msg.unsupported_fields, vec![45]);
+    assert_eq!(
+        msg.unsupported_details[0]["quotedUnsupportedFields"],
+        serde_json::json!([53])
+    );
+    assert_eq!(
+        msg.unsupported_details[0]["quotedUnsupportedDetails"][0]["serviceType"],
+        999
+    );
+    assert!(
+        !serde_json::to_string(&msg.unsupported_details)
+            .unwrap()
+            .contains("private-resource")
+    );
 }
 
 #[test]

@@ -14,7 +14,7 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/auth/login` | POST `{username,password}`，返回 csrf、username |
 | `/auth/logout` | POST 撤销当前会话与迁移预览 |
 | `/sign/status` | GET Tong.sign 配置、健康状态和固定协议路径；后台探测并共享 15 秒缓存，首次立即返回 `state:checking`；`state` 为 `unconfigured/checking/healthy/unhealthy`，`checkedAt` 为最近完成检测的 Unix 毫秒时间或 null；失败不回退本地 |
-| `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线 Linux 实例 |
+| `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线实例；最多 3000 个，创建和迁移导入共用此上限 |
 | `/instances/{id}` | PATCH `{displayName?,deviceName?}`；绑定后禁止修改设备 |
 | `/instances/{id}/start` | POST 发起真实登录/票据恢复 |
 | `/instances/{id}/stop` | POST 停止连接并保留恢复票据 |

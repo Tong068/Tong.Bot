@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 pub const REQUEST: &str = "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync";
 pub const PUSH: &str = "trpc.msg.register_proxy.RegisterProxy.InfoSyncPush";
+pub const PARAMS: &str = "trpc.msg.register_proxy.RegisterProxy.PushParams";
 // 54395 StartMsgSync uses 0x6df. The owner has already registered; omit the
 // independently observed 0x40 NeedRegisterProxyOnline bit and registration body.
 pub const FLAGS: u64 = 0x6df & !0x40;
@@ -66,6 +67,48 @@ pub fn acknowledgement(raw: &[u8], nonce: u32) -> Result<()> {
         check(number(&fields(raw)?, 1)? == 0, "SYNC_RETRY_REQUIRED")?;
     }
     Ok(())
+}
+/// MacQQ 54395 MsgSyncWorker::HandlePushParamInfo (0xe3dbda): PushParams
+/// tag 4 is the online-device snapshot. It is separate from 0x210/349
+/// change notifications. States 1 and 2 are included by the native client.
+pub fn online_devices(raw: &[u8]) -> Result<Vec<crate::message::OnlineDevice>> {
+    let f = fields(raw)?;
+    business(&f)?;
+    // PushParams is also an unsolicited snapshot. MacQQ only logs seq; the
+    // server legitimately omits it (protobuf default zero), even on refresh.
+    params_nonce(raw)?;
+    let rows = children(&f, 4)?;
+    check(rows.len() <= 256, "ONLINE_DEVICE_LIMIT")?;
+    let mut devices = Vec::new();
+    for raw in rows {
+        let item = fields(raw)?;
+        if !matches!(number(&item, 3)?, 1 | 2) {
+            continue;
+        }
+        let app_id = u32::try_from(number(&item, 1)?).map_err(|_| Error {
+            code: "ONLINE_DEVICE_INVALID",
+        })?;
+        let client = u32::try_from(number(&item, 2)?).map_err(|_| Error {
+            code: "ONLINE_DEVICE_INVALID",
+        })?;
+        let mut device_name = text(&item, 11)?;
+        if device_name.is_empty() {
+            device_name = text(&item, 7)?;
+        }
+        check(device_name.len() <= 1024, "ONLINE_DEVICE_INVALID")?;
+        devices.push(crate::message::OnlineDevice {
+            app_id,
+            device_name,
+            device_kind: crate::message::device_kind(client),
+        });
+    }
+    Ok(devices)
+}
+pub fn params_nonce(raw: &[u8]) -> Result<Option<u32>> {
+    let value = u32::try_from(number(&fields(raw)?, 3)?).map_err(|_| Error {
+        code: "SYNC_NONCE_INVALID",
+    })?;
+    Ok((value != 0).then_some(value))
 }
 pub fn push_nonce(raw: &[u8]) -> Result<u32> {
     let f = fields(raw)?;

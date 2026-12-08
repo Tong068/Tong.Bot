@@ -253,20 +253,56 @@ impl LogRecord {
             "message-status" => {
                 log.category = "protocol";
                 let state = text(d, "state");
-                log.level = if state == "push-acknowledged" {
+                log.level = if matches!(
+                    state.as_str(),
+                    "push-acknowledged"
+                        | "push-ack-written"
+                        | "roster-cache-invalidated"
+                        | "config-push-received"
+                        | "group-app-update"
+                ) {
                     "DEBUG"
                 } else {
                     "WARN"
                 };
                 log.summary = match state.as_str() {
                     "push-acknowledged" => "消息推送已确认",
+                    "push-ack-written" => "推送确认已写出",
                     "push-ack-unconfirmed" => "消息推送确认结果未知",
                     "message-unsupported" => "收到暂不支持的消息类型",
                     "onebot-message-unavailable" => "消息未能转换为 OneBot 事件",
                     "config-push-unapplied" => "服务器配置推送暂未应用",
+                    "online-devices-unavailable" => "在线设备列表更新失败",
+                    "roster-cache-invalidated" => "联系人资料同步已使缓存失效",
+                    "group-app-update" => "收到群应用状态同步通知",
+                    "config-push-received" => "服务器配置推送已接收，保留当前接入配置",
                     _ => "消息处理状态更新",
                 }
                 .into();
+                if state == "message-unsupported" {
+                    for (key, label) in [
+                        ("messageType", "type"),
+                        ("messageSubType", "subtype"),
+                        ("c2cCommand", "c2c"),
+                    ] {
+                        if let Some(value) = d[key].as_u64() {
+                            log.summary.push_str(&format!(" · {label}={value}"));
+                        }
+                    }
+                    if let Some(operations) = d["noticeOperations"].as_array() {
+                        let operations: Vec<_> = operations
+                            .iter()
+                            .filter_map(Value::as_u64)
+                            .take(128)
+                            .collect();
+                        log.summary
+                            .push_str(&format!(" · operations={operations:?}"));
+                    }
+                    if let Some(shape) = d["pushShape"].as_str() {
+                        log.summary
+                            .push_str(&format!(" · {}", single_line(shape, 1024)));
+                    }
+                }
             }
             "request" => {
                 log.category = "http";
@@ -287,7 +323,9 @@ impl LogRecord {
             }
             "onebot" => {
                 log.category = "onebot";
-                log.level = if d["outcome"] == "failed" {
+                log.level = if d["outcome"] == "failed" && d["code"] == "UNKNOWN_ACTION" {
+                    "WARN"
+                } else if d["outcome"] == "failed" {
                     "ERROR"
                 } else if d["state"] == "disconnected" {
                     "WARN"
@@ -356,7 +394,11 @@ impl LogRecord {
             "action",
             "transport",
             "messageSequence",
+            "messageType",
+            "messageSubType",
+            "c2cCommand",
             "timeout",
+            "configType",
         ] {
             if let Some(v) = d.get(key).filter(|v| !v.is_null()) {
                 if let Some(v) = v.as_str() {
@@ -371,6 +413,27 @@ impl LogRecord {
             if !fields.is_empty() {
                 log.details
                     .insert("unsupportedFields".into(), json!(fields));
+            }
+        }
+        if let Some(details) = d["unsupportedDetails"].as_array() {
+            let details: Vec<_> = details
+                .iter()
+                .take(32)
+                .map(|detail| {
+                    let mut result = Map::new();
+                    for key in ["field", "wire", "length", "longTextFlag", "residLength"] {
+                        if let Some(value) = detail[key].as_u64() {
+                            result.insert(key.into(), value.into());
+                        }
+                    }
+                    Value::Object(result)
+                })
+                .collect();
+            if !details.is_empty() {
+                log.summary
+                    .push_str(&format!(" · flags={}", json!(details)));
+                log.details
+                    .insert("unsupportedDetails".into(), json!(details));
             }
         }
         Some(log)

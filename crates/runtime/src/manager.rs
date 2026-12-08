@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod limits_tests;
 mod storage;
 use crate::{
     Events,
@@ -13,6 +15,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use zeroize::Zeroizing;
+
+pub const MAX_ACCOUNTS: usize = 3000;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
@@ -56,7 +61,7 @@ impl Manager {
             })
             .transpose()?
             .unwrap_or_default();
-        check(registry.accounts.len() <= 32, "ACCOUNT_LIMIT")?;
+        check(registry.accounts.len() <= MAX_ACCOUNTS, "ACCOUNT_LIMIT")?;
         let mut uins = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
         for r in &registry.accounts {
@@ -182,7 +187,7 @@ impl Manager {
         valid_uin(&uin)?;
         valid_label(&label)?;
         let mut registry = self.registry.lock().await;
-        check(registry.accounts.len() < 32, "ACCOUNT_LIMIT")?;
+        check(registry.accounts.len() < MAX_ACCOUNTS, "ACCOUNT_LIMIT")?;
         check(
             !registry.accounts.iter().any(|r| {
                 !r.pending_login
@@ -240,7 +245,7 @@ impl Manager {
         let _op = self.operation.lock().await;
         valid_label(&label)?;
         let mut registry = self.registry.lock().await;
-        check(registry.accounts.len() < 32, "ACCOUNT_LIMIT")?;
+        check(registry.accounts.len() < MAX_ACCOUNTS, "ACCOUNT_LIMIT")?;
         let id = uuid::Uuid::new_v4();
         let mut device = Device::generate_profile(profile, os_version)?;
         if let Some(name) = device_name {
@@ -577,7 +582,7 @@ impl Manager {
         let device = data.validate()?;
         let _op = self.operation.lock().await;
         let mut registry = self.registry.lock().await;
-        check(registry.accounts.len() < 32, "ACCOUNT_LIMIT")?;
+        check(registry.accounts.len() < MAX_ACCOUNTS, "ACCOUNT_LIMIT")?;
         check(
             !registry
                 .accounts

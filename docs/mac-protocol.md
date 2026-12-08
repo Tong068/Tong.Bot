@@ -1,5 +1,29 @@
 # Linux / Mac QQ 协议支持
 
+## 2026-12-08 PM2 消息与 OneBot 排查
+
+读取运行中的 Linux 服务日志和账号 SQLite 消息索引（只读）。两个在线实例均为 `macos-x64-7.0.3-54395`，当前进程的注册、D2 心跳和普通消息收发均成功。已保存的近期消息中，字段 `9` 是 `[未解析消息]` 的主要原因；启动的 `UNKNOWN_ACTION` 至少有一次来自机器人框架调用 `get_guild_service_profile`，该频道接口未实现。未知接口继续返回失败，但日志现在显示实际合法 action 名并使用 WARN，普通执行失败仍为 ERROR。
+
+IDA 对象为 MacQQ 7.0.3 构建 54395 的 `wrapper.node`，SHA-256：`0e4394e79de45ae6a9fef3c1c5cf99a22d91b1ae4c95e435f2f2f118b1c47738`。
+
+- `MsgSyncWorker::OnMSFPush`（`0xe3da5e`）把 `trpc.msg.register_proxy.RegisterProxy.PushParams` 分派到 `HandlePushParamInfo`（`0xe3dbda`）。后者读取字段 3 的序号和字段 4 的设备行；行字段 1 为实例 ID，2 为客户端类型，3 为状态，11 为设备名，原生列表包括状态 1/2。12 月 8 日 18:42 线上二次排查纠正了首版的限制：PushParams 序号可缺省/为零，原生客户端仅记录它；不能当作必填请求 nonce。初始广播可直接填充缓存；强刷订阅当前连接的新快照，有非零序号时才匹配请求，直接 SsoInfoSync ACK 仍严格匹配。缺失推送不能伪装为空列表。
+- `MsgSyncMgr::OnRecvSysMsg`（`0xe348f2`）读取 0x210/349 设备变化消息：字段 2 的实例 ID 写入内部属性 41495；原实现误取字段 1 的应用 ID。`DecodeOnLineDev`（`0x423913`）确认公共设备 ID 使用属性 41495。
+- `0xf70026 → 0xf74912` 构造并发送 SsoPushAck，正文字段 1 为推送 cookie，携带原推送上下文。ICQQ 兼容实现 `onlinepush.js::NTMsgListener` 同样使用 `writeUni` 并回传 reserve tag23 的 trans_info。现改用有界单向写入，保留部分写入失败时关闭连接的规则，不再等 15 秒后误报 `REQUEST_TIMEOUT`。写出成功不生成服务端接受回执。
+- `ElemFlags2` 的字段 9 定义由本机 NapCat `packet/transformer/proto/message/element.ts` 与 `QQ-Network-Protocol/protocol/tencent_p2156im.proto` 交叉确认。只将合法 protobuf 元数据排除在正文外；畸形字段、未知字段和未展开长消息仍保留不完整标记。
+- 群撤回 0x2dc/17 和私聊撤回 0x210/138、139 依据本机 Mac 参考客户端的 `GroupRecallMessageProcessor`、`FriendRecallMessageProcessor` 及对应 DTO 接入。消息 ID 仅从当前账号、会话、作者及实际 QQ 序号匹配；群撤回进一步匹配提供的时间和 random。未命中索引的通知明确携带 `message_id_available=false`，重复推送不重复上报。
+
+回归覆盖客户端元数据、未知内容保留、ACK 无回复及迟到回复、PushParams 传输分派、真实 Account Mac 回环中推送先于注册回复、空快照缓存和重连隔离、撤回索引隔离。测试消息和对端均为合成数据。此排查没有发送真实群聊/私聊测试消息；修复版的真实 QQ 行为须在替换线上程序后验收，不能把回环测试写成线上验收。
+
+二次排查还发现 0x210/39 是资料/联系人同步：按 ICQQ 验证的操作码使账号缓存失效，其他操作保留数字诊断；0x210/38 是群应用未读数/应用列表状态同步，无 OneBot v11 对应事件。ConfigPushSvc 原来不区分类型一律报“服务器列表未支持”；现按有界 TARS/JCE 解码并发送单向 PushResp，保留当前固定域名接入及按需上传配置，不声称应用了动态配置。回执由独立 ICQQ 编码器生成合成样本比对；Mac 原生参考入口为 `0x2b34a00`，回执结构为 `0x2b36440`。群撤回允许控制推送省略聊天路由、时间和操作人；缺省时间采用接收时间。剩余字段 37 图片记录只保存了解码后的消息，不能反推原始标志，增加仅含字段编号、wire、长度及 longTextFlag/residLength 的诊断，不输出资源 ID 或原文。
+
+19:01 第二轮程序上线后，两个 Mac 账号均完成注册及 D2 心跳，未再出现 SYNC_NONCE_INVALID、ONLINE_CLIENT_REFRESH_TIMEOUT、CONFIG_PUSH_SERVER_LIST_UNSUPPORTED。0x210/39 剩余推送为操作码 214，紧随框架 `_set_model_show`；IDA `0x162ab48` 证实原生 Mac 也将此码记为未实现，不生成消息事件。兼容处理为资料缓存失效并记 DEBUG，不假造设备信息或 OneBot 通知。
+
+19:06 自然收到的图片诊断为 GeneralFlags 字段 37、longTextFlag=2、residLength=64。IDA `multi_msg_codec::DecodeSvrMsg`（`0xee974c`）明确仅在字段 6 等于 1 时进入长消息分支，本机 ICQQ parser 同样仅展开 flag=1。第三轮据此将合法 flag=2 视为附随元数据；flag=1、未知标志和畸形字段继续显示未解析。19:04 用户手动群撤回已收到完整正文；第三轮兼容空 Group 路由结构，同时保留正文群号双重匹配和存在的路由群号校验，作者/操作人错误另给独立错误码。部署后的撤回仍需实收验证。
+
+19:19 第三轮部署后两个账号完成注册/D2，19:19:56 新图片完整解析。用户再次手动撤回后，当前账号 SQLite 新增一条具有撤回专属标识格式的去重记录，未再出现 MESSAGE_FORMAT；记录写入位于作者解析和事件构造之后，未直接观察下游框架的接收回执。字段 53 的未知扩展与字段 45 引用预览已增加有界的纯数字子类型/错误码诊断，未知正文继续保留不完整标记。
+
+19:22 又收到 type=33 的 PROTO_WIRE_UNSUPPORTED。对照 Lagrange `GroupMemberIncreaseProcessor` / `GroupMemberDecreaseProcessor` 与 `GroupChange`，发现当前入群/退群共用的代码把入群通知字段 5 的直接 UID 错当成踢人通知的两层 protobuf。第四轮按通知类型分别解析，缺省/空操作人允许为空，主动离群采用成员本人；不会猜测未知 UID 的 QQ 号。新增回归覆盖批准/邀请入群、踢人/被踢、离群及混用格式拒绝。
+
 2026-12-06。本页的“已接线”表示 Tong.Bot 对应客户端路径已实现且有本地合成测试；不表示真实 QQ 登录、消息送达或所有 OneBot API 的 Mac 实机验收。本轮已获授权在本地使用现有 Mac 实例执行真实验收，各阶段的实际结果见 [验证记录](validation.md)，不将历史合成测试作为真实成功证据。未进行生产部署。
 
 ## 固定身份与宿主

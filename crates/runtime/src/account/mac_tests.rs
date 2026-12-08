@@ -232,6 +232,35 @@ async fn mac_account_send(
                     sso::sync::REQUEST => {
                         let fields = codec::decode(&body, 128).unwrap();
                         assert_eq!(codec::scalar(&fields, 1).unwrap(), Some(735));
+                        // PushParams can precede the registration response. It
+                        // must survive transport routing and initialize clients.
+                        let params = [
+                            // Real Mac PushParams may omit seq entirely.
+                            codec::uint(1, 0),
+                            codec::bytes(
+                                4,
+                                [
+                                    codec::uint(1, 50),
+                                    codec::uint(2, 5),
+                                    codec::uint(3, 1),
+                                    codec::bytes(11, "Synthetic Mac"),
+                                ]
+                                .concat(),
+                            ),
+                        ]
+                        .concat();
+                        peer.write_all(&response(91, sso::sync::PARAMS, params))
+                            .await
+                            .unwrap();
+                        // A rejected optional snapshot must neither erase the
+                        // valid list nor disconnect this authenticated owner.
+                        peer.write_all(&response(
+                            92,
+                            sso::sync::PARAMS,
+                            [codec::uint(1, 1), codec::uint(3, 2)].concat(),
+                        ))
+                        .await
+                        .unwrap();
                         codec::bytes(7, codec::bytes(2, "register success"))
                     }
                     sso::D2_HEARTBEAT => {
@@ -306,6 +335,16 @@ async fn mac_account_send(
     .unwrap();
     assert!(account.status().await.registered);
     assert!(account.status().await.token_ready);
+    timeout(Duration::from_secs(2), async {
+        while account.status().await.online_devices.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let devices = account.online_clients(false).await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].app_id, 50);
     if reuse || saved_start {
         assert!(
             !f.state

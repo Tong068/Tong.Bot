@@ -4,6 +4,26 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn unsupported_capability_probe_and_push_diagnostics_are_distinct_from_operation_errors() {
+    let events = Events::new();
+    events.publish(
+        "onebot",
+        json!({"action":"get_guild_service_profile","outcome":"failed","code":"UNKNOWN_ACTION"}),
+    );
+    events.publish(
+        "onebot",
+        json!({"action":"send_msg","outcome":"failed","code":"SSO_REJECTED"}),
+    );
+    events.publish("message-status",json!({"state":"message-unsupported","code":"MESSAGE_TYPE_UNSUPPORTED","messageType":528,"messageSubType":350,"raw":"secret"}));
+    let logs = events.recent_logs();
+    assert_eq!(logs[0].level, "WARN");
+    assert!(logs[0].summary.contains("get_guild_service_profile"));
+    assert_eq!(logs[1].level, "ERROR");
+    assert!(logs[2].summary.contains("subtype=350"));
+    assert!(!serde_json::to_string(&logs).unwrap().contains("secret"));
+}
+
+#[test]
 fn account_changes_are_readable_and_repeated_heartbeats_do_not_evict_logs() {
     let events = Events::new();
     let account = events.scoped("one");

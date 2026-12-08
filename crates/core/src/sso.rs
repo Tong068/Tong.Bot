@@ -5,6 +5,7 @@ use crate::{
     signing::Signature,
 };
 use std::io::Read;
+pub mod config_push;
 pub mod mac;
 pub mod sync;
 pub const ALIVE: &str = "Heartbeat.Alive";
@@ -46,7 +47,16 @@ pub fn ordinary_command(command: &str) -> Result<()> {
             && !command.starts_with("trpc.o3.")
             && !matches!(
                 command,
-                ALIVE | REGISTER | D2_HEARTBEAT | ACK | PUSH | sync::REQUEST | sync::PUSH
+                ALIVE
+                    | REGISTER
+                    | D2_HEARTBEAT
+                    | ACK
+                    | PUSH
+                    | sync::REQUEST
+                    | sync::PUSH
+                    | sync::PARAMS
+                    | "ConfigPushSvc.PushReq"
+                    | "ConfigPushSvc.PushResp"
             ),
         "SSO_LIFECYCLE_COMMAND",
     )
@@ -231,6 +241,36 @@ pub fn reserve_for(
         b.extend(codec::bytes(16, ""));
     }
     Ok(b)
+}
+/// Echo the push's trans_info entries (reserve tag 23) on its one-way ACK.
+/// Keep generated identity/trace fields, never copy signatures or response status.
+pub fn push_ack_reserve(base: &[u8], push: &[u8]) -> Result<Vec<u8>> {
+    check(push.len() <= 65536, "SSO_RESERVE_LIMIT")?;
+    let entries = codec::decode(push, 1000)?;
+    let mut out = Vec::new();
+    for field in codec::decode(base, 1000)? {
+        if field.number == 23 {
+            continue;
+        }
+        match field.value {
+            codec::Value::UInt(v) => out.extend(codec::uint(field.number, v)),
+            codec::Value::Bytes(v) => out.extend(codec::bytes(field.number, v)),
+            _ => {
+                return Err(Error {
+                    code: "SSO_RESERVED_FIELD",
+                });
+            }
+        }
+    }
+    for field in entries.into_iter().filter(|f| f.number == 23) {
+        let codec::Value::Bytes(value) = field.value else {
+            return Err(Error {
+                code: "SSO_RESERVED_FIELD",
+            });
+        };
+        out.extend(codec::bytes(23, value));
+    }
+    Ok(out)
 }
 pub fn alive(seq: u32, device: &str, connection_time: u64, uid: Option<&str>) -> Result<Vec<u8>> {
     alive_for(

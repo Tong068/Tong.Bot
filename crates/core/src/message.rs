@@ -4,6 +4,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub mod recall;
+mod sync_notice;
 fn fields(b: &[u8]) -> Result<Vec<Field>> {
     check(b.len() <= 1024 * 1024, "MESSAGE_SIZE_LIMIT")?;
     codec::decode(b, 2048)
@@ -73,6 +75,8 @@ pub struct Message {
     pub resources: Vec<crate::media::Resource>,
     pub complete_text: bool,
     pub unsupported_fields: Vec<u32>,
+    /// Only numeric shape information; never resource IDs, tickets or content.
+    pub unsupported_details: Vec<serde_json::Value>,
 }
 impl Message {
     /// Flatten media for storage while deriving legacy private access context
@@ -437,11 +441,14 @@ fn element(field: &Field, text: &mut String) -> Result<(Segment, bool)> {
         }),
     }
 }
+// ElemFlags2 (9) contains sender/client capability flags, not message content.
 // ICQQ separates ExtraInfo (16) and anonymous sender metadata (21) from
-// content. GeneralFlags (37) is metadata unless it references a long message.
+// content. MacQQ 54395 multi_msg_codec::DecodeSvrMsg (0xee974c) expands
+// GeneralFlags (37) only when field 6 is 1. Flag 2 can carry a resource ID
+// beside complete image content; it is metadata, not an unexpanded message.
 // Do not hide unknown fields, malformed metadata, or an unexpanded long message.
 fn is_message_metadata(field: &Field) -> bool {
-    if !matches!(field.number, 16 | 21 | 37) {
+    if !matches!(field.number, 9 | 16 | 21 | 37) {
         return false;
     }
     let Value::Bytes(raw) = &field.value else {
@@ -450,9 +457,54 @@ fn is_message_metadata(field: &Field) -> bool {
     let Ok(part) = fields(raw) else {
         return false;
     };
-    field.number != 37
-        || (matches!(codec::scalar(&part, 6), Ok(None | Some(0)))
-            && matches!(codec::blob(&part, 7), Ok(None | Some([]))))
+    if field.number != 37 {
+        return true;
+    }
+    match (codec::scalar(&part, 6), codec::blob(&part, 7)) {
+        (Ok(None | Some(0)), Ok(None | Some([]))) => true,
+        (Ok(Some(2)), Ok(_)) => true,
+        _ => false,
+    }
+}
+fn element_diagnostics(field: &Field) -> serde_json::Value {
+    let mut detail = serde_json::json!({"field":field.number,"wire":field.wire()});
+    if let Value::Bytes(raw) = &field.value {
+        detail["length"] = raw.len().into();
+        if let Ok(part) = fields(raw) {
+            detail["children"] = serde_json::json!(
+                part.iter()
+                    .take(32)
+                    .map(|f| serde_json::json!({"field":f.number,"wire":f.wire()}))
+                    .collect::<Vec<_>>()
+            );
+            if field.number == 37 {
+                if let Ok(Some(flag)) = codec::scalar(&part, 6) {
+                    detail["longTextFlag"] = flag.into();
+                }
+                if let Ok(Some(id)) = codec::blob(&part, 7) {
+                    detail["residLength"] = id.len().into();
+                }
+            } else if field.number == 53 {
+                for (tag, name) in [(1, "serviceType"), (3, "businessType")] {
+                    if let Ok(Some(value)) = codec::scalar(&part, tag) {
+                        detail[name] = value.into();
+                    }
+                }
+                if let Ok(Some(payload)) = codec::blob(&part, 2)
+                    && let Ok(payload) = fields(payload)
+                {
+                    detail["payloadFields"] = serde_json::json!(
+                        payload
+                            .iter()
+                            .take(32)
+                            .map(|f| serde_json::json!({"field":f.number,"wire":f.wire()}))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+    detail
 }
 fn display_name(f: &[Field], n: u32) -> Result<Option<String>> {
     codec::blob(f, n)?
@@ -622,6 +674,86 @@ pub fn envelope(body: &[u8]) -> Result<PushParts> {
 pub fn decode(raw: &[u8]) -> Result<Message> {
     decode_kind(raw, false)
 }
+/// Numeric routing metadata only; never expose message bodies or identities in
+/// diagnostics for unsupported/control pushes.
+pub fn push_diagnostics(raw: &[u8]) -> serde_json::Value {
+    let mut out = serde_json::json!({});
+    if let Ok(outer) = fields(raw)
+        && let Ok(Some(head)) = codec::blob(&outer, 2)
+        && let Ok(head) = fields(head)
+    {
+        for (tag, name) in [(1, "messageType"), (2, "messageSubType"), (3, "c2cCommand")] {
+            if let Ok(Some(value)) = codec::scalar(&head, tag) {
+                out[name] = value.into();
+            }
+        }
+    }
+    if let Ok(operations) = sync_notice::operations(raw) {
+        out["noticeOperations"] = serde_json::json!(operations);
+    }
+    if out["messageType"] == 732 && out["messageSubType"] == 17 {
+        // Record field layout only for recall failures; UID/text/sequence
+        // values are deliberately excluded. This distinguishes absent routing
+        // from a different notification payload without dumping chat data.
+        let shape = |f: &[Field]| {
+            f.iter()
+                .take(32)
+                .map(|f| format!("{}/{}", f.number, f.wire()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if let Ok(outer) = fields(raw) {
+            let mut detail = format!("outer=[{}]", shape(&outer));
+            if let Ok(Some(routing)) = codec::blob(&outer, 1)
+                && let Ok(routing) = fields(routing)
+            {
+                detail.push_str(&format!(" route=[{}]", shape(&routing)));
+                if let Ok(Some(group)) = codec::blob(&routing, 8)
+                    && let Ok(group) = fields(group)
+                {
+                    detail.push_str(&format!(" routeGroup=[{}]", shape(&group)));
+                }
+            }
+            if let Ok(Some(head)) = codec::blob(&outer, 2)
+                && let Ok(head) = fields(head)
+            {
+                detail.push_str(&format!(" head=[{}]", shape(&head)));
+            }
+            if let Ok(Some(body)) = codec::blob(&outer, 3)
+                && let Ok(body) = fields(body)
+            {
+                detail.push_str(&format!(" body=[{}]", shape(&body)));
+                if let Ok(Some(content)) = codec::blob(&body, 2)
+                    && content.len() >= 7
+                {
+                    detail.push_str(&format!(
+                        " contentLength={} prefixLength={}",
+                        content.len(),
+                        u16::from_be_bytes([content[5], content[6]])
+                    ));
+                    if let Ok(notify) = fields(&content[7..]) {
+                        detail.push_str(&format!(" notify=[{}]", shape(&notify)));
+                        if let Ok(Some(info)) = codec::blob(&notify, 11)
+                            && let Ok(info) = fields(info)
+                        {
+                            detail.push_str(&format!(" recall=[{}]", shape(&info)));
+                            if let Some(Field {
+                                value: Value::Bytes(row),
+                                ..
+                            }) = info.iter().find(|f| f.number == 3)
+                                && let Ok(row) = fields(row)
+                            {
+                                detail.push_str(&format!(" item=[{}]", shape(&row)));
+                            }
+                        }
+                    }
+                }
+            }
+            out["pushShape"] = detail.chars().take(1024).collect::<String>().into();
+        }
+    }
+    out
+}
 pub fn decode_forward(raw: &[u8]) -> Result<Message> {
     decode_kind(raw, true)
 }
@@ -631,7 +763,6 @@ fn decode_kind(raw: &[u8], forward: bool) -> Result<Message> {
 fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message> {
     check(depth <= 8, "MESSAGE_QUOTE_DEPTH")?;
     let msg = fields(raw)?;
-    let routing = fields(required(&msg, 1)?)?;
     let head = fields(required(&msg, 2)?)?;
     let typ = required_u(&head, 1)?;
     check(
@@ -645,6 +776,9 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
             && codec::scalar(&head, 8)?.unwrap_or(0) == 0,
         "MESSAGE_TYPE_UNSUPPORTED",
     )?;
+    // Control pushes need not carry chat routing fields. Classify their type
+    // first so the notification decoder gets a chance to handle them.
+    let routing = fields(required(&msg, 1)?)?;
     let sender_uin = uin(&routing, 1)?;
     let sender_uid = uid(&routing, 2)?;
     let recipient_uin = uin(&routing, 5)?;
@@ -746,6 +880,7 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
     let mut segments = Vec::new();
     let mut resources = Vec::new();
     let mut unsupported_fields = Vec::new();
+    let mut unsupported_details = Vec::new();
     let mut count = 0;
     let mut card_bytes = 0;
     for elem in &rich {
@@ -887,6 +1022,7 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
                     resources.push(resource);
                 }
             }
+            let mut diagnostic = None;
             match element(field, &mut text) {
                 Ok((mut segment, mut complete)) => {
                     if let Segment::Source { content, .. } = &mut segment {
@@ -966,6 +1102,33 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
                                         complete = false;
                                     } else {
                                         complete &= decoded.complete_text;
+                                        if !decoded.complete_text {
+                                            let mut detail = element_diagnostics(field);
+                                            detail["quotedUnsupportedFields"] = serde_json::json!(
+                                                decoded
+                                                    .unsupported_fields
+                                                    .iter()
+                                                    .take(32)
+                                                    .collect::<Vec<_>>()
+                                            );
+                                            // Keep only the immediate quote's bounded numeric
+                                            // details; never recursively duplicate quote trees.
+                                            detail["quotedUnsupportedDetails"] = serde_json::json!(
+                                                decoded
+                                                    .unsupported_details
+                                                    .iter()
+                                                    .take(8)
+                                                    .map(|d| {
+                                                        let mut d = d.clone();
+                                                        if let Some(o) = d.as_object_mut() {
+                                                            o.remove("quotedUnsupportedDetails");
+                                                        }
+                                                        d
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            );
+                                            diagnostic = Some(detail);
+                                        }
                                         resources.extend(decoded.resources.iter().cloned());
                                         *content = Some(Box::new(decoded));
                                     }
@@ -978,15 +1141,31 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
                         card_bytes += data.len();
                         if card_bytes > 128 * 1024 {
                             unsupported_fields.push(field.number);
+                            if unsupported_details.len() < 32 {
+                                let mut detail = element_diagnostics(field);
+                                detail["code"] = "CARD_BYTES_LIMIT".into();
+                                unsupported_details.push(detail);
+                            }
                             continue;
                         }
                     }
                     segments.push(segment);
                     if !complete {
-                        unsupported_fields.push(field.number)
+                        unsupported_fields.push(field.number);
+                        diagnostic.get_or_insert_with(|| element_diagnostics(field));
                     }
                 }
-                Err(_) => unsupported_fields.push(field.number),
+                Err(e) => {
+                    unsupported_fields.push(field.number);
+                    let mut detail = element_diagnostics(field);
+                    detail["code"] = e.code.into();
+                    diagnostic = Some(detail);
+                }
+            }
+            if let Some(detail) = diagnostic
+                && unsupported_details.len() < 32
+            {
+                unsupported_details.push(detail);
             }
             check(
                 segments.len() + unsupported_fields.len() <= 512,
@@ -1037,6 +1216,7 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
         resources,
         complete_text: unsupported_fields.is_empty(),
         unsupported_fields,
+        unsupported_details,
     })
 }
 /// Notifications carry UIDs. Only the owning account may resolve those to OneBot IDs.
@@ -1056,11 +1236,22 @@ pub struct OnlineDevice {
     pub device_name: String,
     pub device_kind: &'static str,
 }
+pub(crate) fn device_kind(client: u32) -> &'static str {
+    match client & 0xff {
+        1 | 5 | 15 => "电脑",
+        2 | 3 | 4 | 6 | 7 | 12 => "手机",
+        8 | 9 | 10 | 11 | 13 => "Pad",
+        _ => "未知设备",
+    }
+}
 
 pub enum PushNotification {
     Group(Notification),
     OnlineDevices(Vec<OnlineDevice>),
     FriendRequest(FriendRequest),
+    Recall(Vec<recall::Recall>),
+    RosterChanged(Vec<u32>),
+    GroupAppUpdate,
 }
 pub struct FriendRequest {
     pub identity: String,
@@ -1087,13 +1278,12 @@ fn online_devices(content: &[Field]) -> Result<Vec<OnlineDevice>> {
                     code: "ONLINE_DEVICE_INVALID",
                 })
         };
-        let app_id = positive(1)?;
-        let device_kind = match positive(3)? & 0xff {
-            1 | 5 | 15 => "电脑",
-            2 | 3 | 4 | 6 | 7 | 12 => "手机",
-            8 | 9 | 10 | 11 | 13 => "Pad",
-            _ => "未知设备",
-        };
+        // MacQQ MsgSyncMgr::OnRecvSysMsg maps instance ID (2), not the
+        // application's global ID (1), to the public online-device app_id.
+        let app_id = u32::try_from(required_u(&item, 2)?).map_err(|_| Error {
+            code: "ONLINE_DEVICE_INVALID",
+        })?;
+        let device_kind = device_kind(positive(3)?);
         let device_name = display_name(&item, 5)?.unwrap_or_default();
         if !devices.iter().any(|d| d.device_kind == device_kind) {
             devices.push(OnlineDevice {
@@ -1107,11 +1297,24 @@ fn online_devices(content: &[Field]) -> Result<Vec<OnlineDevice>> {
 }
 
 pub fn notification(raw: &[u8]) -> Result<Option<PushNotification>> {
+    if let Some(notices) = recall::decode(raw)? {
+        return Ok(Some(PushNotification::Recall(notices)));
+    }
+    if let Some(operations) = sync_notice::decode(raw)? {
+        return Ok(Some(PushNotification::RosterChanged(operations)));
+    }
     let outer = fields(raw)?;
     let head = fields(required(&outer, 2)?)?;
     let typ = required_u(&head, 1)?;
     if typ == 0x210 {
         let subtype = codec::scalar(&head, 2)?;
+        if subtype == Some(38) {
+            // submsgtype0x26 updates group-application unread counts/lists.
+            // This has no OneBot v11 chat/notice equivalent.
+            let body = fields(required(&outer, 3)?)?;
+            check(!fields(required(&body, 2)?)?.is_empty(), "APP_SYNC_FORMAT")?;
+            return Ok(Some(PushNotification::GroupAppUpdate));
+        }
         if !matches!(subtype, Some(35 | 349)) {
             return Ok(None);
         }
@@ -1175,13 +1378,20 @@ pub fn notification(raw: &[u8]) -> Result<Option<PushNotification>> {
                 (34, 131) => "kick",
                 _ => return Ok(None),
             };
-            let operator = if let Some(b) = codec::blob(&content, 5)? {
-                let op = fields(b)?;
-                uid(&fields(required(&op, 1)?)?, 1)?
-            } else if sub == "leave" {
+            // Group increase carries the operator as a direct UTF-8 UID;
+            // group kick uses OperatorInfo { 1: { 1: uid } }. They share a
+            // bytes field but not its encoding (Lagrange GroupChange handlers).
+            let operator = if sub == "leave" {
                 Some(member.clone())
             } else {
-                None
+                match codec::blob(&content, 5)? {
+                    None | Some([]) => None,
+                    Some(_) if typ == 33 => uid(&content, 5)?,
+                    Some(b) => {
+                        let op = fields(b)?;
+                        uid(&fields(required(&op, 1)?)?, 1)?
+                    }
+                }
             };
             (
                 if typ == 33 {

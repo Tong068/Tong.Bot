@@ -180,7 +180,7 @@ impl Connection {
             *task_inner.last_rx.lock().await=Instant::now();let mut response=core::sso::decode(&frame,task_inner.decode_key.get())?;received_order+=1;response.received_order=received_order;
             *task_inner.traffic.last_response.lock().unwrap()=Some(Instant::now());
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
-            let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
+            let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|core::sso::sync::PARAMS|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
             if is_push {tx.try_send(response).map_err(|_|Error{code:"PUSH_BACKPRESSURE"})?;continue}
             // A loopback response can arrive after the kernel accepts the write
             // but before the writer resumes to record it. Retain that response
@@ -323,6 +323,43 @@ impl Connection {
         cancel: &CancellationToken,
         delivery: &WriteState,
     ) -> Reply {
+        self.exchange_mode(seq, command, frame, deadline, cancel, delivery, true)
+            .await
+            .map(|response| response.expect("request/response exchange"))
+    }
+    /// Complete a one-way protocol write. This proves local dispatch only; no
+    /// response is expected for SsoPushAck and no server acceptance is invented.
+    pub(crate) async fn write_oneway(
+        &self,
+        seq: u32,
+        command: &str,
+        frame: Vec<u8>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(), RequestError> {
+        self.exchange_mode(
+            seq,
+            command,
+            frame,
+            deadline,
+            cancel,
+            &WriteState::default(),
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_mode(
+        &self,
+        seq: u32,
+        command: &str,
+        frame: Vec<u8>,
+        deadline: Duration,
+        cancel: &CancellationToken,
+        delivery: &WriteState,
+        expect_response: bool,
+    ) -> Result<Option<Response>, RequestError> {
         let _slot = self
             .inner
             .slots
@@ -445,10 +482,15 @@ impl Connection {
             complete.store(true, Ordering::SeqCst);
             drop(bytes_permit);
             drop(writer);
-            rx.await.map_err(|_| RequestError {
-                code: "CONNECTION_CLOSED",
-                delivery: Delivery::Unknown,
-            })?
+            if !expect_response {
+                return Ok(None);
+            }
+            rx.await
+                .map_err(|_| RequestError {
+                    code: "CONNECTION_CLOSED",
+                    delivery: Delivery::Unknown,
+                })?
+                .map(Some)
         };
         let result = tokio::select! {_=cancel.cancelled()=>Err(RequestError{code:"ABORTED",delivery:if written.load(Ordering::SeqCst){Delivery::Unknown}else{Delivery::NotSent}}),
         r=timeout(deadline,operation)=>r.unwrap_or_else(|_|Err(RequestError{code:"REQUEST_TIMEOUT",delivery:if written.load(Ordering::SeqCst){Delivery::Unknown}else{Delivery::NotSent}}))};
@@ -494,9 +536,6 @@ impl Drop for Connection {
             t.abort();
         }
     }
-}
-pub fn ack_unconfirmed(error: &RequestError) -> bool {
-    error.code == "REQUEST_TIMEOUT" && error.delivery == Delivery::Unknown
 }
 
 #[cfg(test)]
@@ -652,7 +691,7 @@ mod tests {
         c.close().await;
     }
     #[tokio::test]
-    async fn ack_unknown_keeps_connection_and_late_reply_is_not_replayed() {
+    async fn oneway_ack_completes_without_reply_and_late_reply_is_not_replayed() {
         let (c, mut peer, cancel) = pair().await;
         let task = tokio::spawn(async move {
             let mut b = [0; 8];
@@ -665,13 +704,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
-        let e = c
-            .exchange(1, sso::ACK, vec![0; 8], Duration::from_millis(20), &cancel)
+        c.write_oneway(1, sso::ACK, vec![0; 8], Duration::from_millis(20), &cancel)
             .await
-            .err()
             .unwrap();
-        assert!(ack_unconfirmed(&e));
-        assert_eq!(e.delivery, Delivery::Unknown);
         assert!(!c.cancelled().is_cancelled());
         assert!(c.inner.pending.lock().unwrap().is_empty());
         let r = c
@@ -682,6 +717,18 @@ mod tests {
         assert!(!c.cancelled().is_cancelled());
         c.close().await;
         task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn push_params_is_routed_without_an_outstanding_request() {
+        let (c, mut peer, _) = pair().await;
+        peer.write_all(&reply(99, sso::sync::PARAMS)).await.unwrap();
+        let push = timeout(Duration::from_secs(1), c.next_push())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(push.command, sso::sync::PARAMS);
+        assert!(c.inner.pending.lock().unwrap().is_empty());
+        c.close().await;
     }
     #[tokio::test]
     async fn dropped_future_releases_slot_without_replay() {
