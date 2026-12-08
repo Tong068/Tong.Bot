@@ -5,7 +5,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hmac::Mac;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -13,7 +13,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 use tong_runtime::manager::Record;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
     listen: SocketAddr,
@@ -59,13 +59,6 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn read(app: &App, record: &Record) -> ApiResult<Self> {
-        let root = app.manager()?.root_for(record);
-        store::read_private(&root, "onebot.json")?
-            .map(|b| serde_json::from_slice(&b).map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422)))
-            .transpose()
-            .map(Option::unwrap_or_default)
-    }
     fn accepts(&self, event: &Value) -> bool {
         event["post_type"]
             .as_str()
@@ -111,6 +104,40 @@ impl Settings {
         }
         Ok(())
     }
+}
+type ConnectionSettings = BTreeMap<String, Settings>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedConnections {
+    connections: ConnectionSettings,
+}
+fn read_settings(app: &App, record: &Record) -> ApiResult<ConnectionSettings> {
+    let root = app.manager()?.root_for(record);
+    let Some(bytes) = store::read_private(&root, "onebot.json")? else {
+        return Ok(BTreeMap::new());
+    };
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Connections(SavedConnections),
+        Legacy(Settings),
+    }
+    match serde_json::from_slice(&bytes).map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422))? {
+        Saved::Connections(saved) => Ok(saved.connections),
+        Saved::Legacy(settings) => Ok([("legacy".into(), settings)].into()),
+    }
+}
+fn save_settings(app: &App, record: &Record, connections: &ConnectionSettings) -> ApiResult<()> {
+    store::write_private(
+        &app.manager()?.root_for(record),
+        "onebot.json",
+        &serde_json::to_vec(&SavedConnections {
+            connections: connections.clone(),
+        })
+        .unwrap(),
+    )?;
+    Ok(())
 }
 #[derive(Default)]
 struct Stats {
@@ -166,7 +193,7 @@ impl Adapter {
 }
 #[derive(Default)]
 pub(super) struct Adapters {
-    entries: AsyncMutex<HashMap<Uuid, Adapter>>,
+    entries: AsyncMutex<HashMap<Uuid, BTreeMap<String, Adapter>>>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 impl Adapters {
@@ -200,8 +227,10 @@ impl Adapters {
                 let mut entries = app.adapters.entries.lock().await;
                 for id in entries.keys().copied().collect::<Vec<_>>() {
                     let Ok(mut record) = manager.record_by_id(id).await else {
-                        if let Some(adapter) = entries.remove(&id) {
-                            adapter.stop().await;
+                        if let Some(adapters) = entries.remove(&id) {
+                            for adapter in adapters.into_values() {
+                                adapter.stop().await;
+                            }
                         }
                         continue;
                     };
@@ -217,11 +246,9 @@ impl Adapters {
                     // Events only wake the watcher. Current verified account
                     // state and connection generation remain authoritative.
                     let generation = online_generation(&app, &record).await;
-                    entries
-                        .get_mut(&id)
-                        .unwrap()
-                        .reconcile(&app, &record, generation)
-                        .await;
+                    for adapter in entries.get_mut(&id).unwrap().values_mut() {
+                        adapter.reconcile(&app, &record, generation).await;
+                    }
                 }
             }
         });
@@ -230,7 +257,9 @@ impl Adapters {
     pub(super) async fn remove(&self, id: Uuid) {
         let entry = self.entries.lock().await.remove(&id);
         if let Some(entry) = entry {
-            entry.stop().await;
+            for adapter in entry.into_values() {
+                adapter.stop().await;
+            }
         }
     }
     pub(super) async fn close(&self) {
@@ -240,7 +269,9 @@ impl Adapters {
         }
         let items = std::mem::take(&mut *self.entries.lock().await);
         for entry in items.into_values() {
-            entry.stop().await
+            for adapter in entry.into_values() {
+                adapter.stop().await;
+            }
         }
     }
 }
@@ -249,9 +280,14 @@ async fn online_generation(app: &App, record: &Record) -> Option<u64> {
     (!record.pending_login && !record.transfer_suspended && status.online)
         .then_some(status.generation)
 }
-fn settings_from_connections(rows: &[Value]) -> ApiResult<Settings> {
-    let mut settings = Settings::default();
+fn settings_from_connections(rows: &[Value]) -> ApiResult<ConnectionSettings> {
+    let mut connections = BTreeMap::new();
     for row in rows.iter().filter(|row| row["enabled"] == true) {
+        let id = row["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(ApiError("ONEBOT_CONFIG_INVALID", 422))?;
+        let mut settings = Settings::default();
         let kind = row["kind"]
             .as_str()
             .ok_or(ApiError("ONEBOT_KIND_INVALID", 422))?;
@@ -300,9 +336,12 @@ fn settings_from_connections(rows: &[Value]) -> ApiResult<Settings> {
             }
             _ => return Err(ApiError("ONEBOT_KIND_INVALID", 422)),
         }
+        settings.validate()?;
+        if connections.insert(id.to_owned(), settings).is_some() {
+            return Err(ApiError("ONEBOT_CONFIG_INVALID", 422));
+        }
     }
-    settings.validate()?;
-    Ok(settings)
+    Ok(connections)
 }
 pub(super) async fn apply_tong_connections(
     app: &Arc<App>,
@@ -313,14 +352,18 @@ pub(super) async fn apply_tong_connections(
     apply_settings(app, record, next).await
 }
 pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Value) -> Value {
-    let kind = row["kind"].as_str().unwrap_or("unknown");
-    let enabled = row["enabled"] == true;
     let online = online_generation(app, record).await.is_some();
     let entries = app.adapters.entries.lock().await;
     let entry = entries
         .get(&record.id)
+        .and_then(|connections| connections.get(row["id"].as_str().unwrap_or("")))
         .and_then(|entry| entry.running.as_ref())
         .filter(|_| online);
+    connection_state(record, row, online, entry)
+}
+fn connection_state(record: &Record, row: &Value, online: bool, entry: Option<&Running>) -> Value {
+    let kind = row["kind"].as_str().unwrap_or("unknown");
+    let enabled = row["enabled"] == true;
     let error = entry.and_then(|entry| *entry.stats.last_error.lock().unwrap());
     let (state, connected, transport) = if !enabled {
         ("disabled", false, kind)
@@ -369,61 +412,68 @@ pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Val
     };
     json!({"id":row["id"],"name":row["name"],"kind":kind,"transport":transport,"instanceId":record.id,"state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),"configured":enabled,"error":error,"sent":0,"failures":0,"lost":0,"connections":entry.map_or(0,|e|e.stats.clients.load(Ordering::Relaxed))})
 }
-async fn apply_settings(app: &Arc<App>, record: Record, next: Settings) -> ApiResult<()> {
+async fn apply_settings(app: &Arc<App>, record: Record, next: ConnectionSettings) -> ApiResult<()> {
     let generation = online_generation(app, &record).await;
     configure(app, record, next, generation).await
 }
 async fn configure(
     app: &Arc<App>,
     record: Record,
-    next: Settings,
+    next: ConnectionSettings,
     generation: Option<u64>,
 ) -> ApiResult<()> {
     let mut entries = app.adapters.entries.lock().await;
     if app.stop.is_cancelled() {
         return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
     }
-    let old = Settings::read(app, &record)?;
-    if let Some(old) = entries.remove(&record.id) {
-        old.stop().await
-    }
+    let old = read_settings(app, &record)?;
+    let adapters = entries.entry(record.id).or_default();
     let result = async {
-        let active = if generation.is_some() {
-            Some(start(app.clone(), record.clone(), next.clone()).await?)
-        } else {
-            None
-        };
-        if let Err(err) = store::write_private(
-            &app.manager()?.root_for(&record),
-            "onebot.json",
-            &serde_json::to_vec(&next).unwrap(),
-        ) {
-            if let Some(active) = active {
-                active.stop().await;
-            }
-            return Err(err.into());
-        }
-        entries.insert(
-            record.id,
-            Adapter {
-                settings: next,
-                generation,
-                running: active,
-            },
-        );
-        Ok(())
+        reconcile_connections(app, &record, adapters, &next, generation, true).await?;
+        save_settings(app, &record, &next)
     }
     .await;
     if result.is_err() {
-        let mut prior = Adapter {
-            settings: old,
-            generation: None,
-            running: None,
-        };
-        prior.reconcile(app, &record, generation).await;
-        entries.insert(record.id, prior);
+        // Only newly changed transports are rolled back; unrelated sockets stay open.
+        let _ = reconcile_connections(app, &record, adapters, &old, generation, false).await;
     }
     result
+}
+async fn reconcile_connections(
+    app: &Arc<App>,
+    record: &Record,
+    adapters: &mut BTreeMap<String, Adapter>,
+    next: &ConnectionSettings,
+    generation: Option<u64>,
+    strict: bool,
+) -> ApiResult<()> {
+    for id in adapters.keys().cloned().collect::<Vec<_>>() {
+        if next.get(&id) != Some(&adapters[&id].settings) {
+            adapters.remove(&id).unwrap().stop().await;
+        }
+    }
+    for (id, settings) in next {
+        if let Some(adapter) = adapters.get_mut(id) {
+            adapter.reconcile(app, record, generation).await;
+            continue;
+        }
+        let running = if generation.is_none() {
+            None
+        } else if strict {
+            Some(start(app.clone(), record.clone(), settings.clone()).await?)
+        } else {
+            Some(restore_one(app, record, settings.clone()).await)
+        };
+        adapters.insert(
+            id.clone(),
+            Adapter {
+                settings: settings.clone(),
+                generation,
+                running,
+            },
+        );
+    }
+    Ok(())
 }
 async fn restore_one(app: &Arc<App>, record: &Record, s: Settings) -> Running {
     match start(app.clone(), record.clone(), s).await {
@@ -463,27 +513,27 @@ pub async fn restore(app: &Arc<App>) -> ApiResult<()> {
                 .collect::<Vec<_>>();
             settings_from_connections(&rows)
         } else {
-            Settings::read(app, &record)
+            read_settings(app, &record)
         };
         match settings {
             Ok(settings) => {
-                store::write_private(
-                    &app.manager()?.root_for(&record),
-                    "onebot.json",
-                    &serde_json::to_vec(&settings).unwrap(),
-                )?;
+                save_settings(app, &record, &settings)?;
                 if let Some(previous) = entries.remove(&record.id) {
-                    previous.stop().await;
+                    for adapter in previous.into_values() {
+                        adapter.stop().await;
+                    }
                 }
-                let mut adapter = Adapter {
-                    settings,
-                    generation: None,
-                    running: None,
-                };
-                adapter
-                    .reconcile(app, &record, online_generation(app, &record).await)
-                    .await;
-                entries.insert(record.id, adapter);
+                let mut adapters = BTreeMap::new();
+                reconcile_connections(
+                    app,
+                    &record,
+                    &mut adapters,
+                    &settings,
+                    online_generation(app, &record).await,
+                    false,
+                )
+                .await?;
+                entries.insert(record.id, adapters);
             }
             Err(err) => tracing::warn!(
                 operation = "onebot-restore",
@@ -841,10 +891,10 @@ mod tests {
             Some("a".repeat(65536)),
         ] {
             let mut rows = [
-                json!({"kind":"http_api","enabled":true,"host":"127.0.0.1","port":3001}),
-                json!({"kind":"forward_ws","enabled":true,"host":"127.0.0.1","port":3002}),
-                json!({"kind":"reverse_ws","enabled":true,"url":"wss://example.test/onebot"}),
-                json!({"kind":"http_post","enabled":true,"url":"https://example.test/events","httpSecret":"http-secret"}),
+                json!({"id":"http","kind":"http_api","enabled":true,"host":"127.0.0.1","port":3001}),
+                json!({"id":"ws","kind":"forward_ws","enabled":true,"host":"127.0.0.1","port":3002}),
+                json!({"id":"reverse","kind":"reverse_ws","enabled":true,"url":"wss://example.test/onebot"}),
+                json!({"id":"post","kind":"http_post","enabled":true,"url":"https://example.test/events","httpSecret":"http-secret"}),
             ];
             if let Some(token) = &token {
                 for row in &mut rows {
@@ -853,16 +903,17 @@ mod tests {
             }
             let settings = settings_from_connections(&rows)
                 .unwrap_or_else(|_| panic!("valid OneBot connection configuration rejected"));
-            assert_eq!(settings.http_listen.unwrap().port(), 3001);
-            assert_eq!(settings.ws_listen.unwrap().port(), 3002);
+            assert_eq!(settings.len(), 4);
+            assert_eq!(settings["http"].http_listen.unwrap().port(), 3001);
+            assert_eq!(settings["ws"].ws_listen.unwrap().port(), 3002);
             let token = token.unwrap_or_default();
-            assert_eq!(settings.http_token, token);
-            assert_eq!(settings.ws_token, token);
-            assert_eq!(settings.reverse_url, "wss://example.test/onebot");
-            assert_eq!(settings.reverse_token, token);
-            assert_eq!(settings.post_url, "https://example.test/events");
-            assert_eq!(settings.post_token, token);
-            assert_eq!(settings.http_secret, "http-secret");
+            assert_eq!(settings["http"].http_token, token);
+            assert_eq!(settings["ws"].ws_token, token);
+            assert_eq!(settings["reverse"].reverse_url, "wss://example.test/onebot");
+            assert_eq!(settings["reverse"].reverse_token, token);
+            assert_eq!(settings["post"].post_url, "https://example.test/events");
+            assert_eq!(settings["post"].post_token, token);
+            assert_eq!(settings["post"].http_secret, "http-secret");
         }
     }
 }
@@ -929,5 +980,7 @@ async fn report(ep: Endpoint) {
 
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod multiple_tests;
 #[cfg(test)]
 mod transport_tests;

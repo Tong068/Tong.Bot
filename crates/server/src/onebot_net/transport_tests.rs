@@ -5,7 +5,7 @@ async fn fixture_online(app: &Arc<App>, record: &Record) {
     configure(
         app,
         record.clone(),
-        Settings::read(app, record).unwrap(),
+        read_settings(app, record).unwrap(),
         Some(1),
     )
     .await
@@ -665,15 +665,14 @@ async fn configuration_failure_restores_bound_listener_and_preserves_token() {
     let occupied_port = occupied.local_addr().unwrap().port();
     input["port"] = json!(occupied_port);
     input["revision"] = created["revision"].clone();
-    let mut unavailable = Settings::read(&app, &record).unwrap();
-    unavailable.http_listen = Some(occupied.local_addr().unwrap());
+    let mut unavailable = read_settings(&app, &record).unwrap();
+    unavailable.get_mut(id).unwrap().http_listen = Some(occupied.local_addr().unwrap());
     let error = configure(&app, record.clone(), unavailable, Some(1))
         .await
         .unwrap_err();
     assert_eq!(error.0, "ONEBOT_BIND_FAILED");
     assert_eq!(
-        Settings::read(&app, &record)
-            .unwrap()
+        read_settings(&app, &record).unwrap()[id]
             .http_listen
             .unwrap()
             .port(),
@@ -887,17 +886,52 @@ async fn other_accounts_connection_changes_preserve_existing_reverse_websocket()
         .await
         .unwrap();
     assert_eq!(created.status(), 200);
+    let created = created.json::<Value>().await.unwrap();
+    let connection_id = created["id"].as_str().unwrap();
+    // The reported AstrBot request is a second, initially disabled reverse WS
+    // for the same account. Saving and later enabling it must both succeed.
+    let mut astrbot = input.clone();
+    astrbot["name"] = json!("AstrBot");
+    astrbot["enabled"] = json!(false);
+    astrbot["url"] = json!("ws://127.0.0.1:6199/ws");
+    let response = request(reqwest::Method::POST, "/onebot/connections")
+        .json(&astrbot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut view = response.json::<Value>().await.unwrap();
+    assert_eq!(view["status"]["state"], "disabled");
+    let astrbot_id = view["id"].as_str().unwrap().to_owned();
+    for enabled in [true, false] {
+        astrbot["enabled"] = json!(enabled);
+        astrbot["revision"] = view["revision"].clone();
+        let response = request(
+            reqwest::Method::PUT,
+            &format!("/onebot/connections/{astrbot_id}"),
+        )
+        .json(&astrbot)
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        view = response.json().await.unwrap();
+        assert_eq!(
+            view["status"]["state"],
+            if enabled { "waiting_login" } else { "disabled" }
+        );
+    }
     let record = manager.record_by_id(first).await.unwrap();
-    let mut settings = Settings::read(&app, &record).unwrap();
+    let mut settings = read_settings(&app, &record).unwrap();
     // Omit lifecycle metadata, which waits for a real authenticated QQ session.
-    settings.event_types = ["notice".into()].into();
+    settings.get_mut(connection_id).unwrap().event_types = ["notice".into()].into();
     configure(&app, record, settings, Some(1)).await.unwrap();
     let (socket, _) = tokio::time::timeout(Duration::from_secs(3), reverse_listener.accept())
         .await
         .unwrap()
         .unwrap();
     let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-    let original_stop = app.adapters.entries.lock().await[&first]
+    let original_stop = app.adapters.entries.lock().await[&first][connection_id]
         .running
         .as_ref()
         .unwrap()

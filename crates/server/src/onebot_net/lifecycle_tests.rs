@@ -172,11 +172,15 @@ async fn watcher_closes_stale_connections_using_current_owner_state() {
     configure(
         &app,
         record.clone(),
-        Settings {
-            reverse_url: format!("ws://{}", listener.local_addr().unwrap()),
-            event_types: ["notice".into()].into(),
-            ..Settings::default()
-        },
+        [(
+            "reverse".into(),
+            Settings {
+                reverse_url: format!("ws://{}", listener.local_addr().unwrap()),
+                event_types: ["notice".into()].into(),
+                ..Settings::default()
+            },
+        )]
+        .into(),
         Some(1),
     )
     .await
@@ -193,7 +197,7 @@ async fn watcher_closes_stale_connections_using_current_owner_state() {
         .unwrap();
     assert!(closed.is_none_or(|result| result.is_err() || result.unwrap().is_close()));
     assert!(
-        app.adapters.entries.lock().await[&record.id]
+        app.adapters.entries.lock().await[&record.id]["reverse"]
             .running
             .is_none()
     );
@@ -212,8 +216,8 @@ async fn offline_configuration_and_restore_do_not_bind_or_dial() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Saving offline must succeed even when the eventual port is occupied.
     let rows = vec![
-        json!({"kind":"http_api","enabled":true,"host":"127.0.0.1","port":listener.local_addr().unwrap().port()}),
-        json!({"kind":"reverse_ws","enabled":true,"url":format!("ws://{}",listener.local_addr().unwrap())}),
+        json!({"id":"http","kind":"http_api","enabled":true,"host":"127.0.0.1","port":listener.local_addr().unwrap().port()}),
+        json!({"id":"reverse","kind":"reverse_ws","enabled":true,"url":format!("ws://{}",listener.local_addr().unwrap())}),
     ];
     apply_tong_connections(&app, record.clone(), &rows)
         .await
@@ -234,8 +238,8 @@ async fn offline_configuration_and_restore_do_not_bind_or_dial() {
     no_connection(&listener).await;
     assert!(
         app.adapters.entries.lock().await[&record.id]
-            .running
-            .is_none()
+            .values()
+            .all(|adapter| adapter.running.is_none())
     );
     let mut disabled = rows[1].clone();
     disabled["enabled"] = false.into();
@@ -246,12 +250,7 @@ async fn offline_configuration_and_restore_do_not_bind_or_dial() {
         connection_status(&app, &record, &disabled).await["state"],
         "disabled"
     );
-    assert!(
-        Settings::read(&app, &record)
-            .unwrap()
-            .reverse_url
-            .is_empty()
-    );
+    assert!(read_settings(&app, &record).unwrap().is_empty());
     app.adapters.remove(record.id).await;
     app.manager().unwrap().delete(record.id).await.unwrap();
     no_connection(&listener).await;

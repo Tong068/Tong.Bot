@@ -1114,10 +1114,9 @@ fn validate_connection_set(rows: &[StoredConnection]) -> ApiResult<()> {
             )?;
         }
         if rows[..index].iter().any(|previous| {
-            previous.instance_id == row.instance_id
-                && (previous.name.eq_ignore_ascii_case(&row.name) || previous.kind == row.kind)
+            previous.instance_id == row.instance_id && previous.name.eq_ignore_ascii_case(&row.name)
         }) {
-            return Err(ApiError("ONEBOT_KIND_CONFLICT", 409));
+            return Err(ApiError("ONEBOT_NAME_CONFLICT", 409));
         }
         if row.enabled
             && listener
@@ -1219,7 +1218,7 @@ async fn apply_connection_changes(
                 .filter(|row| row.instance_id == *id)
                 .map(adapter_value)
                 .collect::<Vec<_>>();
-            // Applying settings replaces this instance's running transports.
+            // The adapter manager replaces only changed connections in this account.
             // Never touch accounts whose connection configuration is unchanged.
             attempted.push(id.clone());
             onebot_net::apply_tong_connections(app, record, &rows).await?;
@@ -1377,6 +1376,47 @@ use event_stream::{events, logs, stream_status};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_names_and_ports_are_unique_but_transport_kinds_are_not() {
+        let make = |name: &str, kind: &str, port: u16, enabled: bool| -> StoredConnection {
+            serde_json::from_value(json!({
+                "id":Uuid::new_v4().to_string(),"instanceId":"same-account",
+                "name":name,"kind":kind,"enabled":enabled,"host":"127.0.0.1",
+                "port":port,"url":if kind=="reverse_ws" {"ws://localhost/ws"} else {"http://localhost/events"},
+                "accessToken":"","httpSecret":"","heartbeatSeconds":15,
+                "reconnectSeconds":3,"requestTimeoutSeconds":15,"reportSelfMessage":true,"revision":1
+            })).unwrap()
+        };
+        for kind in ["http_api", "forward_ws", "reverse_ws", "http_post"] {
+            for enabled in [false, true] {
+                assert!(
+                    validate_connection_set(&[
+                        make("Yunzai", kind, 3001, true),
+                        make("AstrBot", kind, 3002, enabled)
+                    ])
+                    .is_ok()
+                );
+            }
+        }
+        assert_eq!(
+            validate_connection_set(&[
+                make("Yunzai", "reverse_ws", 3001, true),
+                make("yunzai", "http_post", 3002, false)
+            ])
+            .unwrap_err()
+            .0,
+            "ONEBOT_NAME_CONFLICT"
+        );
+        assert_eq!(
+            validate_connection_set(&[
+                make("Yunzai", "http_api", 3001, true),
+                make("AstrBot", "forward_ws", 3001, true)
+            ])
+            .unwrap_err()
+            .0,
+            "ONEBOT_PORT_CONFLICT"
+        );
+    }
     #[tokio::test]
     async fn qr_waiting_images_online_and_failures_have_distinct_responses() {
         let mut status = tong_runtime::account::Status::default();
