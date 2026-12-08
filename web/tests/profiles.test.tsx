@@ -26,10 +26,11 @@ describe('QQ protocol profiles', () => {
   });
   it('displays the persisted profile and locks it when editing an existing instance', async () => {
     const user = userEvent.setup();
-    const instance: InstanceStatus = { id: 'mac', displayName: 'Saved Mac', profile: PROFILES[1].value, device: { name: 'Synthetic', model: 'Synthetic', guidHex: '', androidId: '', qimei: '', signDeviceId: '', bound: true }, uin: 12345678, nickname: '', state: 'stopped', connected: false, online: false, tokenReady: false, signHealthy: true, error: null, hasTickets: true };
+    const instance: InstanceStatus = { id: 'mac', displayName: 'Saved Mac', profile: PROFILES[1].value, device: { name: 'Synthetic', model: 'Synthetic', guidHex: '0123456789abcdef0123456789abcdef', androidId: '', qimei: '', signDeviceId: '', bound: true }, uin: 12345678, nickname: '', state: 'stopped', connected: false, online: false, tokenReady: false, signHealthy: true, error: null, hasTickets: true };
     render(<Accounts instances={[instance]} nodes={[]} sign={sign} loading={false} refresh={vi.fn()} />);
     expect(screen.getByText('Mac QQ')).toBeInTheDocument(); expect(screen.getByText('认证未就绪 · 有票据')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '配置' }));
     expect(screen.getByLabelText('协议版本')).toBeDisabled(); expect(screen.getByLabelText('协议版本')).toHaveValue(PROFILES[1].value);
+    expect(within(screen.getByRole('dialog')).getByText(instance.device.guidHex)).toBeVisible();
   });
 });

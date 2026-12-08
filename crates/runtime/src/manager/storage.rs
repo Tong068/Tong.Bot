@@ -63,7 +63,7 @@ fn read(root: &Path, record: &Record) -> Result<View> {
     }
     let fingerprint = hex::encode(Sha256::digest(device.device_id.as_bytes()));
     Ok(View {
-        device: json!({"name":device.device_name,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version}),
+        device: json!({"name":device.device_name,"guidHex":device.device_id,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version}),
         session_uin,
         code: None,
     })

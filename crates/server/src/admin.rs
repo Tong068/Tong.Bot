@@ -598,7 +598,7 @@ fn instance_rows(value: &Value) -> Vec<Value> {
         });
         json!({
             "id":row["id"],"displayName":row["label"],"profile":row["profile"],
-            "device":{"name":device["name"].as_str().unwrap_or("Unknown"),"model":device["name"].as_str().unwrap_or("Unknown"),"guidHex":"","androidId":"","qimei":"","signDeviceId":device["fingerprint"],"bound":row["hasSession"]},
+            "device":{"name":device["name"].as_str().unwrap_or("Unknown"),"model":device["name"].as_str().unwrap_or("Unknown"),"guidHex":device["guidHex"].as_str().unwrap_or(""),"androidId":"","qimei":"","signDeviceId":device["fingerprint"],"bound":row["hasSession"]},
         "uin":row["uin"].as_str().and_then(|value|value.parse::<i64>().ok()).unwrap_or(0),"nickname":row["nickname"].as_str().unwrap_or(""),
             "state":status["state"].as_str().unwrap_or("stopped"),"connected":status["running"] == true,
             "online":status["online"] == true,"tokenReady":status["tokenReady"] == true,

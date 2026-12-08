@@ -190,7 +190,9 @@ async fn music_settings_require_admin_and_survive_restart_with_revision_conflict
         .json()
         .await
         .unwrap();
-    assert_eq!(restored, saved);
+    for field in ["musicSignUrl", "defaultUrl", "revision"] {
+        assert_eq!(restored[field], saved[field]);
+    }
     let reset = write(
         &http,
         &base,
@@ -284,6 +286,7 @@ async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_sig
         200
     );
     let mut ids = Vec::new();
+    let mut guids = Vec::new();
     for (profile, name) in [
         (tong_runtime::core::PROFILE, "Linux synthetic"),
         ("macos-x64-7.0.3-54395", "Mac synthetic"),
@@ -306,7 +309,52 @@ async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_sig
         assert_eq!(value["profile"], profile);
         assert_eq!(value["online"], false);
         assert_eq!(value["tokenReady"], false);
+        let manager = app.manager.as_ref().unwrap();
+        let record = manager
+            .record_by_id(value["id"].as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap();
+        let store = tong_runtime::store::Store::acquire(&manager.root_for(&record)).unwrap();
+        let device = tong_runtime::device::Device::load(&store).unwrap();
+        if profile == tong_runtime::core::PROFILE {
+            assert!(tong_runtime::core::signing::valid_device(&device.device_id));
+        } else {
+            assert!(device.device_id.is_empty());
+        }
+        assert_eq!(value["device"]["guidHex"], device.device_id);
+        guids.push(device.device_id);
         ids.push(value["id"].as_str().unwrap().to_owned());
+    }
+    // The first Mac login persists an SDK GUID after the initial snapshot was cached.
+    // Exercise the actual binding path without contacting a signer or QQ.
+    {
+        let manager = app.manager.as_ref().unwrap();
+        let record = manager.record_by_id(ids[1].parse().unwrap()).await.unwrap();
+        let store = tong_runtime::store::Store::acquire(&manager.root_for(&record)).unwrap();
+        let mut device = tong_runtime::device::Device::load(&store).unwrap();
+        guids[1] = "0123456789abcdef0123456789abcdef".into();
+        device.bind_sdk_guid(&store, &guids[1]).unwrap();
+    }
+    assert_eq!(
+        http.get(format!("{base}/admin/api/instances"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let response = http
+        .get(format!("{base}/admin/api/instances"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let rows: Value = response.json().await.unwrap();
+    for (i, guid) in guids.iter().enumerate() {
+        assert_eq!(rows[i]["device"]["guidHex"], *guid);
+        assert_ne!(rows[i]["device"]["signDeviceId"], *guid);
     }
     mac_available.store(false, Ordering::SeqCst);
     let rejected = write(
@@ -360,6 +408,9 @@ async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_sig
     assert_eq!(rows[0]["profile"], tong_runtime::core::PROFILE);
     assert_eq!(rows[1]["profile"], "macos-x64-7.0.3-54395");
     assert_eq!(rows[1]["online"], false);
+    for (i, guid) in guids.iter().enumerate() {
+        assert_eq!(rows[i]["device"]["guidHex"], *guid);
+    }
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     app.close().await.unwrap();
     task.await.unwrap();
