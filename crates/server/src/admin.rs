@@ -959,7 +959,7 @@ fn qr_response(image: Option<Vec<u8>>, status: tong_runtime::account::Status) ->
     )
         .into_response()
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredConnection {
     id: String,
@@ -1200,8 +1200,16 @@ async fn apply_connection_changes(
         .iter()
         .chain(next)
         .map(|row| row.instance_id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|id| {
+            !old.iter()
+                .filter(|row| &row.instance_id == id)
+                .eq(next.iter().filter(|row| &row.instance_id == id))
+        })
+        .collect::<Vec<_>>();
     save_connections(app, next)?;
+    let mut attempted = Vec::new();
     let apply = async {
         for id in &affected {
             let uuid = Uuid::parse_str(id).map_err(|_| ApiError("INSTANCE_NOT_FOUND", 404))?;
@@ -1211,6 +1219,9 @@ async fn apply_connection_changes(
                 .filter(|row| row.instance_id == *id)
                 .map(adapter_value)
                 .collect::<Vec<_>>();
+            // Applying settings replaces this instance's running transports.
+            // Never touch accounts whose connection configuration is unchanged.
+            attempted.push(id.clone());
             onebot_net::apply_tong_connections(app, record, &rows).await?;
         }
         Ok::<(), ApiError>(())
@@ -1218,7 +1229,9 @@ async fn apply_connection_changes(
     .await;
     if let Err(error) = apply {
         save_connections(app, old)?;
-        for id in affected {
+        // Include the failed instance, which may have partially applied settings,
+        // but leave accounts we never attempted to configure running as they are.
+        for id in attempted {
             if let Ok(uuid) = Uuid::parse_str(&id) {
                 if let Ok(record) = manager.record_by_id(uuid).await {
                     let rows = old
