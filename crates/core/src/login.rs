@@ -370,7 +370,7 @@ pub fn oicq_profile(
     check(command == 0x812 || command == 0x810, "OICQ_COMMAND")?;
     let cipher = tea_encrypt(body, &keys.shared)?;
     let (inner_seq, profile_header) = match profile {
-        Profile::Linux => (
+        Profile::Linux | Profile::Linux55173 => (
             seq,
             [
                 vec![3, 135, 0],
@@ -451,7 +451,7 @@ pub fn decode_oicq_profile(
     let flag = r.u8()?;
     let encryption = r.u8()?;
     let state = r.u8()?;
-    if profile == Profile::Linux {
+    if profile.is_linux() {
         check(
             flag == 0 && encryption == 0 && state == 0,
             "OICQ_RESPONSE_BRANCH",

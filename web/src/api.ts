@@ -122,6 +122,7 @@ export const api = {
   import: (previewId: string) => post<InstanceStatus>('/migration/import', { previewId }),
 };
 const statusErrors: Record<string, string> = {
+  context_profile_mismatch: '签名请求与上下文版本不一致，已停止发送。切换协议版本请创建新实例和签名上下文。',
   admin_initialization_invalid: '账号只能包含字母、数字、下划线、点和短横线；密码至少 12 个字符，最多 256 字节。',
   admin_already_initialized: '管理员已创建，请返回登录。',
   admin_login_failed: '账号或密码不正确。',

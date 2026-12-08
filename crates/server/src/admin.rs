@@ -1023,7 +1023,7 @@ fn adapter_value(row: &StoredConnection) -> Value {
 }
 async fn connection_view(app: &Arc<App>, row: &StoredConnection) -> Value {
     let status = match Uuid::parse_str(&row.instance_id) {
-        Ok(id) => match app.manager().and_then(|manager| Ok(manager.clone())) {
+        Ok(id) => match app.manager().cloned() {
             Ok(manager) => match manager.record_by_id(id).await {
                 Ok(record) => {
                     onebot_net::connection_status(app, &record, &connection_value(row)).await
@@ -1231,15 +1231,15 @@ async fn apply_connection_changes(
         // Include the failed instance, which may have partially applied settings,
         // but leave accounts we never attempted to configure running as they are.
         for id in attempted {
-            if let Ok(uuid) = Uuid::parse_str(&id) {
-                if let Ok(record) = manager.record_by_id(uuid).await {
-                    let rows = old
-                        .iter()
-                        .filter(|row| row.instance_id == id)
-                        .map(adapter_value)
-                        .collect::<Vec<_>>();
-                    let _ = onebot_net::apply_tong_connections(app, record, &rows).await;
-                }
+            if let Ok(uuid) = Uuid::parse_str(&id)
+                && let Ok(record) = manager.record_by_id(uuid).await
+            {
+                let rows = old
+                    .iter()
+                    .filter(|row| row.instance_id == id)
+                    .map(adapter_value)
+                    .collect::<Vec<_>>();
+                let _ = onebot_net::apply_tong_connections(app, record, &rows).await;
             }
         }
         return Err(error);

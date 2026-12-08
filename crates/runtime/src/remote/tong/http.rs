@@ -56,7 +56,11 @@ impl LogicalRequest {
                                 }
                                 // Admission/rate errors on a reconciliation attempt do not settle the
                                 // earlier execution. Only an immutable successful receipt can advance it.
-                                if uncertain && result.is_err() {
+                                if uncertain
+                                    && result
+                                        .as_ref()
+                                        .is_err_and(|e| e.code != "CONTEXT_PROFILE_MISMATCH")
+                                {
                                     continue;
                                 }
                                 return result;
@@ -104,6 +108,9 @@ impl LogicalRequest {
             )
             .await;
             if result.is_ok()
+                || result
+                    .as_ref()
+                    .is_err_and(|e| e.code == "CONTEXT_PROFILE_MISMATCH")
                 || (self.is_close()
                     && result
                         .as_ref()
@@ -202,6 +209,7 @@ pub(in crate::remote) async fn send(
             "SIGNING_HTTP_OUTCOME_UNKNOWN"
         }
         "IDEMPOTENCY_CONFLICT" => "SIGNING_IDEMPOTENCY_CONFLICT",
+        "CONTEXT_PROFILE_MISMATCH" => "CONTEXT_PROFILE_MISMATCH",
         "GENERATION_MISMATCH" | "GENERATION_OR_CONNECTION_MISMATCH" => {
             "SIGNING_GENERATION_MISMATCH"
         }
@@ -246,6 +254,7 @@ pub(in crate::remote) async fn send(
         known @ ("HTTP_OUTCOME_UNKNOWN_RECONCILE_SAME_KEY"
         | "OWNER_TASK_FAILED"
         | "IDEMPOTENCY_CONFLICT"
+        | "CONTEXT_PROFILE_MISMATCH"
         | "GENERATION_MISMATCH"
         | "GENERATION_OR_CONNECTION_MISMATCH"
         | "CONNECTION_MISMATCH"

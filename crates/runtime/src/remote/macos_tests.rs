@@ -46,6 +46,7 @@ async fn send(
     let body = p.map_or(&b"local-login"[..], |p| p.body.as_slice());
     let reserve = core::sso::reserve(GUID, 1, None, true).unwrap();
     let request = core::sso::Request {
+        profile: Profile::Mac,
         command,
         sequence: seq,
         body,

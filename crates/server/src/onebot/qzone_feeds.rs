@@ -108,6 +108,238 @@ fn validate_state(v: &Value) -> Result<Value, Value> {
     Ok(v.clone())
 }
 
+pub(super) async fn execute(app: &App, r: &Record, p: &Value) -> Result<Value, Value> {
+    let count = number(p, "count", Some(10))?;
+    let page = number(p, "page_num", Some(1))?;
+    if !(1..=50).contains(&count) || !(1..=i32::MAX as i64).contains(&page) {
+        return Err(bad());
+    }
+    let mut state = initial();
+    let mut first = 1;
+    let mut target = page;
+    if p.get("cursor").is_some() {
+        let cursor = web::param(p, "cursor")?;
+        if cursor.len() > 65536 {
+            return Err(bad());
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
+        if URL_SAFE_NO_PAD.encode(&bytes) != cursor {
+            return Err(bad());
+        }
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        if v["version"] != 2
+            || v["uin"] != r.uin
+            || v["owner"] != r.id.to_string()
+            || v["count"] != count
+        {
+            return Err(bad());
+        }
+        first = v["page"]
+            .as_i64()
+            .filter(|v| (1..=i32::MAX as i64).contains(v))
+            .ok_or_else(bad)?;
+        if page != 1 && page < first {
+            return Err(bad());
+        }
+        state = validate_state(&v["state"])?;
+        target = if page == 1 { first } else { page };
+    }
+    let s = web::session(app, r, "qzone.qq.com").await?;
+    let token = s.token(false).map_err(from_error)?.to_string();
+    scan(
+        first,
+        target,
+        state,
+        count,
+        &r.uin,
+        &r.id.to_string(),
+        |state| {
+            let s = &s;
+            let token = &token;
+            async move {
+                let mut query = vec![
+                    ("uin", r.uin.clone()),
+                    ("scope", "0".into()),
+                    ("view", "1".into()),
+                    ("gid", "".into()),
+                    ("flag", "1".into()),
+                    ("filter", "all".into()),
+                    ("applist", "all".into()),
+                    ("refresh", "0".into()),
+                    ("firstGetGroup", "0".into()),
+                    ("mixnocache", "0".into()),
+                    ("scene", "0".into()),
+                    ("sidomain", "qzonestyle.gtimg.cn".into()),
+                    ("count", count.to_string()),
+                    (
+                        "getAisort",
+                        state["aisortNextTime"].as_str().unwrap().into(),
+                    ),
+                    ("g_tk", token.clone()),
+                    ("callback", "_preloadCallback".into()),
+                    ("format", "jsonp".into()),
+                    ("useutf8", "1".into()),
+                    ("outputhtmlfeed", "1".into()),
+                    (
+                        "usertime",
+                        (core::clock_micros().map_err(from_error)? / 1000).to_string(),
+                    ),
+                ];
+                for k in NUMERIC.into_iter().chain(STRINGS) {
+                    if k != "aisortNextTime" {
+                        query.push((k, state[k].as_str().unwrap().into()));
+                    }
+                }
+                web::fetch(
+                    s,
+                    &qzone::cgi("ic2.qzone.qq.com", "feeds/feeds3_html_more"),
+                    &query,
+                    false,
+                )
+                .await
+            }
+        },
+    )
+    .await
+}
+async fn scan<F, Fut>(
+    first: i64,
+    target: i64,
+    mut state: Value,
+    count: i64,
+    uin: &str,
+    owner: &str,
+    mut fetch: F,
+) -> Result<Value, Value>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Value>>,
+{
+    let mut seen = std::collections::HashSet::from([position(&state)]);
+    let budget_end = target.min(first + 11);
+    let initial_cursor = URL_SAFE_NO_PAD.encode(
+        json!({"version":2,"uin":uin,"owner":owner,"count":count,"page":first,"state":state})
+            .to_string(),
+    );
+    let mut checkpoint = json!({"data":{"feeds":[],"partial":true,"next_cursor":initial_cursor,"target_page":target},"next_cursor":initial_cursor,"read_stage":"feed_pagination"});
+    let mut completed_pages = Vec::new();
+    progress::checkpoint(checkpoint.clone());
+    let result=async {
+    for page in first..=budget_end {
+        let offset=state["_offset"].as_u64().unwrap_or(0) as usize;
+        let original_state=remote_state(&state);
+        let v=fetch(original_state.clone()).await?;
+        web::success(&v)?;
+        let main = v["data"].get("main");
+        if let Some(main) = main {
+            web::object(main)?;
+            if main.get("error").is_some_and(|v| v != "") {
+                return Err(web::error(Error {
+                    code: "WEB_BUSINESS_REJECTED",
+                }));
+            }
+        }
+        let end = main
+            .map(|m| &m["hasMoreFeeds"])
+            .unwrap_or(&v["data"]["hasmore"]);
+        let more = if end == true || end == 1 || end == "1" {
+            true
+        } else if end == false || end == 0 || end == "0" {
+            false
+        } else {
+            return Err(web::error(Error {
+                code: "QZONE_PAGE_FORMAT",
+            }));
+        };
+        let mut feeds = Vec::new();
+        for row in web::list(&v["data"]["data"], false)?
+            .iter()
+            .filter(|v| !v.is_null())
+        {
+            web::object(row)?;
+            feeds.push(json!({"uin":web::uint(row.get("uin").unwrap_or(&json!(0)))?,"nickname":web::string(row.get("nickname").unwrap_or(&json!("")))?,"time":web::uint(row.get("abstime").unwrap_or(&json!(0)))?,"appid":web::uint(row.get("appid").unwrap_or(&json!(0)))?,"key":web::string(row.get("key").or_else(||row.get("feedskey")).unwrap_or(&json!("")))?,"html":web::string(row.get("html").unwrap_or(&json!("")))?,"tid":null,"content":null,"content_complete":null,"images":null,"like_count":web::uint(&row["likecnt"]).ok(),"comment_count":web::uint(&row["commentcnt"]).ok()}));
+        }
+        if feeds.len()>1000 {return Err(failed(100,"QZONE_FEED_COUNT_LIMIT"));}
+        // Some CGI versions ignore count and return a full server page. Keep
+        // the unread suffix via a page fingerprint and offset, never drop it.
+        use sha2::{Digest,Sha256};
+        let keys: Vec<_> = feeds.iter().map(|f| {
+            let identity = if f["key"].as_str().is_some_and(|s| !s.is_empty()) {
+                json!([f["uin"], f["appid"], f["key"]])
+            } else { f.clone() };
+            hex::encode(&Sha256::digest(identity.to_string().as_bytes())[..16])
+        }).collect();
+        let unique: std::collections::HashSet<_> = keys.iter().collect();
+        if unique.len() != keys.len() { return Err(failed(100,"QZONE_FEED_DUPLICATE")); }
+        let previous = state["_previous_keys"].as_array().cloned().unwrap_or_default();
+        let full_hash=hex::encode(Sha256::digest(serde_json::to_vec(&feeds).unwrap()));
+        feeds=feeds.into_iter().zip(&keys).filter(|(_, key)| !previous.iter().any(|v| v.as_str()==Some(key.as_str()))).map(|(f,_)| f).collect();
+        if feeds.is_empty() && !keys.is_empty() && more {
+            let next = advance(main.ok_or_else(|| failed(100,"QZONE_CURSOR_MISSING"))?, &original_state)?;
+            return Err(failed(100, if position(&next)==position(&original_state) {"QZONE_CURSOR_STALLED"} else {"QZONE_FEED_PAGE_REPEATED"}));
+        }
+        let hash=full_hash;
+        if offset>feeds.len() || (offset>0 && state["_page_hash"]!=hash) {
+            return Err(failed(100,"QZONE_FEED_PAGE_CHANGED"));
+        }
+        let unread=offset.saturating_add(count as usize)<feeds.len();
+        let more=more || unread;
+        let next = if more {
+            state = if unread {
+                let mut next=original_state;
+                next["_offset"]=(offset+count as usize).into();
+                next["_page_hash"]=hash.into();
+                if !previous.is_empty() { next["_previous_keys"]=json!(previous); }
+                next
+            } else {let mut next = advance(
+                main.ok_or_else(|| {
+                    web::error(Error {
+                        code: "QZONE_CURSOR_MISSING",
+                    })
+                })?,
+                &original_state,
+            )?; if position(&next)==position(&original_state) { return Err(failed(100,"QZONE_CURSOR_STALLED")); }
+        if !keys.is_empty() { next["_previous_keys"]=json!(keys); } else if !previous.is_empty() { next["_previous_keys"]=json!(previous); } next};
+            if !seen.insert(position(&state)) {
+                return Err(web::error(Error {
+                    code: "QZONE_CURSOR_STALLED",
+                }));
+            }
+            let cursor = URL_SAFE_NO_PAD
+                .encode(json!({"version":2,"uin":uin,"owner":owner,"count":count,"page":page+1,"state":state}).to_string());
+            if cursor.len() > 65536 {
+                return Err(web::error(Error {
+                    code: "QZONE_CURSOR_LIMIT",
+                }));
+            }
+            json!(cursor)
+        } else {
+            Value::Null
+        };
+        for feed in &mut feeds {
+            feed_content::extract(feed)?;
+        }
+        let feeds:Vec<_>=feeds.into_iter().skip(offset).take(count as usize).collect();
+        completed_pages.push(json!({"page_num":page,"feeds":feeds}));
+        checkpoint=json!({"data":{"feeds":feeds,"completed_pages":completed_pages,"has_more":more,"next_cursor":next,"page_num":page,"target_page":target,"partial":true},"next_cursor":next,"read_stage":"feed_pagination"});
+        progress::checkpoint(checkpoint.clone());
+        if page == target {
+            return Ok(json!({"feeds":feeds,"has_more":more,"next_cursor":next}));
+        }
+        if !more {
+            return Ok(json!({"feeds":[],"has_more":false,"next_cursor":null}));
+        }
+        if page == budget_end {
+            let mut error = failed(100, "QZONE_FEED_CONTINUE");
+            error=progress::preserve(error,&checkpoint);
+            return Err(error);
+        }
+    }
+    Err(failed(100, "QZONE_FEED_PAGE_LIMIT"))
+    }.await;
+    result.map_err(|error| progress::preserve(error, &checkpoint))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,9 +420,7 @@ mod tests {
         );
         for stall in [false, true] {
             let error = scan(1, 2, initial(), 1, "42", "owner", |state| async move {
-                if state["pagenum"] == "1" {
-                    Ok(page(2, true))
-                } else if stall {
+                if state["pagenum"] == "1" || stall {
                     Ok(page(2, true))
                 } else {
                     let mut v = page(3, true);
@@ -325,234 +555,4 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
-}
-pub(super) async fn execute(app: &App, r: &Record, p: &Value) -> Result<Value, Value> {
-    let count = number(p, "count", Some(10))?;
-    let page = number(p, "page_num", Some(1))?;
-    if !(1..=50).contains(&count) || !(1..=i32::MAX as i64).contains(&page) {
-        return Err(bad());
-    }
-    let mut state = initial();
-    let mut first = 1;
-    let mut target = page;
-    if p.get("cursor").is_some() {
-        let cursor = web::param(p, "cursor")?;
-        if cursor.len() > 65536 {
-            return Err(bad());
-        }
-        let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad())?;
-        if URL_SAFE_NO_PAD.encode(&bytes) != cursor {
-            return Err(bad());
-        }
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-        if v["version"] != 2
-            || v["uin"] != r.uin
-            || v["owner"] != r.id.to_string()
-            || v["count"] != count
-        {
-            return Err(bad());
-        }
-        first = v["page"]
-            .as_i64()
-            .filter(|v| (1..=i32::MAX as i64).contains(v))
-            .ok_or_else(bad)?;
-        if page != 1 && page < first {
-            return Err(bad());
-        }
-        state = validate_state(&v["state"])?;
-        target = if page == 1 { first } else { page };
-    }
-    let s = web::session(app, r, "qzone.qq.com").await?;
-    let token = s.token(false).map_err(from_error)?.to_string();
-    scan(
-        first,
-        target,
-        state,
-        count,
-        &r.uin,
-        &r.id.to_string(),
-        |state| {
-            let s = &s;
-            let token = &token;
-            async move {
-                let mut query = vec![
-                    ("uin", r.uin.clone()),
-                    ("scope", "0".into()),
-                    ("view", "1".into()),
-                    ("gid", "".into()),
-                    ("flag", "1".into()),
-                    ("filter", "all".into()),
-                    ("applist", "all".into()),
-                    ("refresh", "0".into()),
-                    ("firstGetGroup", "0".into()),
-                    ("mixnocache", "0".into()),
-                    ("scene", "0".into()),
-                    ("sidomain", "qzonestyle.gtimg.cn".into()),
-                    ("count", count.to_string()),
-                    (
-                        "getAisort",
-                        state["aisortNextTime"].as_str().unwrap().into(),
-                    ),
-                    ("g_tk", token.clone()),
-                    ("callback", "_preloadCallback".into()),
-                    ("format", "jsonp".into()),
-                    ("useutf8", "1".into()),
-                    ("outputhtmlfeed", "1".into()),
-                    (
-                        "usertime",
-                        (core::clock_micros().map_err(from_error)? / 1000).to_string(),
-                    ),
-                ];
-                for k in NUMERIC.into_iter().chain(STRINGS) {
-                    if k != "aisortNextTime" {
-                        query.push((k, state[k].as_str().unwrap().into()));
-                    }
-                }
-                web::fetch(
-                    &s,
-                    &qzone::cgi("ic2.qzone.qq.com", "feeds/feeds3_html_more"),
-                    &query,
-                    false,
-                )
-                .await
-            }
-        },
-    )
-    .await
-}
-async fn scan<F, Fut>(
-    first: i64,
-    target: i64,
-    mut state: Value,
-    count: i64,
-    uin: &str,
-    owner: &str,
-    mut fetch: F,
-) -> Result<Value, Value>
-where
-    F: FnMut(Value) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, Value>>,
-{
-    let mut seen = std::collections::HashSet::from([position(&state)]);
-    let budget_end = target.min(first + 11);
-    let initial_cursor = URL_SAFE_NO_PAD.encode(
-        json!({"version":2,"uin":uin,"owner":owner,"count":count,"page":first,"state":state})
-            .to_string(),
-    );
-    let mut checkpoint = json!({"data":{"feeds":[],"partial":true,"next_cursor":initial_cursor,"target_page":target},"next_cursor":initial_cursor,"read_stage":"feed_pagination"});
-    let mut completed_pages = Vec::new();
-    progress::checkpoint(checkpoint.clone());
-    let result=async {
-    for page in first..=budget_end {
-        let offset=state["_offset"].as_u64().unwrap_or(0) as usize;
-        let original_state=remote_state(&state);
-        let v=fetch(original_state.clone()).await?;
-        web::success(&v)?;
-        let main = v["data"].get("main");
-        if let Some(main) = main {
-            web::object(main)?;
-            if main.get("error").is_some_and(|v| v != "") {
-                return Err(web::error(Error {
-                    code: "WEB_BUSINESS_REJECTED",
-                }));
-            }
-        }
-        let end = main
-            .map(|m| &m["hasMoreFeeds"])
-            .unwrap_or(&v["data"]["hasmore"]);
-        let more = if end == true || end == 1 || end == "1" {
-            true
-        } else if end == false || end == 0 || end == "0" {
-            false
-        } else {
-            return Err(web::error(Error {
-                code: "QZONE_PAGE_FORMAT",
-            }));
-        };
-        let mut feeds = Vec::new();
-        for row in web::list(&v["data"]["data"], false)?
-            .iter()
-            .filter(|v| !v.is_null())
-        {
-            web::object(row)?;
-            feeds.push(json!({"uin":web::uint(row.get("uin").unwrap_or(&json!(0)))?,"nickname":web::string(row.get("nickname").unwrap_or(&json!("")))?,"time":web::uint(row.get("abstime").unwrap_or(&json!(0)))?,"appid":web::uint(row.get("appid").unwrap_or(&json!(0)))?,"key":web::string(row.get("key").or_else(||row.get("feedskey")).unwrap_or(&json!("")))?,"html":web::string(row.get("html").unwrap_or(&json!("")))?,"tid":null,"content":null,"content_complete":null,"images":null,"like_count":web::uint(&row["likecnt"]).ok(),"comment_count":web::uint(&row["commentcnt"]).ok()}));
-        }
-        if feeds.len()>1000 {return Err(failed(100,"QZONE_FEED_COUNT_LIMIT"));}
-        // Some CGI versions ignore count and return a full server page. Keep
-        // the unread suffix via a page fingerprint and offset, never drop it.
-        use sha2::{Digest,Sha256};
-        let keys: Vec<_> = feeds.iter().map(|f| {
-            let identity = if f["key"].as_str().is_some_and(|s| !s.is_empty()) {
-                json!([f["uin"], f["appid"], f["key"]])
-            } else { f.clone() };
-            hex::encode(&Sha256::digest(identity.to_string().as_bytes())[..16])
-        }).collect();
-        let unique: std::collections::HashSet<_> = keys.iter().collect();
-        if unique.len() != keys.len() { return Err(failed(100,"QZONE_FEED_DUPLICATE")); }
-        let previous = state["_previous_keys"].as_array().cloned().unwrap_or_default();
-        let full_hash=hex::encode(Sha256::digest(serde_json::to_vec(&feeds).unwrap()));
-        feeds=feeds.into_iter().zip(&keys).filter(|(_, key)| !previous.iter().any(|v| v.as_str()==Some(key.as_str()))).map(|(f,_)| f).collect();
-        if feeds.is_empty() && !keys.is_empty() && more {
-            let next = advance(main.ok_or_else(|| failed(100,"QZONE_CURSOR_MISSING"))?, &original_state)?;
-            return Err(failed(100, if position(&next)==position(&original_state) {"QZONE_CURSOR_STALLED"} else {"QZONE_FEED_PAGE_REPEATED"}));
-        }
-        let hash=full_hash;
-        if offset>feeds.len() || (offset>0 && state["_page_hash"]!=hash) {
-            return Err(failed(100,"QZONE_FEED_PAGE_CHANGED"));
-        }
-        let unread=offset.saturating_add(count as usize)<feeds.len();
-        let more=more || unread;
-        let next = if more {
-            state = if unread {
-                let mut next=original_state;
-                next["_offset"]=(offset+count as usize).into();
-                next["_page_hash"]=hash.into();
-                if !previous.is_empty() { next["_previous_keys"]=json!(previous); }
-                next
-            } else {let mut next = advance(
-                main.ok_or_else(|| {
-                    web::error(Error {
-                        code: "QZONE_CURSOR_MISSING",
-                    })
-                })?,
-                &original_state,
-            )?; if position(&next)==position(&original_state) { return Err(failed(100,"QZONE_CURSOR_STALLED")); } if !keys.is_empty() { next["_previous_keys"]=json!(keys); } else if !previous.is_empty() { next["_previous_keys"]=json!(previous); } next};
-            if !seen.insert(position(&state)) {
-                return Err(web::error(Error {
-                    code: "QZONE_CURSOR_STALLED",
-                }));
-            }
-            let cursor = URL_SAFE_NO_PAD
-                .encode(json!({"version":2,"uin":uin,"owner":owner,"count":count,"page":page+1,"state":state}).to_string());
-            if cursor.len() > 65536 {
-                return Err(web::error(Error {
-                    code: "QZONE_CURSOR_LIMIT",
-                }));
-            }
-            json!(cursor)
-        } else {
-            Value::Null
-        };
-        for feed in &mut feeds {
-            feed_content::extract(feed)?;
-        }
-        let feeds:Vec<_>=feeds.into_iter().skip(offset).take(count as usize).collect();
-        completed_pages.push(json!({"page_num":page,"feeds":feeds}));
-        checkpoint=json!({"data":{"feeds":feeds,"completed_pages":completed_pages,"has_more":more,"next_cursor":next,"page_num":page,"target_page":target,"partial":true},"next_cursor":next,"read_stage":"feed_pagination"});
-        progress::checkpoint(checkpoint.clone());
-        if page == target {
-            return Ok(json!({"feeds":feeds,"has_more":more,"next_cursor":next}));
-        }
-        if !more {
-            return Ok(json!({"feeds":[],"has_more":false,"next_cursor":null}));
-        }
-        if page == budget_end {
-            let mut error = failed(100, "QZONE_FEED_CONTINUE");
-            error=progress::preserve(error,&checkpoint);
-            return Err(error);
-        }
-    }
-    Err(failed(100, "QZONE_FEED_PAGE_LIMIT"))
-    }.await;
-    result.map_err(|error| progress::preserve(error, &checkpoint))
 }

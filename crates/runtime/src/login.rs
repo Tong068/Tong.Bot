@@ -274,6 +274,7 @@ async fn exchange(
     let reserve = sso::reserve_for(profile, device, started, None, true)?;
     let frame = sso::encode_login_with_uin(
         &sso::Request {
+            profile,
             command: name,
             sequence: seq,
             body: &inner,
@@ -290,11 +291,16 @@ async fn exchange(
         .exchange_signed(c, None, seq, name, frame, Duration::from_secs(15), cancel)
         .await
         .map_err(|e| mac_transport_error(profile, operation, name, c, seq, e))?;
+    if r.return_code != 0 || !r.error_message.is_empty() || !r.error_trailer.is_empty() {
+        tracing::warn!(target: "tong_validation", operation="login-sso", profile=profile.id(), phase=operation,
+            command=name, return_code=r.return_code, body_length=r.body.len(),
+            error_length=r.error_message.len(), code="LOGIN_SSO_REJECTED");
+    }
     check(
         r.return_code == 0 && r.error_message.is_empty() && r.error_trailer.is_empty(),
         "LOGIN_SSO_REJECTED",
     )?;
-    if profile == core::profile::Profile::Linux {
+    if profile.is_linux() {
         sso::observe_policy(mode, &r.reserve)?;
     }
     login::decode_oicq_profile(profile, &r.body, command, oq, uin, keys).inspect_err(|error| {
@@ -332,6 +338,7 @@ async fn pump(
         let reserve = sso::reserve_for(profile, device, started, None, true)?;
         let wire = sso::encode_sign_task(
             &sso::Request {
+                profile,
                 command: &p.command,
                 sequence: seq,
                 body: &p.body,
@@ -407,7 +414,7 @@ fn mac_transport_error(
     seq: u32,
     error: crate::transport::RequestError,
 ) -> Error {
-    if profile == core::profile::Profile::Linux {
+    if profile.is_linux() {
         return Error { code: error.code };
     }
     // HTTP ambiguity retains SIGNING_HTTP_OUTCOME_UNKNOWN. Only a QQ reply

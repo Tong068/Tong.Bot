@@ -233,6 +233,8 @@ pub(super) async fn execute(
     }
     Ok(data)
 }
+// Wire operation fields remain explicit at this protocol boundary.
+#[allow(clippy::too_many_arguments)]
 fn read_checkpoint(
     page: &Page,
     paged: bool,

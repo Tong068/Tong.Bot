@@ -41,6 +41,18 @@ fn signature(v: &Value, single: bool) -> Result<Signature> {
         extra_hex: field(names[2], false)?,
     })
 }
+fn signature_for(profile: core::profile::Profile, v: &Value, single: bool) -> Result<Signature> {
+    let signature = signature(v, single)?;
+    let extra = hex::decode(&signature.extra_hex).map_err(|_| Error {
+        code: "SIGNING_RESPONSE_INVALID",
+    })?;
+    let fields = core::codec::decode(&extra, 128)?;
+    check(
+        core::codec::blob(&fields, 2)? == Some(profile.qua().as_bytes()),
+        "CONTEXT_PROFILE_MISMATCH",
+    )?;
+    Ok(signature)
+}
 fn number(v: &Value, field: &str) -> Result<u64> {
     v[field].as_u64().ok_or(Error {
         code: "SIGNING_RESPONSE_INVALID",
@@ -73,6 +85,8 @@ pub(super) struct Owner {
     endpoint: Endpoint,
     id: String,
     device: String,
+    pub(super) profile: core::profile::Profile,
+    owner_key: String,
     generation: u64,
     sdk_generation: u64,
     connection: u64,
@@ -86,18 +100,30 @@ pub(super) struct Owner {
     idle_delay: Duration,
 }
 impl Owner {
-    pub async fn open(endpoint: Endpoint, device: &str, easy_uin: Option<u32>) -> Result<Context> {
+    pub async fn open(
+        endpoint: Endpoint,
+        device: &crate::device::Device,
+        easy_uin: Option<u32>,
+    ) -> Result<Context> {
         Self::open_inner(endpoint, device, easy_uin, false).await
     }
-    pub async fn open_saved(endpoint: Endpoint, device: &str, uin: u32) -> Result<Context> {
+    pub async fn open_saved(
+        endpoint: Endpoint,
+        device: &crate::device::Device,
+        uin: u32,
+    ) -> Result<Context> {
         Self::open_inner(endpoint, device, Some(uin), true).await
     }
     async fn open_inner(
         endpoint: Endpoint,
-        device: &str,
+        device: &crate::device::Device,
         easy_uin: Option<u32>,
         saved: bool,
     ) -> Result<Context> {
+        let profile = core::profile::Profile::parse(&device.profile)?;
+        check(profile.is_linux(), "DEVICE_PROFILE_MISMATCH")?;
+        let owner_key = super::owner_key(device);
+        let device = device.device_id.as_str();
         let flow = match easy_uin {
             Some(uin) if uin > 0 => json!({"kind":if saved {"saved"} else {"easy"},"uin":uin}),
             Some(_) => {
@@ -109,13 +135,13 @@ impl Owner {
         };
         let request = {
             let mut owners = endpoint.owners.lock().unwrap();
-            check(!owners.contains_key(device), "SIGNING_OWNER_UNRESOLVED")?;
+            check(!owners.contains_key(&owner_key), "SIGNING_OWNER_UNRESOLVED")?;
             let request = LogicalRequest::start(
                 endpoint.clone(),
                 "/api/tong/v1/contexts".into(),
-                json!({"profile":core::PROFILE,"device_id":device,"flow":flow,"sdk":{"kind":"login_service"}}),
+                json!({"profile":profile,"device_id":device,"flow":flow,"sdk":{"kind":"login_service"}}),
             );
-            owners.insert(device.to_owned(), request.clone());
+            owners.insert(owner_key.clone(), request.clone());
             request
         };
         let device = device.to_owned();
@@ -127,11 +153,17 @@ impl Owner {
                     Ok(v) => v,
                     Err(e) => {
                         if e.code != "SIGNING_HTTP_OUTCOME_UNKNOWN" {
-                            endpoint.owners.lock().unwrap().remove(&device);
+                            endpoint.owners.lock().unwrap().remove(&owner_key);
                         }
                         return Err(e);
                     }
                 };
+                // Older services may omit identity only for the legacy default.
+                // A mismatched receipt cannot be used as another version's owner.
+                let identity_matches = (v.get("profile").is_none()
+                    && v.get("qua").is_none()
+                    && profile == core::profile::Profile::Linux)
+                    || (v["profile"] == profile.id() && v["qua"] == profile.qua());
                 let id = v["context_id"]
                     .as_str()
                     .filter(|s| uuid::Uuid::parse_str(s).is_ok())
@@ -146,10 +178,12 @@ impl Owner {
                     generation > 0 && sdk_generation > 0 && connection == 0,
                     "SIGNING_RESPONSE_INVALID",
                 )?;
-                let owner = Self {
+                let mut owner = Self {
                     endpoint: endpoint.clone(),
                     id,
                     device,
+                    profile,
+                    owner_key,
                     generation,
                     sdk_generation,
                     connection,
@@ -162,6 +196,13 @@ impl Owner {
                     poll_at: Instant::now(),
                     idle_delay: Duration::from_secs(5),
                 };
+                if !identity_matches {
+                    // Retire only the returned owner; never retry signing or change QUA.
+                    let _ = owner.close().await;
+                    return Err(Error {
+                        code: "CONTEXT_PROFILE_MISMATCH",
+                    });
+                }
                 // Context::drop covers cancellation after oneshot send but before its receipt.
                 Ok(Context {
                     endpoint,
@@ -198,7 +239,7 @@ impl Owner {
             .owners
             .lock()
             .unwrap()
-            .insert(self.device.clone(), request.clone());
+            .insert(self.owner_key.clone(), request.clone());
         self.journal = Some(Journal {
             request,
             input,
@@ -299,7 +340,7 @@ impl Owner {
         }
         match op {
             "sign" => {
-                signature(v, true)?;
+                signature_for(self.profile, v, true)?;
                 if input.get("operation").is_some() {
                     callback(
                         &v["callback"],
@@ -352,7 +393,7 @@ impl Owner {
                         command,
                         self.uin,
                     )?;
-                    signature(&r["signature"], false)?;
+                    signature_for(self.profile, &r["signature"], false)?;
                     decode_body(r)?;
                     self.set_pending(cb, Some(kind));
                     self.idle_delay = Duration::from_secs(5);
@@ -389,7 +430,7 @@ impl Owner {
             "close" => {
                 self.id.clear();
                 self.pending = None;
-                self.endpoint.owners.lock().unwrap().remove(&self.device);
+                self.endpoint.owners.lock().unwrap().remove(&self.owner_key);
             }
             _ => {}
         }
@@ -450,13 +491,13 @@ impl Owner {
             "SIGNING_REQUEST_LIMIT",
         )?;
         check(uin == self.uin, "SIGNING_CALLBACK_BINDING")?;
-        let mut input = json!({"profile":core::PROFILE,"context_id":self.id,"generation":self.generation,
+        let mut input = json!({"profile":self.profile,"context_id":self.id,"generation":self.generation,
             "connection_generation":self.connection,"command":command,"seq":seq,"body":hex::encode(body)});
         if let Some(op) = operation {
             input["operation"] = op.into();
         }
         let v = self.mutate("/api/sign/request".into(), input, uin).await?;
-        signature(&v, true)
+        signature_for(self.profile, &v, true)
     }
     pub fn login_write_state(&self) -> Result<crate::transport::WriteState> {
         let p = self.pending.as_ref().ok_or(Error {
@@ -555,7 +596,7 @@ impl Owner {
         Ok(Some(Packet {
             command: r["command"].as_str().unwrap().into(),
             body: decode_body(r)?,
-            signature: signature(&r["signature"], false)?,
+            signature: signature_for(self.profile, &r["signature"], false)?,
             callback: p.callback.clone(),
             kind: p.kind.unwrap(),
             generation: self.generation,
@@ -696,7 +737,7 @@ impl Owner {
         self.journal = None;
         self.id.clear();
         self.pending = None;
-        self.endpoint.owners.lock().unwrap().remove(&self.device);
+        self.endpoint.owners.lock().unwrap().remove(&self.owner_key);
     }
     pub async fn close_for_recovery(&mut self) -> Result<()> {
         if let Some(journal) = &self.journal {
@@ -722,6 +763,7 @@ fn decode_body(v: &Value) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     mod lifecycle;
+    mod profiles;
     #[test]
     fn single_and_task_signature_fields_are_distinct() {
         let single = json!({"sign":"11".repeat(48),"token":"","extra":"120166"});

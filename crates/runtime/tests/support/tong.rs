@@ -25,6 +25,9 @@ impl Drop for Fixture {
 }
 #[derive(Default)]
 pub struct State {
+    pub profile: super::test_core::profile::Profile,
+    pub legacy_receipt: bool,
+    pub wrong_profile_receipt: bool,
     pub boot: u64,
     pub unavailable: bool,
     pub cached_token: bool,
@@ -57,6 +60,7 @@ impl State {
         let calls = std::mem::take(&mut self.calls);
         *self = Self {
             boot,
+            profile: self.profile,
             calls,
             ..Default::default()
         };
@@ -85,7 +89,7 @@ impl State {
         match path {
             "/api/tong/v1/contexts" => {
                 fields(v, &["profile", "device_id", "flow", "sdk"]);
-                assert_eq!(v["profile"], "linux-x64-3.2.35-54395");
+                assert_eq!(v["profile"], self.profile.id());
                 assert_eq!(v["sdk"], json!({"kind":"login_service"}));
                 assert!(self.generation == 0 || self.phase == "Closed");
                 self.generation = 1;
@@ -113,7 +117,14 @@ impl State {
                     }
                     _ => panic!("unsupported fixture flow"),
                 }
-                json!({"context_id":self.context_id(),"boot_id":format!("synthetic-{}",self.boot),"generation":1,"sdk_generation":1,"connection_generation":0})
+                let mut reply = json!({"profile":self.profile,"qua":self.profile.qua(),"context_id":self.context_id(),"boot_id":format!("synthetic-{}",self.boot),"generation":1,"sdk_generation":1,"connection_generation":0});
+                if self.legacy_receipt {
+                    reply.as_object_mut().unwrap().remove("profile");
+                    reply.as_object_mut().unwrap().remove("qua");
+                } else if self.wrong_profile_receipt {
+                    reply["qua"] = "V1_LNX_NQ_3.2.99_00000_GW_B".into();
+                }
+                reply
             }
             "/api/sign/request" => {
                 let mut names = vec![
@@ -129,7 +140,7 @@ impl State {
                     names.push("operation");
                 }
                 fields(v, &names);
-                assert_eq!(v["profile"], "linux-x64-3.2.35-54395");
+                assert_eq!(v["profile"], self.profile.id());
                 assert_eq!(v["context_id"], self.context_id());
                 assert_eq!(v["generation"], self.generation);
                 assert_eq!(v["connection_generation"], self.connection);
@@ -155,7 +166,7 @@ impl State {
                     assert!(self.used.insert((self.connection, seq)));
                     Value::Null
                 };
-                let mut result = json!({"sign":"11".repeat(48),"token":if self.token {"aabb"}else{""},"extra":"120166",
+                let mut result = json!({"sign":"11".repeat(48),"token":if self.token {"aabb"}else{""},"extra":hex::encode(super::test_core::codec::bytes(2,self.profile.qua())),
                     "callback":cb,"generation":self.generation,"connection_generation":self.connection});
                 if let Some((pointer, value)) = self.corrupt.take() {
                     *result.pointer_mut(&pointer).unwrap() = value;
@@ -253,7 +264,7 @@ impl State {
                             };
                         let cb = self.handle(cmd, a["seq"].as_u64().unwrap(), kind);
                         return json!({"kind":kind,"request":{"request_id":cb["request_id"],"binding":cb["binding"],
-                            "command":cmd,"body":"010203","signature":{"sec_sign":"22".repeat(48),"sec_token":"","sec_extra":"120166"}}});
+                            "command":cmd,"body":"010203","signature":{"sec_sign":"22".repeat(48),"sec_token":"","sec_extra":hex::encode(super::test_core::codec::bytes(2,self.profile.qua()))}}});
                     }
                     "complete_security" | "security_failed" | "cancel_security" => {
                         let expected = match op {
@@ -384,7 +395,7 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
                 continue;
             }
             if first[0] == "GET" && first[1] == "/api/tong/v1/capabilities" {
-                let body=json!({"code":0,"message":"OK","value":{"profiles":[{"profile":"linux-x64-3.2.35-54395","full_lifecycle":true,"session_recovery":{"revision":1,"verification":"host-d2-register-heartbeat"}}]}}).to_string();
+                let body=json!({"code":0,"message":"OK","value":{"profiles":[{"profile":shared.lock().unwrap().profile,"full_lifecycle":true,"session_recovery":{"revision":1,"verification":"host-d2-register-heartbeat"}}]}}).to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
                 continue;
             }

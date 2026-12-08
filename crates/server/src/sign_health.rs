@@ -91,5 +91,5 @@ pub(super) async fn status(app: Arc<App>) -> Value {
     };
     json!({"configured":configured,"healthy":healthy,"state":state,"checkedAt":health.checked_at,
         "remoteHostOs":health.remote_host["os"],"remoteHostArch":health.remote_host["arch"],"error":health.error,"hostOs":std::env::consts::OS,"hostArch":std::env::consts::ARCH,
-        "profiles":if health.profiles.is_array() {health.profiles.clone()} else {json!([{"profile":core::PROFILE,"available":false,"transport":transport},{"profile":core::profile::Profile::Mac,"available":false,"reason":"SIGN_PROFILE_UNAVAILABLE","transport":"/api/tong/macos/v1/contexts"}])}})
+        "profiles":if health.profiles.is_array() {health.profiles.clone()} else {json!(core::profile::Profile::ALL.map(|p| json!({"profile":p,"available":false,"reason":"SIGN_PROFILE_UNAVAILABLE","transport":if p.is_linux() { transport } else { Some("/api/tong/macos/v1/contexts") }})))}})
 }

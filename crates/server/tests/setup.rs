@@ -190,7 +190,10 @@ async fn music_settings_require_admin_and_survive_restart_with_revision_conflict
         .json()
         .await
         .unwrap();
-    assert_eq!(restored, saved);
+    for field in ["musicSignUrl", "defaultUrl", "revision"] {
+        assert_eq!(restored[field], saved[field]);
+    }
+    assert!(uuid::Uuid::parse_str(restored["requestId"].as_str().unwrap()).is_ok());
     let reset = write(
         &http,
         &base,
@@ -264,7 +267,15 @@ async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_sig
     .unwrap();
     assert_eq!(test.status(), 200);
     let value: Value = test.json().await.unwrap();
-    assert_eq!(value["profiles"][1]["available"], true);
+    assert_eq!(
+        value["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["profile"] == "macos-x64-7.0.3-54395")
+            .unwrap()["available"],
+        true
+    );
     assert_eq!(app.manager.as_ref().unwrap().records().await.len(), 0);
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert_eq!(

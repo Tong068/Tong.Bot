@@ -77,5 +77,6 @@ export interface SignStatus {
 }
 export const PROFILES = [
   { value: 'linux-x64-3.2.35-54395', label: 'Linux QQ · 3.2.35 (54395)' },
+  { value: 'linux-x64-3.2.36-55173', label: 'Linux QQ · 3.2.36 (55173)' },
   { value: 'macos-x64-7.0.3-54395', label: 'Mac QQ · 7.0.3 (54395)' },
 ];

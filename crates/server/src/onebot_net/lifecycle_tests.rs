@@ -1,3 +1,5 @@
+// WebSocket test callbacks preserve the upstream handshake error type.
+#![allow(clippy::result_large_err)]
 use super::*;
 
 async fn fixture() -> (tempfile::TempDir, Arc<App>, Record) {

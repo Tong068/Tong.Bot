@@ -204,7 +204,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
                     u(2, owner),
                     u(3, 0),
                     b(4, content),
-                    b(6, core::QUA),
+                    b(6, r.profile.qua()),
                 ]
                 .concat(),
                 true,
@@ -269,7 +269,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
                 "https://qqweb.qq.com/c/anonymoustalk/blacklist",
                 &[
                     ("anony_id", anonymous_id),
-                    ("anony_nick", nick.into()),
+                    ("anony_nick", nick),
                     ("group_code", group.to_string()),
                     ("seconds", seconds.to_string()),
                     ("bkn", token),

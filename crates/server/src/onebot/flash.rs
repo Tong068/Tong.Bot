@@ -104,32 +104,6 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
     })().map_err(business_error)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn accepted_flash_share_requires_the_exact_destination_and_never_invents_id() {
-        let peer = u(1, 42);
-        let f = codec::decode(&b(1, b(3, [u(1, 2), b(3, &peer)].concat())), 128).unwrap();
-        let result = share_receipt(&f, 2, 3, &peer).unwrap();
-        assert_eq!(result["message_id_available"], false);
-        assert_eq!(result["message_id"], 0);
-        assert_eq!(
-            share_receipt(&f, 2, 3, &u(1, 43)).unwrap_err()["delivery"],
-            "unknown"
-        );
-        assert!(share_receipt(&f, 1, 2, &peer).is_err());
-        assert!(share_receipt(&[], 2, 3, &peer).is_err());
-        let private = b(1, "u_fixture");
-        let f = codec::decode(&b(1, b(3, [u(1, 1), b(2, &private)].concat())), 128).unwrap();
-        let result = share_receipt(&f, 1, 2, &private).unwrap();
-        assert_eq!(result["delivery"], "server-accepted");
-        assert_eq!(result["message_id"], 0);
-        assert_eq!(result["message_id_available"], false);
-        assert!(share_receipt(&f, 1, 2, &b(1, "u_other")).is_err());
-        assert!(share_receipt(&f, 2, 3, &peer).is_err());
-    }
-}
 async fn list_all(app: &App, r: &Record) -> Result<Value, Value> {
     let account = app
         .manager
@@ -195,4 +169,31 @@ async fn list_all(app: &App, r: &Record) -> Result<Value, Value> {
         }
     }
     Err(failed(100, "FLASH_PAGE_LIMIT"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepted_flash_share_requires_the_exact_destination_and_never_invents_id() {
+        let peer = u(1, 42);
+        let f = codec::decode(&b(1, b(3, [u(1, 2), b(3, &peer)].concat())), 128).unwrap();
+        let result = share_receipt(&f, 2, 3, &peer).unwrap();
+        assert_eq!(result["message_id_available"], false);
+        assert_eq!(result["message_id"], 0);
+        assert_eq!(
+            share_receipt(&f, 2, 3, &u(1, 43)).unwrap_err()["delivery"],
+            "unknown"
+        );
+        assert!(share_receipt(&f, 1, 2, &peer).is_err());
+        assert!(share_receipt(&[], 2, 3, &peer).is_err());
+        let private = b(1, "u_fixture");
+        let f = codec::decode(&b(1, b(3, [u(1, 1), b(2, &private)].concat())), 128).unwrap();
+        let result = share_receipt(&f, 1, 2, &private).unwrap();
+        assert_eq!(result["delivery"], "server-accepted");
+        assert_eq!(result["message_id"], 0);
+        assert_eq!(result["message_id_available"], false);
+        assert!(share_receipt(&f, 1, 2, &b(1, "u_other")).is_err());
+        assert!(share_receipt(&f, 2, 3, &peer).is_err());
+    }
 }

@@ -28,10 +28,10 @@ fn offline_endpoint() -> (TcpSocket, Endpoint) {
 
 #[tokio::test]
 async fn recovery_settles_lost_create_and_close_receipts_before_opening_another_owner() {
-    for profile in [Profile::Linux, Profile::Mac] {
+    for profile in Profile::ALL {
         let linux;
         let mac;
-        let url = if profile == Profile::Linux {
+        let url = if profile.is_linux() {
             linux = Some(linux_fixture::fixture().await);
             mac = None;
             &linux.as_ref().unwrap().url
@@ -48,6 +48,9 @@ async fn recovery_settles_lost_create_and_close_receipts_before_opening_another_
                 f.state.lock().unwrap().drop_all = value;
             }
         };
+        if let Some(f) = &linux {
+            f.state.lock().unwrap().profile = profile;
+        }
         let endpoint = Endpoint::new_tong(url, "fixture").unwrap();
         let device = crate::device::Device::generate_profile(profile, "fixture").unwrap();
         lost(true);
@@ -81,7 +84,7 @@ async fn recovery_settles_lost_create_and_close_receipts_before_opening_another_
 
 #[tokio::test]
 async fn connection_refusal_releases_creation_and_same_endpoint_device_can_recover() {
-    for profile in [Profile::Linux, Profile::Mac] {
+    for profile in Profile::ALL {
         let (socket, endpoint) = offline_endpoint();
         let device = crate::device::Device::generate_profile(profile, "fixture").unwrap();
         assert_eq!(
@@ -93,8 +96,9 @@ async fn connection_refusal_releases_creation_and_same_endpoint_device_can_recov
         // Keep the exact Endpoint and Device, matching a second start in the
         // running Bot process after the signing service becomes reachable.
         match profile {
-            Profile::Linux => {
+            Profile::Linux | Profile::Linux55173 => {
                 let f = linux_fixture::fixture_on(listener).await;
+                f.state.lock().unwrap().profile = profile;
                 let mut context = endpoint.open(&device, "0").await.unwrap();
                 context.close().await;
                 assert_eq!(f.state.lock().unwrap().phase, "Closed");
@@ -162,7 +166,7 @@ async fn read_request(stream: &mut TcpStream) {
 
 #[tokio::test]
 async fn lost_creation_receipt_followed_by_connection_refusal_keeps_owner_fenced() {
-    for profile in [Profile::Linux, Profile::Mac] {
+    for profile in Profile::ALL {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint::new_tong(
             &format!("http://{}", listener.local_addr().unwrap()),

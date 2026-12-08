@@ -16,6 +16,7 @@ fn easy_login_uses_zero_key_account_envelope_and_never_admits_business_commands(
         tong_core::login::easy::EASY_LOGIN,
     ] {
         let r = sso::Request {
+            profile: tong_core::profile::Profile::Linux,
             command,
             sequence: 7,
             body: b"encrypted-login",
@@ -41,6 +42,7 @@ fn easy_login_uses_zero_key_account_envelope_and_never_admits_business_commands(
         assert_eq!(inner.sized32().unwrap(), b"encrypted-login");
     }
     let r = sso::Request {
+        profile: tong_core::profile::Profile::Linux,
         command: sso::SEND,
         sequence: 7,
         body: b"message",

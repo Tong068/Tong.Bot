@@ -484,10 +484,10 @@ impl Reader {
         p: &Value,
     ) -> Result<Self, Value> {
         let expected = expected_sha256(p)?;
-        if let (Some(file), Some(id)) = (p.get("file"), p.get("file_id")) {
-            if file != id {
-                return Err(bad());
-            }
+        if let (Some(file), Some(id)) = (p.get("file"), p.get("file_id"))
+            && file != id
+        {
+            return Err(bad());
         }
         let key = p["file"]
             .as_str()

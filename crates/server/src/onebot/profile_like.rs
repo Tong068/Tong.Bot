@@ -40,7 +40,7 @@ pub(super) async fn execute(app: &App, r: &Record, p: &Value) -> Result<Value, V
                     0x7ed,
                     if me { 13 } else { 12 },
                     [
-                        b(1, &uid),
+                        b(1, uid),
                         u(2, 1),
                         u(3, 1),
                         u(4, 0),
@@ -130,10 +130,10 @@ where
     let mut value = response(&head, uid, wire_count, &lookup).map_err(business_error)?;
     let head_votes = value["voteInfo"]["userInfos"].as_array().unwrap().clone();
     let head_len = head_votes.len() as u64;
-    if let Some(Some(next)) = next {
-        if next == 0 || next != head_len {
-            return Err(failed(100, "PROFILE_LIKE_CURSOR_INVALID"));
-        }
+    if let Some(Some(next)) = next
+        && (next == 0 || next != head_len)
+    {
+        return Err(failed(100, "PROFILE_LIKE_CURSOR_INVALID"));
     }
     let complete = next == Some(None) || (next.is_none() && head_len < wire_count);
     slice_snapshot(&mut value["favoriteInfo"], start, count, true);
@@ -174,10 +174,10 @@ where
         }
     }
     let next = next_offset(&tail).map_err(business_error)?;
-    if let Some(Some(next)) = next {
-        if next <= start || next != start + users.len() as u64 {
-            return Err(failed(100, "PROFILE_LIKE_CURSOR_INVALID"));
-        }
+    if let Some(Some(next)) = next
+        && (next <= start || next != start + users.len() as u64)
+    {
+        return Err(failed(100, "PROFILE_LIKE_CURSOR_INVALID"));
     }
     value["voteInfo"] = received["voteInfo"].clone();
     // Legacy fallback is only for an absent marker, never for explicit -1.
@@ -313,7 +313,7 @@ fn response(
     count: u64,
     lookup: impl Fn(&str) -> core::Result<u32>,
 ) -> core::Result<Value> {
-    let infos = rows(&f, 1)?;
+    let infos = rows(f, 1)?;
     core::check(infos.len() == 1, "PROFILE_LIKE_MISSING")?;
     let f = &infos[0];
     core::check(text(f, 1)? == uid, "PROFILE_IDENTITY_MISMATCH")?;
@@ -549,13 +549,12 @@ mod tests {
     fn wire_page(favorites: usize, start: usize, votes: usize, next: u64) -> Vec<Field> {
         let users = |tag, range: std::ops::Range<usize>| {
             range
-                .map(|n| {
+                .flat_map(|n| {
                     b(
                         tag,
                         [b(1, format!("u_test{n}")), b(101, "synthetic"), u(4, 9)].concat(),
                     )
                 })
-                .flatten()
                 .collect::<Vec<_>>()
         };
         codec::decode(

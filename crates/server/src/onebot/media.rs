@@ -199,6 +199,8 @@ pub(super) async fn prepare(
 ) -> Result<Vec<core::message::OutgoingSegment>, Value> {
     prepare_inner(app, r, group, peer, parts, temporary, None).await
 }
+// Wire operation fields remain explicit at this protocol boundary.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_forward(
     app: &App,
     r: &Record,
@@ -233,12 +235,11 @@ pub(super) fn validate_parts(parts: &[Value]) -> Result<(), Value> {
             .or_else(|| data["url"].as_str())
             .filter(|s| !s.trim().is_empty() && s.len() <= ACTION_BODY_BYTES)
             .ok_or_else(bad)?;
-        if kind == "image" {
-            if group_admin::word(data, "sub_type", Some(0))? > 1
-                || operations::string(data, "summary", Some(""))?.len() > 1024
-            {
-                return Err(bad());
-            }
+        if kind == "image"
+            && (group_admin::word(data, "sub_type", Some(0))? > 1
+                || operations::string(data, "summary", Some(""))?.len() > 1024)
+        {
+            return Err(bad());
         }
         if kind == "video" {
             for key in ["cover", "thumb"] {
@@ -249,10 +250,10 @@ pub(super) fn validate_parts(parts: &[Value]) -> Result<(), Value> {
                         .ok_or_else(bad)?;
                 }
             }
-            if let (Some(cover), Some(thumb)) = (data.get("cover"), data.get("thumb")) {
-                if cover != thumb {
-                    return Err(bad());
-                }
+            if let (Some(cover), Some(thumb)) = (data.get("cover"), data.get("thumb"))
+                && cover != thumb
+            {
+                return Err(bad());
             }
         }
     }

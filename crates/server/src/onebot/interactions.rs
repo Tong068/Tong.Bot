@@ -341,7 +341,7 @@ where
 {
     let target = messages::poke_target(root, id).map_err(from_error)?;
     let body = core::interactions::recall(&target, fallback).map_err(from_error)?;
-    single_use::execute(&root, &format!("recall:{id}"), || async {
+    single_use::execute(root, &format!("recall:{id}"), || async {
         let response = send(core::oidb::request(0xf51, 1, &body, false)).await?;
         let f = codec::decode(&response, 2048).map_err(operations::business_error)?;
         if codec::scalar(&f, 1).map_err(operations::business_error)? != Some(0xf51)
@@ -352,7 +352,7 @@ where
         // A matching OIDB envelope may omit the default zero result. The
         // reference protocol explicitly accepts this bodyless success ACK.
         core::oidb::response(&response, 0xf51, 1, false).map_err(operations::business_error)?;
-        messages::poke_recalled(&root, id).map_err(|e| {
+        messages::poke_recalled(root, id).map_err(|e| {
             let mut e = from_error(e);
             e["delivery"] = "server-accepted".into();
             e

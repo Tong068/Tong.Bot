@@ -184,7 +184,7 @@ mod tests {
         let error = run(
             context(false),
             async { Ok(ack(false, 0, None)) },
-            || std::future::pending(),
+            std::future::pending,
             Duration::from_millis(10),
         )
         .await
@@ -199,7 +199,7 @@ mod tests {
                     requests.set(requests.get() + 1);
                     Ok(ack(false, 0, None))
                 },
-                || std::future::pending(),
+                std::future::pending,
                 Duration::from_secs(1),
             ),
         )

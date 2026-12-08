@@ -27,7 +27,7 @@ fn request(r: &Record, os: &str, operation: u64, id: Option<&str>) -> Result<Vec
         u(1, 1),
         b(2, os),
         if operation == 1 {
-            b(3, "3.2.35-54395")
+            b(3, r.profile.version())
         } else {
             vec![]
         },

@@ -445,15 +445,15 @@ impl LogGate {
                     .push_str(&format!("（此前合并 {} 次重复记录）", previous.suppressed));
             }
         }
-        if self.entries.len() >= 256 && !self.entries.contains_key(&key) {
-            if let Some(oldest) = self
+        if self.entries.len() >= 256
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.at)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        {
+            self.entries.remove(&oldest);
         }
         self.entries.insert(
             key,

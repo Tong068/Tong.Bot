@@ -71,7 +71,13 @@ async fn login(c: &mut Context, op: &str, seq: u32, outcome: Value) {
         .await
         .unwrap();
     assert_eq!(sig.sign_hex, "11".repeat(48));
-    assert_eq!(sig.extra_hex, "120166");
+    assert_eq!(
+        sig.extra_hex,
+        hex::encode(core::codec::bytes(
+            2,
+            c.owner.as_ref().unwrap().profile.qua()
+        ))
+    );
     assert_eq!(
         c.login_dispatched().await.unwrap_err().code,
         "SIGNING_NOT_DISPATCHED"

@@ -477,7 +477,7 @@ async fn ready(State(app): State<Arc<App>>) -> Response {
 }
 async fn capabilities() -> ApiJson<Value> {
     ApiJson(
-        json!({"backend":"native-rust","role":"protocol-client","profile":core::PROFILE,"profiles":[{"profile":core::profile::Profile::Linux,"version":"3.2.35-54395","implemented":true},{"profile":core::profile::Profile::Mac,"version":"7.0.3-54395","implemented":true,"realQqVerified":false}],
+        json!({"backend":"native-rust","role":"protocol-client","profile":core::PROFILE,"profiles":core::profile::Profile::ALL.map(|p| json!({"profile":p,"version":p.version(),"implemented":true,"realQqVerified":p.is_linux(),"verificationScope":if p.is_linux() {json!({"date":"2026-12-08","signHost":"linux-x64","flows":["qr-login","account-initialization","security-channel","online-65s","saved-session-restore"]})} else {Value::Null}})),
         "hostPlatform":std::env::consts::OS,"hostArchitecture":std::env::consts::ARCH,
         "signing":"external-api-only","coldSigning":false,"postLoginSigning":false,
         "qrLogin":true,"restore":true,"messageReception":true,"messageSending":true,

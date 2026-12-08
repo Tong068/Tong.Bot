@@ -7,7 +7,7 @@ use tong_core::{
 };
 #[test]
 fn pinned_profiles_keep_distinct_login_app_qr_and_device_fields() {
-    for p in [Profile::Linux, Profile::Mac] {
+    for p in Profile::ALL {
         let raw = login::qr_fetch_profile(p, &[7; 16], "Synthetic", p.sub_app_id()).unwrap();
         let mut r = Reader::new(&raw[43..raw.len() - 1]);
         assert_eq!(r.u16().unwrap(), 0);
@@ -35,7 +35,7 @@ fn pinned_profiles_keep_distinct_login_app_qr_and_device_fields() {
         let keys = login::derive_keys(&[1; 24]).unwrap();
         let wire = login::oicq_profile(p, b"body", 0x812, 7, 0, &keys).unwrap();
         match p {
-            Profile::Linux => {
+            Profile::Linux | Profile::Linux55173 => {
                 assert_eq!(&wire[7..9], &7u16.to_be_bytes());
                 assert_eq!(&wire[16..20], &19u32.to_be_bytes());
                 assert_eq!(&wire[20..24], &13172u32.to_be_bytes());
@@ -104,6 +104,7 @@ fn mac_sso_carries_version_and_own_signature_without_linux_reserve() {
     )
     .unwrap();
     let request = sso::Request {
+        profile,
         command: "wtlogin.trans_emp",
         sequence: 77,
         body: b"exact-body",
@@ -141,6 +142,7 @@ fn mac_sso_carries_version_and_own_signature_without_linux_reserve() {
     assert_eq!(r.sized32().unwrap(), b"exact-body");
     r.end().unwrap();
     let linux = sso::Request {
+        profile: Profile::Linux,
         app_id: 537403759,
         ..request
     };

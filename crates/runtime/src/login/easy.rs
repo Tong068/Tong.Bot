@@ -490,6 +490,7 @@ async fn send(
         .await?;
         let reserve = sso::reserve_for(profile, device, started, None, true)?;
         let request = sso::Request {
+            profile,
             command,
             sequence: seq,
             body,
@@ -529,7 +530,7 @@ async fn send(
                 && response.error_trailer.is_empty(),
             "LOGIN_SSO_REJECTED",
         )?;
-        if profile == core::profile::Profile::Linux {
+        if profile.is_linux() {
             sso::observe_policy(mode, &response.reserve)?;
         }
         Ok(response.body)

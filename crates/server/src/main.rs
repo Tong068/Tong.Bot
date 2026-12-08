@@ -50,7 +50,7 @@ async fn serve(args: Args) -> tong_runtime::core::Result<std::process::ExitCode>
     // An explicit data root is private runtime state. The default `.` keeps
     // its existing permissions so starting from a project directory does not
     // chmod the working tree.
-    if std::env::var_os("TONG_BOT_DATA").is_some() || args.data_dir != PathBuf::from(".") {
+    if std::env::var_os("TONG_BOT_DATA").is_some() || args.data_dir != *"." {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -121,11 +121,11 @@ fn read_settings(app: &App, record: &Record) -> ApiResult<ConnectionSettings> {
     #[serde(untagged)]
     enum Saved {
         Connections(SavedConnections),
-        Legacy(Settings),
+        Legacy(Box<Settings>),
     }
     match serde_json::from_slice(&bytes).map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422))? {
         Saved::Connections(saved) => Ok(saved.connections),
-        Saved::Legacy(settings) => Ok([("legacy".into(), settings)].into()),
+        Saved::Legacy(settings) => Ok([("legacy".into(), *settings)].into()),
     }
 }
 fn save_settings(app: &App, record: &Record, connections: &ConnectionSettings) -> ApiResult<()> {

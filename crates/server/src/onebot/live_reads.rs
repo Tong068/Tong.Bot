@@ -151,8 +151,9 @@ async fn interactive(app: &Arc<App>, owner: &Record) {
                     continue;
                 }
                 let result = read(app,owner,&action,command["params"].clone()).await;
-                if let Some(slot)=command["save"].as_str().filter(|s|s.len()<=32 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_')) {
-                    if saved.len()<32 || saved.contains_key(slot) { saved.insert(slot.into(),result); }
+                if let Some(slot)=command["save"].as_str().filter(|s|s.len()<=32 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_'))
+                    && (saved.len()<32 || saved.contains_key(slot)) {
+                    saved.insert(slot.into(),result);
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(200)), if !qr_announced => {

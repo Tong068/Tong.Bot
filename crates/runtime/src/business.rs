@@ -204,6 +204,7 @@ impl Channel<'_> {
         let (sid, mode) = self.metadata.lock().unwrap().snapshot();
         let wire = sso::encode_authenticated(
             &sso::Request {
+                profile: core::profile::Profile::parse(&self.session.profile).map_err(failure)?,
                 command,
                 sequence: seq,
                 body,

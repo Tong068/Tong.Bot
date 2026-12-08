@@ -34,14 +34,13 @@ fn web_oidb_response(data: &[u8], method: u32) -> Result<Vec<codec::Field>> {
     core::oidb::response(data, 0x102a, method, true).map_err(|e| {
         // 0x102a_0 explicitly refuses domains outside this client's permissions.
         // Keep other OIDB failures distinct, including client-key failures.
-        if method == 0 && e.code == "OIDB_REJECTED" {
-            if let Ok(env) = codec::decode(data, 128) {
-                if codec::scalar(&env, 3).ok().flatten() == Some(1003)
-                    && codec::blob(&env, 5).ok().flatten() == Some(b"domain no permission")
-                {
-                    return fail("WEB_DOMAIN_DENIED", Delivery::ServerRejected);
-                }
-            }
+        if method == 0
+            && e.code == "OIDB_REJECTED"
+            && let Ok(env) = codec::decode(data, 128)
+            && codec::scalar(&env, 3).ok().flatten() == Some(1003)
+            && codec::blob(&env, 5).ok().flatten() == Some(b"domain no permission")
+        {
+            return fail("WEB_DOMAIN_DENIED", Delivery::ServerRejected);
         }
         after(e)
     })

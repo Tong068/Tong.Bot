@@ -202,7 +202,7 @@ pub fn reserve_for(
     uid: Option<&str>,
     login: bool,
 ) -> Result<Vec<u8>> {
-    if profile == crate::profile::Profile::Linux {
+    if profile.is_linux() {
         return reserve(device, connection_time, uid, login);
     }
     check(crate::signing::valid_device(device), "DEVICE_INVALID")?;
@@ -276,7 +276,7 @@ fn alive_identity(
 ) -> Result<Vec<u8>> {
     let reserve = [
         reserve_for(profile, device, connection_time, uid, false)?,
-        if profile == crate::profile::Profile::Linux {
+        if profile.is_linux() {
             codec::uint(26, 101)
         } else {
             vec![]
@@ -319,6 +319,7 @@ fn check_alive_identity(r: &Response, uin: Option<u32>) -> Result<()> {
     )
 }
 pub struct Request<'a> {
+    pub profile: crate::profile::Profile,
     pub command: &'a str,
     pub sequence: u32,
     pub body: &'a [u8],
@@ -343,7 +344,7 @@ fn security(r: &Request<'_>, signature: &Signature) -> Result<Vec<u8>> {
     let sign = decode(&signature.sign_hex)?;
     let extra = decode(&signature.extra_hex)?;
     let token = decode(&signature.token_hex)?;
-    if r.app_id == crate::profile::Profile::Mac.sub_app_id() {
+    if r.profile == crate::profile::Profile::Mac {
         // Feature2 can disable only the signature bytes; retain token and extra.
         if !sign.is_empty() {
             crate::profile::mac_signature::validate(&sign, sign.len())?;
@@ -404,12 +405,9 @@ pub fn encode_authenticated(
     encode_v12(r, Some(tickets), sec)
 }
 fn wire_profile(r: &Request<'_>) -> crate::profile::Profile {
-    if r.app_id == crate::profile::Profile::Mac.sub_app_id() {
-        crate::profile::Profile::Mac
-    } else {
-        crate::profile::Profile::Linux
-    }
+    r.profile
 }
+
 fn encode_v12(r: &Request<'_>, t: Option<&Tickets<'_>>, sec: Vec<u8>) -> Result<Vec<u8>> {
     encode_v12_identity(r, t, sec, "")
 }
@@ -484,10 +482,14 @@ fn encode_v12_data(
         "SSO_RESERVED_FIELD",
     )?;
     let profile = wire_profile(r);
+    check(
+        r.app_id == profile.sub_app_id(),
+        "SSO_PROFILE_APP_ID_MISMATCH",
+    )?;
     let reserve = [
         r.reserve,
         sec.as_slice(),
-        &if profile == crate::profile::Profile::Linux {
+        &if profile.is_linux() {
             codec::uint(26, 101)
         } else {
             vec![]
@@ -595,6 +597,7 @@ mod task_wire_tests {
     #[test]
     fn mac_disabled_signature_keeps_token_extra_and_linux_validation() {
         let mut request = Request {
+            profile: crate::profile::Profile::Mac,
             command: SEND,
             sequence: 42,
             body: b"body",
@@ -618,7 +621,8 @@ mod task_wire_tests {
             assert!(encode_sign_task(&request, 12345678, &signature).is_ok());
             assert!(ordinary_command(command).is_err());
         }
-        request.app_id = crate::profile::Profile::Linux.sub_app_id();
+        request.profile = crate::profile::Profile::Linux;
+        request.app_id = request.profile.sub_app_id();
         assert!(security(&request, &signature).is_err());
         let linux = Signature {
             sign_hex: "11".repeat(48),
@@ -641,6 +645,7 @@ mod task_wire_tests {
                 };
                 let wire = encode_sign_task(
                     &Request {
+                        profile: crate::profile::Profile::Linux,
                         command,
                         sequence: 42,
                         body: &[1, 2, 3],

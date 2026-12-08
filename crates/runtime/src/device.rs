@@ -63,7 +63,7 @@ impl Device {
                 && self.os_version == "22.6.0"
         } else {
             self.format == "Tong/account-device/v2"
-                && self.wrapper_sha256 == core::WRAPPER_SHA256
+                && self.wrapper_sha256 == profile.wrapper_sha256()
                 && self.sdk_device_label.is_none()
                 && core::signing::valid_device(&self.device_id)
                 && self.protocol_os == "Linux"
@@ -94,6 +94,8 @@ impl Device {
     }
     pub fn generate_profile(profile: core::profile::Profile, os_version: &str) -> Result<Self> {
         let mut device = Self::generate(os_version)?;
+        device.profile = profile.id().into();
+        device.wrapper_sha256 = profile.wrapper_sha256().into();
         if profile == core::profile::Profile::Mac {
             device.format = "Tong/account-device/v3".into();
             device.profile = profile.id().into();

@@ -48,6 +48,7 @@ GitHub Actions 在 `master` 提交、PR 和手动运行时自动测试并构建 
 - [管理 API 与调试](docs/admin-api.md)
 - [加密登录态迁移](docs/migration.md)
 - [Linux / Mac QQ 协议支持与限制](docs/mac-protocol.md)
+- [Linux 双版本选择、来源及验证](docs/linux-profiles.md)
 
 ## 来源与许可
 

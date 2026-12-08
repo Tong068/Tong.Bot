@@ -192,6 +192,7 @@ fn reference_full_sso_envelopes_match_for_qr_a1_security_report_and_alive() {
         ),
     ] {
         let request = sso::Request {
+            profile: p,
             command,
             sequence: 77,
             body: &body,

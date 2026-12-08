@@ -124,6 +124,35 @@ fn cross_profile_devices_sessions_and_tickets_are_rejected_without_rewriting_dat
     );
 }
 
+#[test]
+fn linux_upgrade_requires_new_device_and_session_binding() {
+    let old = Device::generate("fixture").unwrap();
+    let new = Device::generate_profile(Profile::Linux55173, "fixture").unwrap();
+    old.validate().unwrap();
+    new.validate().unwrap();
+    assert_ne!(old.wrapper_sha256, new.wrapper_sha256);
+    let mut relabeled = old.clone();
+    relabeled.profile = new.profile.clone();
+    assert!(relabeled.validate().is_err());
+    let mut tickets = session(&old);
+    tickets["profile"] = json!(Profile::Linux55173);
+    assert!(Session::parse(&serde_json::to_vec(&tickets).unwrap()).is_err());
+    let data = transfer::AccountData {
+        format: transfer::FORMAT.into(),
+        transfer_id: uuid::Uuid::new_v4().to_string(),
+        exported_at: 1,
+        source_stopped: true,
+        uin: "12345678".into(),
+        label: "synthetic".into(),
+        device_json: serde_json::to_string(&new).unwrap(),
+        session_json: session(&old).to_string(),
+    };
+    assert_eq!(
+        data.validate().err().unwrap().code,
+        "SESSION_PROFILE_MISMATCH"
+    );
+}
+
 #[tokio::test]
 async fn same_uin_across_profiles_binds_preserves_tickets_and_reopens() {
     let temp = tempfile::tempdir().unwrap();

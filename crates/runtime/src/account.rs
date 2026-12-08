@@ -1262,6 +1262,7 @@ async fn exchange_at(
     .map_err(convert)?;
     let frame = sso::encode_authenticated(
         &sso::Request {
+            profile: core::profile::Profile::parse(&s.profile).map_err(convert)?,
             command,
             sequence: seq,
             body,

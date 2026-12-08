@@ -32,11 +32,8 @@ impl Endpoint {
     /// Settle a creation whose HTTP response was lost before an owner existed.
     /// Never remove a live owner's lease or issue another creation blindly.
     pub(crate) async fn settle_creation(&self, device: &crate::device::Device) -> Result<()> {
-        let label = device
-            .sdk_device_label
-            .as_deref()
-            .unwrap_or(&device.device_id);
-        let request = self.owners.lock().unwrap().get(label).cloned();
+        let label = owner_key(device);
+        let request = self.owners.lock().unwrap().get(&label).cloned();
         let Some(request) = request else {
             return Ok(());
         };
@@ -47,7 +44,7 @@ impl Endpoint {
                 Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => {}
                 Err(e) => return Err(e),
             }
-            self.owners.lock().unwrap().remove(label);
+            self.owners.lock().unwrap().remove(&label);
             return Ok(());
         }
         let path = request.path.as_str();
@@ -83,7 +80,7 @@ impl Endpoint {
             Err(e) if e.code == "SIGNING_CONTEXT_EXPIRED" => {}
             Err(e) => return Err(e),
         }
-        self.owners.lock().unwrap().remove(label);
+        self.owners.lock().unwrap().remove(&label);
         Ok(())
     }
     pub(crate) async fn boot_id(&self) -> Result<String> {
@@ -165,7 +162,7 @@ impl Endpoint {
         if device.profile == core::profile::Profile::Mac.id() {
             return macos::Owner::open(self.clone(), device, 0).await;
         }
-        tong::Owner::open(self.clone(), &device.device_id, None).await
+        tong::Owner::open(self.clone(), device, None).await
     }
     pub(crate) async fn open_easy(
         &self,
@@ -176,7 +173,7 @@ impl Endpoint {
         if device.profile == core::profile::Profile::Mac.id() {
             return macos::Owner::open(self.clone(), device, uin).await;
         }
-        tong::Owner::open(self.clone(), &device.device_id, Some(uin)).await
+        tong::Owner::open(self.clone(), device, Some(uin)).await
     }
     pub(crate) async fn open_mac_qr_renewal(
         &self,
@@ -206,7 +203,7 @@ impl Endpoint {
         check(
             caps["profiles"].as_array().is_some_and(|profiles| {
                 profiles.iter().any(|p| {
-                    p["profile"] == core::PROFILE
+                    p["profile"] == device.profile
                         && p["full_lifecycle"] == true
                         && p["session_recovery"]["revision"] == 1
                         && p["session_recovery"]["verification"] == "host-d2-register-heartbeat"
@@ -214,14 +211,22 @@ impl Endpoint {
             }),
             "SIGN_RECOVERY_UNSUPPORTED",
         )?;
-        tong::Owner::open_saved(self.clone(), &device.device_id, uin).await
+        tong::Owner::open_saved(self.clone(), device, uin).await
+    }
+}
+
+fn owner_key(device: &crate::device::Device) -> String {
+    if let Some(label) = &device.sdk_device_label {
+        label.clone()
+    } else {
+        format!("{}:{}", device.profile, device.device_id)
     }
 }
 
 fn tong_capabilities(value: &Value) -> Result<Value> {
     let mut profiles = Vec::new();
-    for p in [core::profile::Profile::Linux, core::profile::Profile::Mac] {
-        let path = if p == core::profile::Profile::Linux {
+    for p in core::profile::Profile::ALL {
+        let path = if p.is_linux() {
             "/api/tong/v1/contexts"
         } else {
             "/api/tong/macos/v1/contexts"
@@ -233,7 +238,7 @@ fn tong_capabilities(value: &Value) -> Result<Value> {
             v["cold_signing"] == true
                 && v["full_lifecycle"] == true
                 && v["transport"] == path
-                && (p == core::profile::Profile::Linux || v["policy"] == "macos-fixed-no-hit-v1")
+                && (p.is_linux() || v["policy"] == "macos-fixed-no-hit-v1")
         });
         profiles.push(json!({"profile":p,"version":p.version(),"available":available,"transport":path,"clientImplemented":true,"reason":if available {Value::Null} else {json!("SIGN_PROFILE_UNAVAILABLE")}}));
     }
@@ -563,7 +568,13 @@ impl Context {
         if let Some(mac) = &self.mac {
             mac.needs_signature(mode, command)
         } else {
-            core::sso::needs_signature(mode, command)
+            self.owner
+                .as_ref()
+                .ok_or(Error {
+                    code: "CONTEXT_CLOSED",
+                })?
+                .profile
+                .needs_signature(mode, command)
         }
     }
     pub fn fail(&mut self) {

@@ -54,16 +54,15 @@ fn cursor_part(p: &Value, key: &str) -> Result<Option<u64>, Value> {
     }
 }
 fn starts(p: &Value) -> Result<InboxCursor, Value> {
-    if let Some(cursor) = p.get("cursor") {
-        if !cursor.is_object()
+    if let Some(cursor) = p.get("cursor")
+        && (!cursor.is_object()
             || cursor
                 .as_object()
                 .unwrap()
                 .keys()
-                .any(|key| !matches!(key.as_str(), "normal" | "filtered"))
-        {
-            return Err(bad());
-        }
+                .any(|key| !matches!(key.as_str(), "normal" | "filtered")))
+    {
+        return Err(bad());
     }
     Ok((cursor_part(p, "normal")?, cursor_part(p, "filtered")?))
 }
@@ -84,10 +83,10 @@ fn query_cursor(
     let mut cards = None;
     if let Some(cursor) = params.get_mut("cursor") {
         let object = cursor.as_object_mut().ok_or_else(bad)?;
-        if let Some(value) = object.remove("scope") {
-            if value != scope {
-                return Err(failed(1400, "REQUEST_CURSOR_SCOPE_MISMATCH"));
-            }
+        if let Some(value) = object.remove("scope")
+            && value != scope
+        {
+            return Err(failed(1400, "REQUEST_CURSOR_SCOPE_MISMATCH"));
         }
         if let Some(value) = object.remove("cards") {
             cards = Some(match value {
@@ -318,6 +317,8 @@ where
         next_cursor: cursor_value(next_starts),
     })
 }
+// Wire operation fields remain explicit at this protocol boundary.
+#[allow(clippy::too_many_arguments)]
 async fn list(
     app: &App,
     r: &Record,
@@ -924,7 +925,7 @@ mod tests {
                     _ => panic!("unexpected page"),
                 }))
             },
-            |rows| std::future::ready(rows),
+            std::future::ready,
             |_| {},
         )
         .await
@@ -959,7 +960,7 @@ mod tests {
                 assert_eq!(cursor, 30);
                 std::future::ready(Ok(wire_page(&[], 0, 1)))
             },
-            |rows| std::future::ready(rows),
+            std::future::ready,
             |_| {},
         )
         .await

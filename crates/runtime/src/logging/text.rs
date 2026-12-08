@@ -105,10 +105,9 @@ where
                 let extensions = span.extensions();
                 if let Some(fields) =
                     extensions.get::<tracing_subscriber::fmt::FormattedFields<N>>()
+                    && !fields.is_empty()
                 {
-                    if !fields.is_empty() {
-                        write!(writer, "[{}] ", single_line(fields, 200))?;
-                    }
+                    write!(writer, "[{}] ", single_line(fields, 200))?;
                 }
             }
         }

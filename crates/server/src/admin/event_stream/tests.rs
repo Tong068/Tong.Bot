@@ -277,9 +277,7 @@ async fn real_http_snapshot_and_live_log_share_identity_without_replaying_histor
         .publish("message", json!({"text":"synthetic","accountId":"one"}));
     let mut received = String::new();
     let log = loop {
-        received.push_str(
-            &String::from_utf8(response.chunk().await.unwrap().unwrap().to_vec()).unwrap(),
-        );
+        received.push_str(std::str::from_utf8(&response.chunk().await.unwrap().unwrap()).unwrap());
         let found = received
             .split("\n\n")
             .filter_map(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))

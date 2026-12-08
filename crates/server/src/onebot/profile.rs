@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(error["wording"], "PROFILE_DENIED");
         let error = super::super::progress::run(
             std::time::Duration::from_millis(10),
-            login(42, true, None, || std::future::pending()),
+            login(42, true, None, std::future::pending),
         )
         .await
         .unwrap_err();

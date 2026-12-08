@@ -73,18 +73,25 @@ async fn wait_for(account: &Account, online: bool) {
 }
 
 async fn run_case(case: Case) {
+    run_case_profile(case, core::profile::Profile::Linux).await;
+}
+
+async fn run_case_profile(case: Case, profile: core::profile::Profile) {
     let f = fixture::fixture().await;
+    f.state.lock().unwrap().profile = profile;
     f.state.lock().unwrap().cached_token = case == Case::CachedToken;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private/account");
     let store = Store::acquire(&root).unwrap();
     let mut value = super::session_tests::session_fixture();
+    value["profile"] = profile.id().into();
+    value["ssoAppId"] = profile.sub_app_id().into();
     value["d2Key"] = hex::encode(KEY).into();
     value["ticketTlvs"]["773"] = value["d2Key"].clone();
     if case.fallback() && case != Case::MissingA1 {
         value["ticketTlvs"]["262"] = "03".into();
     }
-    let mut device = crate::device::Device::generate("fixture").unwrap();
+    let mut device = crate::device::Device::generate_profile(profile, "fixture").unwrap();
     device.device_id = DEVICE.into();
     device.device_name = value["deviceName"].as_str().unwrap().into();
     if case == Case::WrongDevice {
@@ -105,6 +112,7 @@ async fn run_case(case: Case) {
         endpoint,
         fixture::UIN.to_string(),
     );
+    account = Account::for_profile(account, profile);
     Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
     let observer = account.clone();
     let sign_state = f.state.clone();
@@ -123,7 +131,7 @@ async fn run_case(case: Case) {
         let mut refreshed = false;
         let mut online_once = false;
         loop {
-            let (seq, cmd, body) = request(&mut peer).await;
+            let (seq, cmd, body) = request_profile(&mut peer, profile).await;
             commands.push(cmd.clone());
             let mut code = 0;
             let mut uin = fixture::UIN;
@@ -548,6 +556,12 @@ async fn online_signer_restart_and_outage_recover_without_restarting_bot() {
 }
 
 async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String, Vec<u8>) {
+    request_profile(peer, core::profile::Profile::Linux).await
+}
+async fn request_profile(
+    peer: &mut tokio::net::TcpStream,
+    profile: core::profile::Profile,
+) -> (u32, String, Vec<u8>) {
     let n = peer.read_u32().await.unwrap() as usize;
     let mut raw = vec![0; n - 4];
     peer.read_exact(&mut raw).await.unwrap();
@@ -577,7 +591,7 @@ async fn request(peer: &mut tokio::net::TcpStream) -> (u32, String, Vec<u8>) {
     let mut r = Reader::new(&plain);
     let mut h = Reader::new(r.sized32().unwrap());
     let seq = h.u32().unwrap();
-    assert_eq!(h.u32().unwrap(), 537403759);
+    assert_eq!(h.u32().unwrap(), profile.sub_app_id());
     h.bytes(16).unwrap();
     h.sized32().unwrap();
     let command = String::from_utf8(h.sized32().unwrap().to_vec()).unwrap();
@@ -695,4 +709,17 @@ fn easy_reply(body: &[u8], rejected: bool) -> Vec<u8> {
         3,
         core::security::encrypt(&[9; 32], &[2; 12], &plain).unwrap(),
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linux_55173_saved_recovery_security_and_restart() {
+    for case in [
+        Case::FreshToken,
+        Case::Expired,
+        Case::RestartSigner,
+        Case::SecurityRejected,
+        Case::ReconnectOnline,
+    ] {
+        run_case_profile(case, core::profile::Profile::Linux55173).await;
+    }
 }

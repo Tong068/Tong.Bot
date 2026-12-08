@@ -222,12 +222,7 @@ fn restore_quote_tree(
             },
             None,
         )?;
-        let mut preview = original["message"]
-            .as_array()
-            .ok_or_else(bad)?
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut preview = original["message"].as_array().ok_or_else(bad)?.to_vec();
         restore_quote_tree(root, &mut preview, depth + 1, path)?;
         path.pop();
         let data = &mut part["data"];
@@ -312,6 +307,8 @@ fn validate_tree(
     }
     Ok(())
 }
+// Wire operation fields remain explicit at this protocol boundary.
+#[allow(clippy::too_many_arguments)]
 async fn encode_tree(
     app: &App,
     r: &Record,
@@ -509,7 +506,7 @@ fn decode_tree(
         {
             message["target_id"] = target.into();
         }
-        if let Some(sequence) = m.sequence.parse::<u32>().ok() {
+        if let Ok(sequence) = m.sequence.parse::<u32>() {
             message["message_seq"] = sequence.into();
         }
         for part in message["message"].as_array_mut().unwrap() {
@@ -1545,7 +1542,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let valid = json!({"type":"node","data":{"user_id":9,"nickname":"n","time":u32::MAX,"content":"hello"}});
-        assert!(validate_tree(&[valid.clone()], root.path(), true, 0, &mut 0).is_ok());
+        assert!(validate_tree(std::slice::from_ref(&valid), root.path(), true, 0, &mut 0).is_ok());
         for (key, value) in [
             ("time", json!(-1)),
             ("time", json!(u64::from(u32::MAX) + 1)),
