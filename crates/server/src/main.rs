@@ -77,6 +77,7 @@ async fn serve(args: Args) -> tong_runtime::core::Result<std::process::ExitCode>
         code: "LISTEN_FAILED",
     })?;
     app.log_started(address);
+    app.manager.as_ref().unwrap().restore_running().await;
     let close = app.clone();
     let stop = app.stop.clone();
     axum::serve(listener, router(app))

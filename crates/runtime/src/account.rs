@@ -341,6 +341,15 @@ impl Account {
         Arc::get_mut(&mut account).expect("new account").profile = profile;
         account
     }
+    #[cfg(test)]
+    pub(crate) fn with_test_peer(
+        mut account: Arc<Self>,
+        address: std::net::SocketAddr,
+    ) -> Arc<Self> {
+        assert!(address.ip().is_loopback());
+        Arc::get_mut(&mut account).unwrap().address = address.to_string();
+        account
+    }
     pub fn uptime(&self) -> u64 {
         self.created.elapsed().as_secs()
     }

@@ -386,6 +386,7 @@ async fn run() -> std::process::ExitCode {
             .layer(axum::extract::DefaultBodyLimit::max(2*1024*1024+1024)).layer(middleware::from_fn_with_state(app.clone(),boundary));
         let listener=tokio::net::TcpListener::bind(("127.0.0.1",a.port)).await.map_err(|_|Error{code:"LISTEN_FAILED"})?;
         tracing::info!(operation="startup",code="CLIENT_READY",role="protocol-client",qq_connection_role="client",ticket_owner="client",message_content=a.log_messages,version=env!("CARGO_PKG_VERSION"),build=option_env!("TONG_BUILD_ID").unwrap_or("unidentified-local-build"),log_filter=%tong_runtime::logging::level(),address=%listener.local_addr().unwrap());
+        control.manager.as_ref().unwrap().restore_running().await;
         axum::serve(listener,router).with_graceful_shutdown(async move{#[cfg(unix)]{let mut term=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();tokio::select!{_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{},_=stop.cancelled()=>{}}}#[cfg(not(unix))]{tokio::select!{_=tokio::signal::ctrl_c()=>{},_=stop.cancelled()=>{}}}stop.cancel();if let Err(e)=control.close().await{tracing::error!(operation="shutdown",code=e.code);}
         tracing::info!(operation="shutdown",code="CLIENT_CLOSED",dropped_log_lines=tong_runtime::logging::dropped());}).await.map_err(|_|Error{code:"HTTP_SERVE_FAILED"})?;
         let restart=restart_accounts.lock().await.take();

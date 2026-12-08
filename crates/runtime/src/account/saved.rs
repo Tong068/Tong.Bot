@@ -102,15 +102,52 @@ impl Account {
         self.events.set_log_uin(&session.uin);
         self.state("restoring", "SAVED_TICKETS_CONNECTING").await;
         let generation = self.status.lock().await.generation + 1;
-        let (signer, connection) = Box::pin(crate::login::restore(
-            store,
-            self.endpoint.as_ref().unwrap(),
-            &session,
-            cancel,
-            generation,
-            &self.address,
-        ))
-        .await?;
+        let mut delay = 1;
+        let (signer, connection) = loop {
+            let result = crate::remote::cancellable(cancel, async {
+                let endpoint = self.endpoint.as_ref().unwrap();
+                let device = crate::device::Device::load(store)?;
+                // Reconcile a lost creation/close receipt before opening a new
+                // owner. A retry must not steal an existing signing context.
+                endpoint.settle_creation(&device).await?;
+                Box::pin(crate::login::restore(
+                    store,
+                    endpoint,
+                    &session,
+                    cancel,
+                    generation,
+                    &self.address,
+                ))
+                .await
+            })
+            .await;
+            match result {
+                Ok(ready) => break ready,
+                Err(_) if cancel.is_cancelled() => return Ok(()),
+                Err(error)
+                    if crate::remote::recoverable(error.code)
+                        || matches!(
+                            error.code,
+                            "CONNECT_FAILED"
+                                | "CONNECT_TIMEOUT"
+                                | "CONNECTION_CLOSED"
+                                | "FRAME_TIMEOUT"
+                                | "REQUEST_TIMEOUT"
+                                | "SIGNING_SERVER_TIMEOUT"
+                        ) =>
+                {
+                    self.state("restoring", error.code).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                    }
+                    delay = (delay * 2).min(30);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        // Retry only the anonymous preparation above. Once QQ registration or
+        // ticket fallback starts, keep the existing bounded recovery semantics.
         let mut signer = Some(signer);
         let mut connection = Some(connection);
         // This flag stays false once any socket has verified a D2 heartbeat.
