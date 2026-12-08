@@ -255,7 +255,7 @@ async fn add(app: &App, r: &Record, os: &str, p: &Value) -> Result<Value, Value>
         })
         .as_ref()
         .map_err(|_| failed(100, "HIGHWAY_HTTP_IO"))?;
-    let (host, port) = &session.servers[0];
+    let mut server = 0;
     for (i, chunk) in data.chunks(1024 * 1024).enumerate() {
         if account.status().await.generation != generation {
             return Err(failed(100, "MEDIA_CONNECTION_CHANGED"));
@@ -263,20 +263,8 @@ async fn add(app: &App, r: &Record, os: &str, p: &Value) -> Result<Value, Value>
         let offset = i * 1024 * 1024;
         let sequence = i as u32 + 1;
         let request = frame(r, &image, &id, ticket, offset, sequence, chunk);
-        let response = client
-            .post(format!(
-                "http://{host}:{port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={}",
-                r.uin
-            ))
-            .header("Accept-Encoding", "identity")
-            .body(request)
-            .send()
-            .await
-            .map_err(|_| {
-                let mut e = failed(100, "HIGHWAY_HTTP_IO");
-                e["delivery"] = "unknown".into();
-                e
-            })?;
+        let response =
+            highway::post(client, &session.servers, &mut server, &r.uin, request).await?;
         core::media::acknowledgment(
             &media::bounded(response, 1024 * 1024).await?,
             image.size,

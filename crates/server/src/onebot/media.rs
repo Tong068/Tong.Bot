@@ -52,7 +52,7 @@ pub(super) async fn highway(
         .await
         .map_err(request_error)?;
     let session = wire::session_response(&response.body).map_err(operations::business_error)?;
-    let (host, port) = &session.servers[0];
+    let mut server = 0;
     static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
         std::sync::OnceLock::new();
     let client = HTTP
@@ -85,20 +85,7 @@ pub(super) async fn highway(
             offset,
             chunk,
         );
-        let response = client
-            .post(format!(
-                "http://{host}:{port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={}",
-                r.uin
-            ))
-            .header("Accept-Encoding", "identity")
-            .body(frame)
-            .send()
-            .await
-            .map_err(|_| {
-                let mut e = failed(100, "HIGHWAY_HTTP_IO");
-                e["delivery"] = "unknown".into();
-                e
-            })?;
+        let response = highway::post(client, &session.servers, &mut server, &r.uin, frame).await?;
         wire::acknowledgment(
             &bounded(response, 1024 * 1024)
                 .await

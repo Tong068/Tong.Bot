@@ -6,11 +6,28 @@ pub(super) async fn stage(
     r: &Record,
     source: &str,
 ) -> Result<(file_upload::Staged, transcode::Video), Value> {
+    stage_with_cover(app, r, source, None).await
+}
+async fn stage_with_cover(
+    app: &App,
+    r: &Record,
+    source: &str,
+    cover: Option<&str>,
+) -> Result<(file_upload::Staged, transcode::Video), Value> {
     let root = app.manager.as_ref().unwrap().root_for(r);
+    let thumbnail = if let Some(cover) = cover {
+        let bytes = media::load_image(app, r, cover).await?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(failed(100, "VIDEO_THUMBNAIL_LIMIT"));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
     let staged = file_upload::stage(app, r, source, "").await?;
     // Upload the original video, as other QQ adapters do. Probing and extracting
     // a cover must not turn HEVC/AV1 or other containers into a full transcode.
-    let metadata = transcode::video(&root, &staged.path).await?;
+    let metadata = transcode::video(&root, &staged.path, thumbnail).await?;
     Ok((staged, metadata))
 }
 pub(super) async fn prepare(
@@ -30,16 +47,12 @@ pub(super) async fn prepare(
     let root = manager.root_for(r);
     let account = manager.account(Some(r.id)).await.map_err(from_error)?;
     let generation = account.status().await.generation;
-    let (mut staged, metadata) = stage(app, r, source).await?;
-    let thumbnail = if let Some(source) = part["data"]["cover"]
+    let cover = part["data"]["cover"]
         .as_str()
         .or_else(|| part["data"]["thumb"].as_str())
-        .filter(|s| !s.is_empty())
-    {
-        media::load_image(app, r, source).await?
-    } else {
-        metadata.thumbnail
-    };
+        .filter(|s| !s.is_empty());
+    let (mut staged, metadata) = stage_with_cover(app, r, source, cover).await?;
+    let thumbnail = metadata.thumbnail;
     if thumbnail.len() > 1024 * 1024 {
         return Err(failed(100, "VIDEO_THUMBNAIL_LIMIT"));
     }
@@ -215,6 +228,35 @@ mod tests {
             );
             assert_original(&app, &record, &input).await;
         }
+        // Metadata can be readable even when this machine cannot decode frames.
+        // An explicit cover must allow that original video to be staged anyway.
+        let undecodable = temp.path().join("undecodable.mp4");
+        let source = include_bytes!("../../../core/tests/fixtures/media/undecodable.mp4");
+        tokio::fs::write(&undecodable, source).await.unwrap();
+        assert!(
+            stage(&app, &record, undecodable.to_str().unwrap())
+                .await
+                .is_err()
+        );
+        let cover = temp.path().join("cover.png");
+        let png = include_bytes!("../../../core/tests/fixtures/media/still.png");
+        tokio::fs::write(&cover, png).await.unwrap();
+        let (mut staged, metadata) = stage_with_cover(
+            &app,
+            &record,
+            undecodable.to_str().unwrap(),
+            Some(cover.to_str().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(metadata.thumbnail, png);
+        assert_eq!(
+            (metadata.width, metadata.height, metadata.duration),
+            (64, 48, 1)
+        );
+        let mut bytes = Vec::new();
+        staged.file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, source);
         // Also exercise a real incident sample without adding private media to Git.
         if let Some(input) = std::env::var_os("TONG_TEST_VIDEO_INPUT") {
             assert_original(&app, &record, std::path::Path::new(&input)).await;

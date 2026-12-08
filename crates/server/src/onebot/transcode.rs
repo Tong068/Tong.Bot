@@ -52,25 +52,21 @@ async fn run(name: &str, args: &[&OsStr]) -> Result<(), Value> {
     Ok(())
 }
 /// Normalize still-image formats that QQ's upload metadata cannot describe.
-/// Existing PNG/JPEG/GIF bytes (including animated GIF) keep their identity.
-/// Multi-frame inputs are rejected instead of silently sending the first frame.
+/// Native PNG/JPEG/GIF/WebP/BMP/TIFF bytes keep their identity, including animation.
+/// For formats requiring conversion, reject multi-frame inputs rather than flattening them.
 pub(super) async fn image(root: &Path, source: Vec<u8>) -> Result<Vec<u8>, Value> {
     match core::media::image(&source) {
         Ok(_) => return Ok(source),
         Err(e) if e.code == "IMAGE_FORMAT_UNSUPPORTED" => {}
         Err(e) => return Err(from_error(e)),
     }
-    let bitmap = source.starts_with(b"BM")
-        || source.starts_with(b"II\x2a\0")
-        || source.starts_with(b"MM\0\x2a")
-        || (source.starts_with(b"RIFF") && source.get(8..12) == Some(b"WEBP"))
-        || (source.get(4..8) == Some(b"ftyp")
-            && source.get(8..12).is_some_and(|brand| {
-                matches!(
-                    brand,
-                    b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1"
-                )
-            }));
+    let bitmap = source.get(4..8) == Some(b"ftyp")
+        && source.get(8..12).is_some_and(|brand| {
+            matches!(
+                brand,
+                b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1"
+            )
+        });
     if !bitmap {
         return Err(failed(100, "IMAGE_FORMAT_UNSUPPORTED"));
     }
@@ -324,7 +320,11 @@ pub(super) struct Video {
     pub duration_ms: u64,
     pub thumbnail: Vec<u8>,
 }
-pub(super) async fn video(root: &Path, input: &Path) -> Result<Video, Value> {
+pub(super) async fn video(
+    root: &Path,
+    input: &Path,
+    thumbnail: Option<Vec<u8>>,
+) -> Result<Video, Value> {
     let directory = tempfile::tempdir_in(root).map_err(|_| failed(100, "MEDIA_CODEC_IO"))?;
     let output = directory.path().join("probe.json");
     let mut args = [
@@ -376,7 +376,20 @@ pub(super) async fn video(root: &Path, input: &Path) -> Result<Video, Value> {
     {
         return Err(failed(100, "VIDEO_METADATA_INVALID"));
     }
-    let output = directory.path().join("cover.jpg");
+    let thumbnail = match thumbnail {
+        Some(bytes) => bytes,
+        None => video_thumbnail(directory.path(), input).await?,
+    };
+    Ok(Video {
+        width: width as u32,
+        height: height as u32,
+        duration: duration.ceil() as u32,
+        duration_ms: (duration * 1000.0).round() as u64,
+        thumbnail,
+    })
+}
+async fn video_thumbnail(directory: &Path, input: &Path) -> Result<Vec<u8>, Value> {
+    let output = directory.join("cover.jpg");
     let mut args = [
         "-nostdin",
         "-v",
@@ -413,14 +426,34 @@ pub(super) async fn video(root: &Path, input: &Path) -> Result<Video, Value> {
     {
         return Err(failed(100, "VIDEO_THUMBNAIL_LIMIT"));
     }
-    let thumbnail = tokio::fs::read(output)
+    tokio::fs::read(output)
         .await
-        .map_err(|_| failed(100, "MEDIA_CODEC_IO"))?;
-    Ok(Video {
-        width: width as u32,
-        height: height as u32,
-        duration: duration.ceil() as u32,
-        duration_ms: (duration * 1000.0).round() as u64,
-        thumbnail,
-    })
+        .map_err(|_| failed(100, "MEDIA_CODEC_IO"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_images_bypass_codecs_and_preserve_all_frames() {
+        let root = tempfile::tempdir().unwrap();
+        // Any attempt to create codec scratch files here must fail.
+        let absent = root.path().join("must-not-be-created");
+        for original in [
+            include_bytes!("../../../core/tests/fixtures/media/still.png").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/still.jpg").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/animated.gif").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/lossy.webp").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/lossless.webp").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/animated.webp").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/still.bmp").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/still.tiff").as_slice(),
+            include_bytes!("../../../core/tests/fixtures/media/pages.tiff").as_slice(),
+        ] {
+            let result = image(&absent, original.to_vec()).await.unwrap();
+            assert_eq!(result, original);
+        }
+        assert!(!absent.exists());
+    }
 }

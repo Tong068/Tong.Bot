@@ -23,6 +23,7 @@ mod group_admin;
 mod group_file;
 mod group_info;
 mod group_web;
+mod highway;
 mod history;
 mod interactions;
 mod legacy;

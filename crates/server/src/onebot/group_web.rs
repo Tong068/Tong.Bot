@@ -372,6 +372,9 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
                 let metadata = core::media::image(&image).map_err(from_error)?;
                 let mime = match metadata.format {
                     1001 => "image/png",
+                    1002 => "image/webp",
+                    1005 => "image/bmp",
+                    1006 => "image/tiff",
                     2000 => "image/gif",
                     _ => "image/jpeg",
                 };

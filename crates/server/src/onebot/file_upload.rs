@@ -99,7 +99,7 @@ pub(super) async fn upload(
         .map_err(request_error)?;
     let session =
         core::media::session_response(&response.body).map_err(operations::business_error)?;
-    let (host, port) = &session.servers[0];
+    let mut server = 0;
     static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
         std::sync::OnceLock::new();
     let client = HTTP
@@ -138,20 +138,7 @@ pub(super) async fn upload(
             offset,
             &chunk,
         );
-        let response = client
-            .post(format!(
-                "http://{host}:{port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={}",
-                r.uin
-            ))
-            .header("Accept-Encoding", "identity")
-            .body(frame)
-            .send()
-            .await
-            .map_err(|_| {
-                let mut error = failed(100, "HIGHWAY_HTTP_IO");
-                error["delivery"] = "unknown".into();
-                error
-            })?;
+        let response = highway::post(client, &session.servers, &mut server, &r.uin, frame).await?;
         core::media::acknowledgment(
             &media::bounded(response, 1024 * 1024).await?,
             staged.info.size,

@@ -5,6 +5,7 @@ use crate::{
     message_actions::{nested, rows, scalar, success, text},
 };
 use md5::{Digest, Md5};
+mod image_metadata;
 pub mod legacy_ptt;
 pub mod legacy_video;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -438,6 +439,8 @@ pub fn image(data: &[u8]) -> Result<Image> {
             dim.ok_or(Error {
                 code: "IMAGE_FORMAT",
             })?
+        } else if let Some(metadata) = image_metadata::extended(data)? {
+            metadata
         } else {
             return Err(Error {
                 code: "IMAGE_FORMAT_UNSUPPORTED",
@@ -626,12 +629,12 @@ pub fn video_request(
             u(1, image.size.into()),
             b(2, hex::encode(&image.md5)),
             b(3, hex::encode(&image.sha1)),
-            b(4, if video_file { "video.mp4" } else { "cover.jpg" }),
+            b(4, if video_file { "video.mp4" } else { &image.name }),
             b(
                 5,
                 [
                     u(1, if video_file { 2 } else { 1 }),
-                    u(2, 0),
+                    u(2, if video_file { 0 } else { image.format.into() }),
                     u(3, 0),
                     u(4, 0),
                 ]
