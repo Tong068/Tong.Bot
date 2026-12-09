@@ -7,6 +7,19 @@ export const CONNECTION_KINDS: { kind: ConnectionKind; title: string; descriptio
   { kind: 'http_post', title: 'HTTP 上报', description: '将此账号的事件发送到应用的 HTTP 接收地址。' },
 ];
 export const isListener = (kind: ConnectionKind) => kind === 'http_api' || kind === 'forward_ws';
+/** A reverse WS connection stored for every present and future account. */
+export const GLOBAL_INSTANCE_ID = '*';
+export const GLOBAL_SCOPE_LABEL = '全局 · 所有账号';
+export const supportsGlobalScope = (kind: ConnectionKind) => kind === 'reverse_ws';
+export const isGlobalScope = (value: Pick<ConnectionFields, 'kind' | 'instanceId'>) => value.instanceId === GLOBAL_INSTANCE_ID && supportsGlobalScope(value.kind);
+/** Never keeps the global scope on a kind that cannot be global. */
+export function defaultInstanceId(kind: ConnectionKind, instanceId: string, accountIds: string[]) {
+  if (instanceId !== GLOBAL_INSTANCE_ID || supportsGlobalScope(kind)) return instanceId;
+  return accountIds[0] ?? '';
+}
+export function switchConnectionKind(fields: ConnectionFields, kind: ConnectionKind, accountIds: string[]): ConnectionFields {
+  return { ...connectionDefaults(kind, defaultInstanceId(kind, fields.instanceId, accountIds)), name: fields.name, enabled: fields.enabled };
+}
 export function connectionDefaults(kind: ConnectionKind, instanceId = ''): ConnectionFields {
   return { name: '', instanceId, kind, enabled: false, host: '127.0.0.1', port: kind === 'forward_ws' ? 3002 : 3001, url: '', heartbeatSeconds: 15, reconnectSeconds: 3, requestTimeoutSeconds: 15, reportSelfMessage: true };
 }
@@ -44,8 +57,10 @@ export function createConnectionInput(fields: ConnectionFields, token: SecretEdi
   };
 }
 export function validateConnection(input: ConnectionInput): string {
-  if (!input.name.trim() || input.name.length > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(input.name)) return '连接名称需为 1–64 个字符，不能含控制字符，同一账号内不可重复。';
-  if (!input.instanceId) return '请选择所属账号。';
+  if (!input.name.trim() || input.name.length > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(input.name)) return '连接名称需为 1–64 个字符，不能含控制字符，同一配置范围内不可重复。';
+  if (input.instanceId === GLOBAL_INSTANCE_ID) {
+    if (!supportsGlobalScope(input.kind)) return '只有反向 WS 连接可以配置为全局（所有账号），其他类型必须选择具体账号。';
+  } else if (!input.instanceId) return supportsGlobalScope(input.kind) ? '请选择所属账号，或选择“全局 · 所有账号”。' : '请选择所属账号。';
   if (isListener(input.kind)) {
     if (!validListenHost(input.host)) return '监听地址必须是 IPv4 或 IPv6，不包含协议、端口或路径。';
     if (!Number.isInteger(input.port) || input.port < 1024 || input.port > 65535) return '监听端口必须在 1024–65535 之间。';

@@ -112,6 +112,21 @@ describe('overview and contextual navigation', () => {
     expect(overviewCounts(null, null)).toEqual({ online: undefined, enabled: undefined, available: undefined });
     expect(overviewCounts([instance], [connection, { ...connection, id: 'bad', status: { state: 'error' } }, { ...connection, id: 'off', enabled: false }])).toEqual({ online: 1, enabled: 2, available: 1 });
   });
+  it('counts a partially connected global connection as available in the overview', () => {
+    const partial: ConnectionView = {
+      ...connectionDefaults('reverse_ws', '*'), id: 'global', name: '全局入口', enabled: true,
+      hasAccessToken: false, hasHttpSecret: false, revision: 1,
+      status: { id: 'global', instanceId: '*', transport: 'reverse_ws', state: 'partial', connected: true, healthy: false, accountCount: 2, onlineCount: 2, connectedCount: 1 },
+    };
+    expect(overviewCounts([instance], [partial])).toEqual({ online: 1, enabled: 1, available: 1 });
+    render(<Overview instances={[instance]} connections={[partial]} sign={null} signError="" live={live} />);
+    const available = screen.getByRole('link', { name: /可用连接/ });
+    expect(available.querySelector('strong')).toHaveTextContent('1');
+    expect(screen.getByText('部分连接')).toBeInTheDocument();
+    const link = screen.getByRole('link', { name: /全局入口/ });
+    expect(link).toHaveTextContent('部分连接');
+    expect(link.querySelector('.badge')).toHaveClass('good');
+  });
   it('shows real summaries and links each account to the corresponding filtered page', () => {
     render(<Overview instances={[instance]} connections={[connection]} sign={null} signError="" live={live} />);
     expect(screen.getByRole('link', { name: /测试账号/ })).toHaveAttribute('href', '#accounts?account=one');

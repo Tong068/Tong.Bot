@@ -55,6 +55,10 @@ export interface NodeStatus {
   id?: string; name?: string; kind?: string; type?: string; state?: string; status?: string;
   configured?: boolean; healthy?: boolean; connected?: boolean; error?: string | null;
   transport?: string; instanceId?: string | null;
+  /** Global reverse WS rows report a per-account summary; use `accounts` for exact-account logic. */
+  connectionId?: string; accountName?: string; uin?: string; online?: boolean;
+  accounts?: NodeStatus[]; accountCount?: number; onlineCount?: number; connectedCount?: number;
+  waitingCount?: number; errorCount?: number; connections?: number;
   [key: string]: unknown;
 }
 export type ConnectionKind = 'http_api' | 'forward_ws' | 'reverse_ws' | 'http_post';

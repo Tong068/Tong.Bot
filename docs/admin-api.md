@@ -31,9 +31,9 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/logs` | GET 当前内存 QQ 消息日志快照（最近 128 条保留协议事件中的消息部分） |
 | `/streams/status` | GET 实时流缓冲容量、回放能力和内存快照保留策略 |
 | `/audit` | GET 动作、结果和脱敏账号；不含正文、密码或票据 |
-| `/nodes` | GET 实际 OneBot 节点状态；不含凭据 |
-| `/onebot/connections` | GET 网页连接配置及状态；POST 新增连接并应用 |
-| `/onebot/connections/{id}` | PUT 完整配置加 revision；DELETE `{revision}`，关闭并删除节点 |
+| `/nodes` | GET 实际 OneBot 节点状态；全局连接按账号展开，不含凭据 |
+| `/onebot/connections` | GET 网页连接配置及状态（全局配置只返回一条汇总）；POST 新增连接并应用 |
+| `/onebot/connections/{id}` | PUT 完整配置加 revision；DELETE `{revision}`，关闭并删除此配置对应的连接 |
 | `/instances/{id}/export` | POST `{password,stopSource:true}`，停止并挂起源账号，下载 Tong Envelope `.tongaccount` |
 | `/migration/preview` | POST multipart `file`、`password`，验证后返回 10 分钟会话绑定 previewId |
 | `/migration/import` | POST `{previewId}`；只创建新实例，QQ 或设备冲突会拒绝，不覆盖 |
@@ -58,8 +58,25 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 
 ## 网页 OneBot 配置契约
 
-写入字段：`name, instanceId, kind, enabled, host, port, url, accessToken?, httpSecret?, heartbeatSeconds, reconnectSeconds, requestTimeoutSeconds, reportSelfMessage`。更新必须带当前 `revision`，新建禁止传 revision；服务端生成 id。kind 为 `http_api | forward_ws | reverse_ws | http_post`，创建后不变。
+写入字段：`name, instanceId, kind, enabled, host, port, url, accessToken?, httpSecret?, heartbeatSeconds, reconnectSeconds, requestTimeoutSeconds, reportSelfMessage`。更新必须带当前 `revision`，新建禁止传 revision；服务端生成 id。kind 为 `http_api | forward_ws | reverse_ws | http_post`，创建后不变。`instanceId` 为账号 UUID；仅 `reverse_ws` 可以使用 `"*"`，表示所有现有和未来账号。
 
-`accessToken` / `httpSecret` 省略保留旧值，传空字符串请求清空，null 拒绝。所有连接类型的 `accessToken` 均可选，不设最小或最大长度；填写时仅支持可见 ASCII 字符，不含空格。未设置 token 的 HTTP API / 正向 WS 不要求认证，反向 WS / HTTP 上报不发送 Authorization 头。响应只包含 `hasAccessToken`、`hasHttpSecret`，不会包含秘密原值；`status` 为对应节点真实运行状态。节点列表、保存、更新均返回同一安全 DTO。
+全局反向 WS 的 POST 示例：
 
-`ONEBOT_REVISION_CONFLICT`、`ONEBOT_PORT_CONFLICT`、`ONEBOT_NAME_CONFLICT` 返回 409；未找到节点返回 404；非法输入返回 400。OneBot 连接数量不设固定上限，连接配置文件也不设总大小上限，实际容量取决于机器资源。写入失败不修改内存配置或运行实例。已落盘但监听启动失败时保存返回节点 error 状态，可编辑修复；保存成功不等于连接成功。详情见 [网页配置说明](onebot-web-config.md)。
+```json
+{
+  "name": "共享机器人应用",
+  "instanceId": "*",
+  "kind": "reverse_ws",
+  "enabled": true,
+  "url": "wss://bot.example/onebot",
+  "accessToken": "optional-token"
+}
+```
+
+全局配置允许在零账号时创建。启用、修改、停用和删除会应用到所有账号，但各账号只在真实上线后建立自己的连接；新建/导入账号自动继承配置，不自动启动 QQ。账号专属配置仍共存，删除账号只撤销该账号的连接。可在保持 kind 不变的情况下，将反向 WS 配置在账号 UUID 与 `"*"` 之间切换。
+
+全局响应的 `status` 包含 `accounts`（逐账号状态）、`accountCount, onlineCount, connectedCount, waitingCount, errorCount, connections`。汇总 `connected` 表示至少一个账号已连接；`healthy` 仅在有在线账号且所有在线账号均已连接时为 true。`state` 可以为 `partial`，表示部分在线账号已连接。`/nodes` 返回逐账号状态而非全局汇总，`instanceId` 始终是具体账号 UUID；全局节点的 `id` 为 `global:{connectionId}:{instanceId}`，`connectionId` 指向原配置，避免多账号节点 ID 冲突。
+
+`accessToken` / `httpSecret` 省略保留旧值，传空字符串请求清空。所有连接类型的 `accessToken` 均可选，不设最小或最大长度；填写时仅支持可见 ASCII 字符，不含空格。未设置 token 的 HTTP API / 正向 WS 不要求认证，反向 WS / HTTP 上报不发送 Authorization 头。响应只包含 `hasAccessToken`、`hasHttpSecret`，不会包含秘密原值；`status` 为对应节点真实运行状态。节点列表、保存、更新均返回同一安全 DTO。
+
+`ONEBOT_REVISION_CONFLICT`、`ONEBOT_PORT_CONFLICT`、`ONEBOT_NAME_CONFLICT` 返回 409；未找到节点返回 404；请求格式错误返回 400，参数校验失败返回 422。全局配置使用其他 kind 时返回 `ONEBOT_GLOBAL_REVERSE_WS_ONLY`（422），包括未启用的配置。名称在同一账号或全局范围下唯一。OneBot 连接数量不设固定上限，连接配置文件也不设总大小上限，实际容量取决于机器资源。保存失败时回滚已尝试的账号配置和连接；未改变的连接不重启。离线保存不占用端口，上线后若启动失败，通过节点 error 状态报告；保存成功不等于连接成功。详情见 [网页配置说明](onebot-web-config.md)。
