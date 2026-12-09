@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Download, Trash2, Pencil, Play, Plus, QrCode, RefreshCw, RotateCcw, Square, Upload, Users } from 'lucide-react';
 import { api, ApiError, download, errorText, statusError } from './api';
 import { Badge, Empty, Field, Modal, Notice, useOperation } from './ui';
@@ -12,17 +12,26 @@ export function deviceEditable(instance: InstanceStatus) {
 export function signMissing(instance: InstanceStatus, nodes: NodeStatus[]) {
   return instance.signConfigured === false || /SIGN.*(NOT_CONFIGURED|MISSING)|SIGN_NOT_SET/i.test(instance.error ?? '') || nodes.some(node => /sign/i.test(String(node.kind ?? node.type ?? node.id ?? '')) && node.configured === false);
 }
+function requiresQrLogin(code?: string | null) {
+  return ['SSO_AUTHENTICATION_MISMATCH', 'LOGIN_QR_REQUIRED', 'TONG_SIGN_FRESH_QR_REQUIRED'].includes(code ?? '');
+}
 export function Accounts({ instances, nodes, refresh, loading, unavailable = false, initialAccount = '', sign }: { instances: InstanceStatus[]; nodes: NodeStatus[]; refresh: () => Promise<void>; loading: boolean; unavailable?: boolean; initialAccount?: string; sign?: SignStatus | null }) {
   const [search, setSearch] = useState(initialAccount); const [only, setOnly] = useState('all');
-  const [modal, setModal] = useState<{ mode: 'create' | 'edit' | 'qr' | 'export' | 'import' | 'stop' | 'delete'; id?: string } | null>(null);
+  const [modal, setModal] = useState<{ mode: 'create' | 'edit' | 'qr' | 'export' | 'import' | 'stop' | 'delete'; id?: string; renew?: boolean } | null>(null);
   const [starting, setStarting] = useState<string | null>(null); const [startError, setStartError] = useState('');
   const [success, setSuccess] = useState(''); const op = useOperation();
   const selected = instances.find(item => item.id === modal?.id);
   const filtered = instances.filter(item => (only === 'all' || (only === 'online' ? item.online : !item.online)) && `${item.displayName} ${item.nickname} ${item.uin} ${item.id}`.toLowerCase().includes(search.toLowerCase()));
-  const start = (id: string) => void op.run(async () => {
-    setStarting(id); setStartError(''); setModal({ mode: 'qr', id });
-    try { await api.command(id, 'start'); setStarting(null); await refresh(); }
-    catch (cause) { setStartError(errorText(cause)); throw cause; }
+  const start = (id: string, renew = false) => void op.run(async () => {
+    setStarting(id); setStartError(''); setModal({ mode: 'qr', id, renew });
+    try { await api.command(id, renew ? 'renew-qr' : 'start'); setStarting(null); await refresh(); }
+    catch (cause) {
+      setStartError(errorText(cause));
+      if (requiresQrLogin(cause instanceof ApiError ? cause.code : cause instanceof Error ? cause.message : null)) {
+        setModal(current => current?.mode === 'qr' && current.id === id ? { ...current, renew: true } : current);
+      }
+      throw cause;
+    }
     finally { setStarting(null); }
   });
   const done = async (message: string) => { setModal(null); setSuccess(message); await refresh(); };
@@ -33,15 +42,18 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
     {loading && !instances.length ? <div className="loading">正在载入账号…</div> : unavailable ? <Empty title="账号数据暂不可用">请重试读取账号，恢复后会自动显示最新状态。</Empty> : !filtered.length ? <Empty title={instances.length ? '没有符合条件的账号' : '创建你的第一个实例'}>{instances.length ? '调整搜索或状态筛选后重试。' : '选择 QQ 协议，设置设备名称，然后使用手机 QQ 扫码登录。'}</Empty> :
       <div className="table-container" role="region" aria-label="账号与实例列表" tabIndex={0}><table className="account-table"><caption className="sr-only">账号连接与认证状态</caption><thead><tr>{['账号', 'QQ 连接', '签名 / 认证', 'OneBot', '协议 / 设备', '操作'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{filtered.map(item => <tr key={item.id}>
         <th scope="row"><div className="account-cell"><span className="account-avatar" aria-hidden="true">{(item.nickname || item.displayName).slice(0, 1)}</span><span><strong>{item.displayName}</strong><small>{item.uin ? `${item.nickname || 'QQ'} · ${item.uin}` : '尚未绑定 QQ'}</small></span></div>{item.error && <p className="row-error">{statusError(item.error)}</p>}</th>
-        <td data-label="QQ 连接"><Badge tone={item.transferSuspended ? 'warn' : item.online ? 'good' : item.error ? 'bad' : 'neutral'}>{item.transferSuspended ? '迁移已导出' : stateName(item.state)}</Badge><small>{item.transferSuspended ? '本机登录已暂停' : item.online ? '已登录' : item.connected ? '已连接 · 未登录' : '未连接'}</small></td>
+        <td data-label="QQ 连接"><Badge tone={item.transferSuspended ? 'warn' : item.online ? 'good' : item.error ? 'bad' : 'neutral'}>{item.transferSuspended ? '迁移已导出' : stateName(item.state)}</Badge><small>{item.transferSuspended ? '本机登录已暂停' : item.online ? '已登录' : item.connected ? '已连接 · 未登录' : '未连接'}</small>{item.packetDebug && <small><Badge tone={item.packetDebugStatus?.error ? 'bad' : 'warn'}>{item.packetDebugStatus?.error ? 'Debug 记录异常' : item.packetDebugStatus?.recording ? 'Debug 记录中' : 'Debug 已启用'}</Badge></small>}</td>
         <td data-label="签名 / 认证"><Badge tone={item.signHealthy ? 'good' : signMissing(item, nodes) ? 'warn' : 'neutral'}>{signMissing(item, nodes) ? '配置缺失' : item.signState === 'checking' ? '检测中' : item.signHealthy ? '健康' : '未就绪'}</Badge><small>{item.tokenReady ? '认证就绪' : '认证未就绪'} · {item.hasTickets ? '有票据' : '无票据'}</small></td>
         <td data-label="OneBot"><a href={`#nodes?${new URLSearchParams({ account: item.id })}`}><Badge tone={item.oneBotAvailable ? 'good' : 'neutral'}>{item.oneBotState || '未报告'}</Badge></a></td>
         <td data-label="协议 / 设备"><span>{item.profile.startsWith('macos-') ? 'Mac QQ' : 'Linux QQ'}</span><details className="device-details"><summary>{item.device.name}</summary><dl><dt>协议版本</dt><dd>{item.profile}</dd><dt>设备状态</dt><dd>{item.device.bound ? '已绑定' : '未绑定'}</dd><dt>实例 ID</dt><dd>{item.id}</dd></dl></details></td>
-        <td data-label="操作"><div className="account-actions">{item.transferSuspended ? <button className="small" disabled={op.busy} onClick={() => void op.run(async () => { await api.resume(item.id); await refresh(); setSuccess('本机实例已恢复；启动前请确保迁移目标已停止。'); })}><RotateCcw size={15} />恢复本机</button> : <><button className="primary small" disabled={op.busy || signMissing(item, nodes) || item.online || item.connected || ['starting', 'connecting', 'reconnecting', 'qr_pending'].includes(item.state)} onClick={() => start(item.id)}><Play size={15} />{starting === item.id ? '正在启动…' : '启动 / 登录'}</button>{signMissing(item, nodes) && <a className="small" href="#settings">配置签名后启动</a>}<button className="small" onClick={() => { setStartError(''); setModal({ mode: 'qr', id: item.id }); }}><QrCode size={16} />二维码</button><button className="small" onClick={() => setModal({ mode: 'edit', id: item.id })}><Pencil size={15} />配置</button><button className="small" onClick={() => setModal({ mode: 'export', id: item.id })}><Download size={15} />导出</button><button className="small" disabled={['offline', 'stopped'].includes(item.state)} onClick={() => setModal({ mode: 'stop', id: item.id })}><Square size={14} />停止</button></>}<button className="small danger-text" disabled={op.busy} onClick={() => setModal({ mode: 'delete', id: item.id })}><Trash2 size={15} />删除</button></div></td>
+        <td data-label="操作"><div className="account-actions">{item.transferSuspended ? <button className="small" disabled={op.busy} onClick={() => void op.run(async () => { await api.resume(item.id); await refresh(); setSuccess('本机实例已恢复；启动前请确保迁移目标已停止。'); })}><RotateCcw size={15} />恢复本机</button> : <>
+          <button className="primary small" disabled={op.busy || signMissing(item, nodes) || item.online || item.connected || ['starting', 'connecting', 'reconnecting', 'qr_pending'].includes(item.state)} onClick={() => start(item.id, requiresQrLogin(item.error))}><Play size={15} />{starting === item.id ? '正在启动…' : requiresQrLogin(item.error) ? '重新扫码登录' : '启动 / 登录'}</button>
+          {item.hasTickets && !requiresQrLogin(item.error) && !item.online && !item.connected && ['offline', 'stopped', 'logged_out', 'error'].includes(item.state) && <button className="small" disabled={op.busy || signMissing(item, nodes)} onClick={() => start(item.id, true)}><QrCode size={16} />重新扫码登录</button>}
+          {signMissing(item, nodes) && <a className="small" href="#settings">配置签名后启动</a>}<button className="small" onClick={() => { setStartError(''); setModal({ mode: 'qr', id: item.id, renew: requiresQrLogin(item.error) }); }}><QrCode size={16} />二维码</button><button className="small" onClick={() => setModal({ mode: 'edit', id: item.id })}><Pencil size={15} />配置</button><button className="small" onClick={() => setModal({ mode: 'export', id: item.id })}><Download size={15} />导出</button><button className="small" disabled={['offline', 'stopped'].includes(item.state)} onClick={() => setModal({ mode: 'stop', id: item.id })}><Square size={14} />停止</button></>}<button className="small danger-text" disabled={op.busy} onClick={() => setModal({ mode: 'delete', id: item.id })}><Trash2 size={15} />删除</button></div></td>
       </tr>)}</tbody></table></div>}
     {modal?.mode === 'create' && <InstanceEditor sign={sign} onClose={() => setModal(null)} onDone={() => done('实例已创建，可以启动登录。')} />}
     {modal?.mode === 'edit' && selected && <InstanceEditor sign={sign} instance={selected} onClose={() => setModal(null)} onDone={() => done('实例配置已保存。')} />}
-    {modal?.mode === 'qr' && selected && <QrLogin instance={selected} starting={starting === selected.id} startError={startError} onStart={() => start(selected.id)} onClose={() => setModal(null)} refresh={refresh} />}
+    {modal?.mode === 'qr' && selected && <QrLogin instance={selected} starting={starting === selected.id} startError={startError} renew={!!modal.renew || requiresQrLogin(selected.error)} onStart={() => start(selected.id, !!modal.renew || requiresQrLogin(selected.error))} onClose={() => setModal(null)} refresh={refresh} />}
     {modal?.mode === 'export' && selected && <ExportState instance={selected} onClose={() => setModal(null)} onDone={() => done('加密登录态已下载。')} />}
     {modal?.mode === 'import' && <ImportState onClose={() => setModal(null)} onDone={() => done('登录态已导入。目标实例不会自动启动；请保持源实例停止。')} />}
     {(modal?.mode === 'stop' || modal?.mode === 'delete') && selected && <CommandConfirm command={modal.mode} instance={selected} onClose={() => setModal(null)} onDone={() => done(modal.mode === 'stop' ? '实例已停止。' : '实例及本机数据、关联 OneBot 连接已删除。')} />}
@@ -50,22 +62,24 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
 
 function InstanceEditor({ instance, sign, onClose, onDone }: { instance?: InstanceStatus; sign?: SignStatus | null; onClose: () => void; onDone: () => Promise<void> }) {
   const [name, setName] = useState(instance?.displayName ?? ''); const [profile, setProfile] = useState(instance?.profile ?? PROFILES[0].value); const [device, setDevice] = useState(instance?.device.name ?? ''); const op = useOperation();
+  const [packetDebug, setPacketDebug] = useState(instance?.packetDebug ?? false); const debugId = useId();
   const editable = !instance || deviceEditable(instance);
   const available = (value: string) => !!sign?.configured && !!sign.profiles.find(p => p.profile === value)?.available;
   const profileReady = available(profile);
   const unavailableProfiles = PROFILES.filter(p => !available(p.value));
   return <Modal title={instance ? '配置实例' : '创建实例'} onClose={onClose}><form onSubmit={e => { e.preventDefault(); void op.run(async () => {
-    if (instance) await api.update(instance.id, { displayName: name.trim(), ...(editable && device !== instance.device.name ? { deviceName: device.trim() } : {}) });
+    if (instance) await api.update(instance.id, { displayName: name.trim(), packetDebug, ...(editable && device !== instance.device.name ? { deviceName: device.trim() } : {}) });
     else { if (!profileReady) throw new Error('SIGN_PROFILE_UNAVAILABLE'); await api.create(name.trim(), profile, device.trim()); }
     await onDone();
   }); }}><Field label="实例名称"><input autoFocus required maxLength={128} value={name} onChange={e => setName(e.target.value)} placeholder="例如：开发测试账号" /></Field><Field label="协议版本" hint="选择模拟的 QQ 客户端协议，与 Bot 所在电脑的操作系统无关。实例创建后协议固定；更换协议请创建独立实例。"><select name="profile" disabled={!!instance} value={profile} onChange={e => setProfile(e.target.value)}>{PROFILES.map(p => <option disabled={!instance && !available(p.value)} key={p.value} value={p.value}>{p.label}{!instance && !available(p.value) ? ' · 不可用' : ''}</option>)}</select></Field>
     {!instance && unavailableProfiles.length > 0 && <Notice kind="warning">{unavailableProfiles.map(p => p.label).join('、')} 暂不可用。{!sign?.configured ? '请先配置 Tong.sign 地址和密钥。' : sign.state === 'checking' ? '正在查询签名服务能力。' : '签名服务未报告所需的完整能力；Mac SDK 要求 Tong.sign 运行于 Linux x64。'}<a href="#settings">查看签名设置</a></Notice>}<Field label="设备名称" hint={editable ? '仅支持 1–64 位 ASCII 字母、数字、下划线和短横线；只可在首次登录前、实例离线时修改。留空使用默认名称。' : '设备已绑定或实例正在运行。需要新设备时请创建新实例。'}><input required={!!instance && editable} maxLength={64} pattern="[A-Za-z0-9_-]{1,64}" value={device} disabled={!editable} onChange={e => setDevice(e.target.value)} placeholder="由服务端生成默认设备" /></Field>
     <p className="muted">{profile.startsWith('macos-') ? 'Mac 设备 GUID 由 Tong.sign SDK 生成并绑定，首次登录前保存。' : 'Linux 设备名称同时用于设备型号。设备标识由服务端生成。'}</p>
+    {instance && <section className="packet-debug-settings" aria-label="账号数据包记录"><label className="check" htmlFor={debugId}><input id={debugId} name="packetDebug" type="checkbox" checked={packetDebug} disabled={op.busy} aria-describedby={`${debugId}-hint`} onChange={e => setPacketDebug(e.target.checked)} />Debug：记录此账号完整收发包</label><p className="muted" id={`${debugId}-hint`}>保存后立即生效，无需重启账号。记录 QQ 主连接的登录、心跳、请求和推送；其他账号保持各自设置。原始包包含消息和认证数据，按账号保存在服务器私有目录，不自动清理。</p>{instance.packetDebugStatus?.directory && <p className="muted">记录目录：<code>{instance.packetDebugStatus.directory}</code></p>}{instance.packetDebugStatus?.error && <Notice kind="error">{statusError(instance.packetDebugStatus.error)}；账号连接不受影响。</Notice>}</section>}
     {instance && <dl className="detail-list"><div><dt>实例 ID</dt><dd><code>{instance.id}</code></dd></div><div><dt>设备型号</dt><dd>{instance.device.model}</dd></div><div><dt>设备 GUID</dt><dd><code>{instance.device.guidHex}</code></dd></div></dl>}
     <Notice kind="error">{op.error}</Notice><div className="form-actions"><button type="button" onClick={onClose}>取消</button><button className="primary" disabled={op.busy || (!instance && !profileReady)}>{op.busy ? '保存中…' : instance ? '保存配置' : '创建实例'}</button></div></form></Modal>;
 }
 
-function QrLogin({ instance, onClose, refresh, onStart, starting = false, startError = '' }: { instance: InstanceStatus; onClose: () => void; refresh: () => Promise<void>; onStart: () => void; starting?: boolean; startError?: string }) {
+function QrLogin({ instance, onClose, refresh, onStart, starting = false, startError = '', renew = false }: { instance: InstanceStatus; onClose: () => void; refresh: () => Promise<void>; onStart: () => void; starting?: boolean; startError?: string; renew?: boolean }) {
   const [url, setUrl] = useState(''); const [error, setError] = useState(''); const [retry, setRetry] = useState(0); const [loading, setLoading] = useState(true);
   const qrPhase = ['fetching-qr', 'waiting-for-scan', 'waiting-for-confirmation'].includes(instance.state);
   const qrReady = ['waiting-for-scan', 'waiting-for-confirmation'].includes(instance.state);
@@ -93,8 +107,8 @@ function QrLogin({ instance, onClose, refresh, onStart, starting = false, startE
   }, [instance.id, instance.online, instance.error, qrPhase, qrReady, starting, startError, retry]);
   const failure = startError || (instance.error ? statusError(instance.error) : error);
   const canStart = !instance.online && (!instance.connected || !!startError);
-  const instructions = qrPhase ? '使用手机 QQ 扫描，并在手机上确认登录。' : instance.state === 'authenticating' ? '扫码已确认，正在完成登录认证，无需再次扫码。' : instance.hasTickets ? '将使用已保存的登录态恢复登录，无需重新获取二维码。' : '启动后将自动更新登录状态。';
-  return <Modal title={`${instance.displayName} · ${qrPhase ? '扫码登录' : '登录状态'}`} onClose={onClose}><div className="qr-content">{instance.online ? <><div className="qr-success">✓</div><h2>QQ 已登录</h2><p>{instance.nickname} {instance.uin}</p></> : <><p>{instructions}</p>{qrPhase && <div className="qr-frame">{url && !failure ? <img src={url} alt={`${instance.displayName} 的 QQ 登录二维码`} width={256} height={256} /> : <QrCode size={80} aria-hidden="true" />}</div>}<Badge tone="warn">{starting ? '正在启动账号' : failure ? '登录暂不可用' : stateName(instance.state)}</Badge><p className="muted">{starting ? '正在连接服务，请稍候。' : failure ? '请检查下方原因及签名服务配置后重试登录。' : !qrPhase ? '登录状态会自动更新。' : loading ? '正在获取二维码…' : url ? '等待扫码，二维码和登录状态会自动刷新。' : '正在等待二维码，生成后会自动显示。'}</p></>}</div><Notice kind="error">{!starting && !instance.online ? failure : ''}</Notice><div className="form-actions"><button disabled={starting} onClick={() => { if (canStart) onStart(); else { setRetry(v => v + 1); void refresh(); } }}><RefreshCw size={16} />{canStart ? instance.hasTickets ? '重新登录' : '重新获取二维码' : '刷新'}</button><button className="primary" onClick={onClose}>{instance.online ? '完成' : '关闭'}</button></div></Modal>;
+  const instructions = qrPhase ? instance.hasTickets ? '使用原 QQ 账号扫描，并在手机上确认登录。' : '使用手机 QQ 扫描，并在手机上确认登录。' : instance.state === 'authenticating' ? '扫码已确认，正在完成登录认证，无需再次扫码。' : renew ? '重新扫码后更新登录态，账号、设备和 OneBot 连接配置会保留。请使用原 QQ 账号扫码确认。' : instance.hasTickets ? '将使用已保存的登录态恢复登录，无需重新获取二维码。' : '启动后将自动更新登录状态。';
+  return <Modal title={`${instance.displayName} · ${qrPhase || renew ? '扫码登录' : '登录状态'}`} onClose={onClose}><div className="qr-content">{instance.online ? <><div className="qr-success">✓</div><h2>QQ 已登录</h2><p>{instance.nickname} {instance.uin}</p></> : <><p>{instructions}</p>{qrPhase && <div className="qr-frame">{url && !failure ? <img src={url} alt={`${instance.displayName} 的 QQ 登录二维码`} width={256} height={256} /> : <QrCode size={80} aria-hidden="true" />}</div>}<Badge tone="warn">{starting ? '正在启动账号' : failure ? '登录暂不可用' : stateName(instance.state)}</Badge><p className="muted">{starting ? '正在连接服务，请稍候。' : failure ? renew ? '请处理下方提示后重新扫码登录。' : '请检查下方原因及签名服务配置后重试登录。' : !qrPhase ? '登录状态会自动更新。' : loading ? '正在获取二维码…' : url ? '等待扫码，二维码和登录状态会自动刷新。' : '正在等待二维码，生成后会自动显示。'}</p></>}</div><Notice kind="error">{!starting && !instance.online ? failure : ''}</Notice><div className="form-actions"><button disabled={starting} onClick={() => { if (canStart) onStart(); else { setRetry(v => v + 1); void refresh(); } }}><RefreshCw size={16} />{canStart ? renew ? '重新扫码登录' : instance.hasTickets ? '重新登录' : '重新获取二维码' : '刷新'}</button><button className="primary" onClick={onClose}>{instance.online ? '完成' : '关闭'}</button></div></Modal>;
 }
 
 function CommandConfirm({ command, instance, onClose, onDone }: { command: 'stop' | 'delete'; instance: InstanceStatus; onClose: () => void; onDone: () => Promise<void> }) {

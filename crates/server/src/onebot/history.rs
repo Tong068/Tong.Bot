@@ -590,6 +590,7 @@ mod tests {
             profile: Default::default(),
             pending_login: false,
             transfer_suspended: false,
+            packet_debug: false,
         }
     }
     fn cursor() -> Cursor {

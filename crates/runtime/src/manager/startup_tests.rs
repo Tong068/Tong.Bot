@@ -618,3 +618,228 @@ async fn stop_still_disconnects_on_persistence_failure_and_retries_the_write() {
         1
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renew_qr_rejects_running_suspended_and_closing_accounts() {
+    let signer = fixture::fixture().await;
+    let endpoint = Endpoint::new_tong(&signer.url, "fixture").unwrap();
+    let peer = Peer::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    manager.set_endpoint(endpoint.clone()).await.unwrap();
+    let id = seed(&manager, "12345678", true).await;
+    let account = attach(&manager, id, &endpoint, &peer).await;
+    let account_root = root.join(id.to_string());
+    let saved = crate::store::read_private(&account_root, "session-state.json").unwrap();
+    let device = crate::store::read_private(&account_root, "device.json").unwrap();
+    manager.start(Some(id), false).await.unwrap();
+    wait_status(&account, |s| s.online).await;
+    assert_eq!(
+        manager.renew_qr(id).await.unwrap_err().code,
+        "ACCOUNT_ALREADY_RUNNING"
+    );
+    assert!(account.status().await.online);
+    manager.stop(Some(id)).await.unwrap();
+    manager.registry.lock().await.accounts[0].transfer_suspended = true;
+    assert_eq!(
+        manager.renew_qr(id).await.unwrap_err().code,
+        "ACCOUNT_TRANSFER_SUSPENDED"
+    );
+    assert!(running(&root).is_empty());
+    assert_eq!(
+        crate::store::read_private(&account_root, "session-state.json").unwrap(),
+        saved
+    );
+    assert_eq!(
+        crate::store::read_private(&account_root, "device.json").unwrap(),
+        device
+    );
+    manager.registry.lock().await.accounts[0].transfer_suspended = false;
+    manager.close().await.unwrap();
+    assert_eq!(
+        manager.renew_qr(id).await.unwrap_err().code,
+        "SERVICE_STOPPING"
+    );
+}
+
+#[cfg(feature = "synthetic-peer")]
+#[tokio::test]
+async fn renew_qr_keeps_saved_owner_and_records_intent_without_restoring_old_tickets() {
+    // This feature rejects QR before any network operation. Observing that error
+    // proves renewal reached the fresh-login path rather than saved-ticket restore.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    manager
+        .set_endpoint(Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap())
+        .await
+        .unwrap();
+    let id = seed(&manager, "12345678", true).await;
+    let account_root = root.join(id.to_string());
+    let saved = crate::store::read_private(&account_root, "session-state.json").unwrap();
+    let device = crate::store::read_private(&account_root, "device.json").unwrap();
+    crate::store::write_private(&account_root, "onebot.json", b"{\"connections\":{}}").unwrap();
+    let connections = crate::store::read_private(&account_root, "onebot.json").unwrap();
+    assert_eq!(
+        manager.start(Some(id), true).await.unwrap_err().code,
+        "QR_EXISTING_OWNER_STATE"
+    );
+    manager.renew_qr(id).await.unwrap();
+    let account = manager.account(Some(id)).await.unwrap();
+    wait_status(&account, |s| !s.running).await;
+    assert_eq!(account.status().await.code, "SYNTHETIC_LOGIN_DISABLED");
+    assert_eq!(running(&root), vec![id]);
+    assert_eq!(manager.record_by_id(id).await.unwrap().uin, "12345678");
+    assert_eq!(
+        crate::store::read_private(&account_root, "session-state.json").unwrap(),
+        saved
+    );
+    assert_eq!(
+        crate::store::read_private(&account_root, "device.json").unwrap(),
+        device
+    );
+    assert_eq!(
+        crate::store::read_private(&account_root, "onebot.json").unwrap(),
+        connections
+    );
+    manager.stop(Some(id)).await.unwrap();
+    assert!(running(&root).is_empty());
+
+    std::fs::remove_file(root.join("startup-state.json")).unwrap();
+    std::fs::create_dir(root.join("startup-state.json")).unwrap();
+    assert_eq!(
+        manager.renew_qr(id).await.unwrap_err().code,
+        "STATE_SYMLINK"
+    );
+    assert!(!account.status().await.running);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packet_debug_captures_login_and_changes_live_without_reconnecting() {
+    let signer = fixture::fixture().await;
+    let endpoint = Endpoint::new_tong(&signer.url, "fixture").unwrap();
+    let peer = Peer::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    manager.set_endpoint(endpoint.clone()).await.unwrap();
+    let id = seed(&manager, "12345678", true).await;
+    let normal = seed(&manager, "12345679", false).await;
+    let account = attach(&manager, id, &endpoint, &peer).await;
+    manager.set_packet_debug(id, true).await.unwrap();
+    manager.start(Some(id), false).await.unwrap();
+    wait_status(&account, |s| s.online).await;
+    let generation = account.status().await.generation;
+    account.packet_debug().flush().unwrap();
+    let initial = account.packet_debug().status()["packets"].as_u64().unwrap();
+    assert!(initial > 0, "login must already be captured");
+    manager.set_packet_debug(id, false).await.unwrap();
+    let stopped = account.packet_debug().status()["packets"].as_u64().unwrap();
+    account
+        .request("Debug.Fixture".into(), vec![1, 2, 3])
+        .await
+        .unwrap();
+    assert_eq!(account.packet_debug().status()["packets"], stopped);
+    manager.set_packet_debug(id, true).await.unwrap();
+    account
+        .request("Debug.Fixture".into(), vec![4, 5, 6])
+        .await
+        .unwrap();
+    account.packet_debug().flush().unwrap();
+    assert!(account.packet_debug().status()["packets"].as_u64().unwrap() > stopped);
+    assert_eq!(account.status().await.generation, generation);
+    assert!(account.status().await.online);
+    assert!(!root.join(normal.to_string()).join("packet-debug").exists());
+    assert!(!manager.record_by_id(normal).await.unwrap().packet_debug);
+
+    // A registry write failure must roll the live switch back too.
+    let registry = std::fs::read(root.join("accounts.json")).unwrap();
+    std::fs::remove_file(root.join("accounts.json")).unwrap();
+    std::fs::create_dir(root.join("accounts.json")).unwrap();
+    assert_eq!(
+        manager.set_packet_debug(id, false).await.unwrap_err().code,
+        "STATE_SYMLINK"
+    );
+    assert!(manager.record_by_id(id).await.unwrap().packet_debug);
+    assert_eq!(account.packet_debug().status()["enabled"], true);
+    assert!(account.status().await.online);
+    std::fs::remove_dir(root.join("accounts.json")).unwrap();
+    manager.store.write("accounts.json", &registry).unwrap();
+    manager.stop(Some(id)).await.unwrap();
+    assert_eq!(account.packet_debug().status()["recording"], false);
+    // Restart reopens the same account recorder without changing the persisted setting.
+    manager.start(Some(id), false).await.unwrap();
+    wait_status(&account, |s| s.online).await;
+    assert_eq!(account.packet_debug().status()["recording"], true);
+    manager.close().await.unwrap();
+    drop(account);
+    drop(manager);
+    let reopened = Manager::open(&root, Events::new(), false).unwrap();
+    assert!(reopened.record_by_id(id).await.unwrap().packet_debug);
+    assert!(!reopened.record_by_id(normal).await.unwrap().packet_debug);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn packet_debug_defaults_off_and_failed_enable_preserves_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    let id = seed(&manager, "12345678", false).await;
+    let record = manager.record_by_id(id).await.unwrap();
+    let mut legacy = serde_json::to_value(&record).unwrap();
+    legacy.as_object_mut().unwrap().remove("packetDebug");
+    assert!(
+        !serde_json::from_value::<Record>(legacy)
+            .unwrap()
+            .packet_debug
+    );
+    manager
+        .set_endpoint(Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap())
+        .await
+        .unwrap();
+    let account = manager.account(Some(id)).await.unwrap();
+    std::fs::write(
+        root.join(id.to_string()).join("packet-debug"),
+        b"not a directory",
+    )
+    .unwrap();
+    assert!(manager.set_packet_debug(id, true).await.is_err());
+    assert!(!manager.record_by_id(id).await.unwrap().packet_debug);
+    assert_eq!(account.packet_debug().status()["enabled"], false);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packet_debug_change_finishes_when_its_caller_is_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    let id = seed(&manager, "12345678", false).await;
+    let operation = manager.operation.lock().await;
+    let caller_manager = manager.clone();
+    let caller = tokio::spawn(async move { caller_manager.set_packet_debug(id, true).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&manager) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    let _ = caller.await;
+    drop(operation);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manager.record_by_id(id).await.unwrap().packet_debug {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(root.join("accounts.json")).unwrap()).unwrap();
+    assert_eq!(saved["accounts"][0]["packetDebug"], true);
+    manager.close().await.unwrap();
+}

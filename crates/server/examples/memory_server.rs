@@ -87,6 +87,7 @@ async fn run(count: usize, messages: usize, bytes: usize, random: bool, ports: V
             profile: Profile::Mac,
             pending_login: false,
             transfer_suspended: false,
+            packet_debug: false,
         });
         roots.push(account_root);
     }

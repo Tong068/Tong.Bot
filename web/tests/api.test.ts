@@ -4,6 +4,16 @@ import { api, ApiError, errorText, request, setCsrf } from '../src/api';
 afterEach(() => { setCsrf(); });
 function fakeResponse(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
 describe('admin requests', () => {
+  it('updates packet debug only for its account with an authenticated PATCH', async () => {
+    const fetcher = vi.fn().mockResolvedValue(fakeResponse({ packetDebug: true }));
+    vi.stubGlobal('fetch', fetcher); setCsrf('csrf');
+    await api.update('debug/account', { packetDebug: true });
+    expect(fetcher).toHaveBeenCalledOnce();
+    const [path, options] = fetcher.mock.calls[0];
+    expect(path).toBe('/admin/api/instances/debug%2Faccount');
+    expect(options.method).toBe('PATCH'); expect(JSON.parse(options.body)).toEqual({ packetDebug: true });
+    expect(options.credentials).toBe('same-origin'); expect(options.headers.get('X-CSRF-Token')).toBe('csrf');
+  });
   it('keeps the deadline when callers supply their own cancellation signal', async () => {
     const timeout = new AbortController(); const caller = new AbortController();
     vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal);
@@ -43,6 +53,16 @@ describe('admin requests', () => {
     expect(fetcher.mock.calls[0][0]).toBe('/admin/api/instances/id%2Fa');
     expect(fetcher.mock.calls[0][1].method).toBe('DELETE');
     expect(fetcher.mock.calls[0][1].headers.get('X-CSRF-Token')).toBe('csrf');
+  });
+  it('renews QR login with the authenticated POST contract and no destructive logout', async () => {
+    const fetcher = vi.fn().mockResolvedValue(fakeResponse({ state: 'fetching-qr' })); vi.stubGlobal('fetch', fetcher); setCsrf('csrf');
+    await api.command('id/a', 'renew-qr');
+    expect(fetcher).toHaveBeenCalledOnce();
+    const [path, options] = fetcher.mock.calls[0];
+    expect(path).toBe('/admin/api/instances/id%2Fa/renew-qr');
+    expect(options.method).toBe('POST'); expect(options.body).toBeUndefined();
+    expect(options.headers.get('X-CSRF-Token')).toBe('csrf'); expect(options.headers.get('X-Tong-Admin')).toBe('1');
+    expect(options.credentials).toBe('same-origin');
   });
   it('uses the admin path and same-origin cookie, and adds mutation headers only when needed', async () => {
     const fetcher = vi.fn().mockResolvedValue(fakeResponse({ csrf: 'session-token', username: 'admin' })); vi.stubGlobal('fetch', fetcher);

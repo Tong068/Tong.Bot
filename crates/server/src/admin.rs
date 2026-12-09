@@ -405,6 +405,10 @@ pub(super) fn routes() -> Router<Arc<App>> {
             patch(update_instance).delete(delete_instance),
         )
         .route("/admin/api/instances/{id}/start", post(start_instance))
+        .route(
+            "/admin/api/instances/{id}/renew-qr",
+            post(renew_instance_qr),
+        )
         .route("/admin/api/instances/{id}/stop", post(stop_instance))
         .route("/admin/api/instances/{id}/logout", post(logout_instance))
         .route("/admin/api/instances/{id}/qr", get(instance_qr))
@@ -607,7 +611,8 @@ fn instance_rows(value: &Value) -> Vec<Value> {
             "state":status["state"].as_str().unwrap_or("stopped"),"connected":status["running"] == true,
             "online":status["online"] == true,"tokenReady":status["tokenReady"] == true,
             "signHealthy":true,"error":error,"hasTickets":row["hasSession"] == true,
-            "transferSuspended":row["transferSuspended"] == true
+            "transferSuspended":row["transferSuspended"] == true,
+            "packetDebug":row["packetDebug"] == true,"packetDebugStatus":row["packetDebugStatus"]
         })
     }).collect()
 }
@@ -695,6 +700,7 @@ async fn commit_instance_inheritance(
 struct UpdateInstance {
     display_name: Option<String>,
     device_name: Option<String>,
+    packet_debug: Option<bool>,
 }
 async fn update_instance(
     State(app): State<Arc<App>>,
@@ -713,6 +719,9 @@ async fn update_instance(
     }
     if let Some(name) = input.device_name {
         manager.set_device_name(id, name).await?;
+    }
+    if let Some(enabled) = input.packet_debug {
+        manager.set_packet_debug(id, enabled).await?;
     }
     let value = manager.snapshot().await;
     instance_rows(&value)
@@ -737,6 +746,18 @@ async fn start_instance(
             .find(|r| r["id"] == id.to_string())
             .unwrap(),
     ))
+}
+async fn renew_instance_qr(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let manager = app.manager()?;
+    manager.renew_qr(id).await?;
+    instance_rows(&manager.snapshot().await)
+        .into_iter()
+        .find(|row| row["id"] == id.to_string())
+        .map(Json)
+        .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))
 }
 async fn stop_instance(
     State(app): State<Arc<App>>,
@@ -1464,6 +1485,10 @@ pub(super) mod default_connections;
 mod event_stream;
 #[cfg(test)]
 mod global_connection_tests;
+#[cfg(test)]
+mod packet_debug_tests;
+#[cfg(test)]
+mod renew_qr_tests;
 use event_stream::{events, logs, stream_status};
 
 #[cfg(test)]

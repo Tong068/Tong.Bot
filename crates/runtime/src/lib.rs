@@ -13,6 +13,7 @@ pub mod manager;
 mod memory;
 mod memory_maintenance;
 pub mod messages;
+pub mod packet_debug;
 pub mod remote;
 pub mod roster;
 pub mod store;

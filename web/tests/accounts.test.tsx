@@ -14,6 +14,97 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it('saves debug only for the selected online account without restarting either account', async () => {
+    const user = userEvent.setup();
+    const update = vi.spyOn(api, 'update').mockResolvedValue({ ...instance, packetDebug: true });
+    const command = vi.spyOn(api, 'command');
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const first = { ...instance, online: true, connected: true, state: 'online', packetDebug: false };
+    const second = { ...first, id: 'two', displayName: '正常账号' };
+    const { rerender } = render(<Accounts instances={[first, second]} nodes={[]} loading={false} refresh={refresh} />);
+    await user.click(within(screen.getByRole('row', { name: /测试实例/ })).getByRole('button', { name: '配置' }));
+    const checkbox = screen.getByRole('checkbox', { name: 'Debug：记录此账号完整收发包' });
+    expect(checkbox).not.toBeChecked(); expect(checkbox).toBeEnabled();
+    checkbox.focus(); await user.keyboard(' ');
+    expect(checkbox).toBeChecked(); expect(update).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    expect(update).toHaveBeenCalledExactlyOnceWith('one', { displayName: '测试实例', packetDebug: true });
+    expect(command).not.toHaveBeenCalled();
+    rerender(<Accounts instances={[{ ...first, packetDebug: true, packetDebugStatus: { enabled: true, recording: true, error: null, packets: 2, bytes: 40, directory: '/data/.private/accounts/one/packet-debug' } }, second]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(within(screen.getByRole('row', { name: /测试实例/ })).getByText('Debug 记录中')).toBeInTheDocument();
+    expect(within(screen.getByRole('row', { name: /正常账号/ })).queryByText(/Debug/)).not.toBeInTheDocument();
+    await user.click(within(screen.getByRole('row', { name: /测试实例/ })).getByRole('button', { name: '配置' }));
+    expect(screen.getByRole('checkbox', { name: /Debug/ })).toBeChecked();
+    expect(screen.getByText('/data/.private/accounts/one/packet-debug')).toBeInTheDocument();
+    await user.click(screen.getByRole('checkbox', { name: /Debug/ }));
+    await user.click(screen.getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith('one', { displayName: '测试实例', packetDebug: false }));
+  });
+  it('shows a capture failure independently and retains configuration when saving fails', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'update').mockRejectedValue(new Error('PACKET_DEBUG_IO'));
+    const refresh = vi.fn();
+    render(<Accounts instances={[{ ...instance, packetDebug: true, packetDebugStatus: { enabled: true, recording: false, error: 'PACKET_DEBUG_IO', packets: 4, bytes: 60, directory: '/private/packets' } }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(screen.getByText('Debug 记录异常')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '配置' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('账号连接不受影响');
+    await user.click(screen.getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2));
+    expect(screen.getByRole('checkbox', { name: /Debug/ })).toBeChecked();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+  it.each(['SSO_AUTHENTICATION_MISMATCH', 'LOGIN_QR_REQUIRED', 'TONG_SIGN_FRESH_QR_REQUIRED'])('offers QR renewal after %s without restoring the rejected tickets', async error => {
+    const user = userEvent.setup(); imageUrls();
+    const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    const qr = vi.spyOn(api, 'qr').mockResolvedValue(new Blob(['renewed'], { type: 'image/png' }));
+    const saved = { ...instance, hasTickets: true, uin: 12345678, error };
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<Accounts instances={[saved]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(screen.queryByRole('button', { name: '启动 / 登录' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '二维码' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByRole('alert')).toHaveTextContent(error);
+    expect(dialog.getByRole('alert')).toHaveTextContent('重新扫码登录');
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('无需重新获取二维码');
+    await user.click(dialog.getByRole('button', { name: '重新扫码登录' }));
+    expect(command).toHaveBeenCalledExactlyOnceWith('one', 'renew-qr');
+    expect(qr).not.toHaveBeenCalled();
+    rerender(<Accounts instances={[{ ...saved, error: null, state: 'waiting-for-scan', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(await screen.findByRole('img')).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toHaveTextContent('使用原 QQ 账号');
+  });
+  it.each(['QR_EXPIRED', 'QR_CANCELLED', 'SIGNING_SERVER_DISCONNECTED'])('keeps QR renewal after %s and makes it available after closing the dialog', async error => {
+    const user = userEvent.setup(); imageUrls();
+    const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    vi.spyOn(api, 'qr').mockResolvedValue(new Blob(['renewed'], { type: 'image/png' }));
+    const saved = { ...instance, hasTickets: true, uin: 12345678 };
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<Accounts instances={[{ ...saved, error: 'SSO_AUTHENTICATION_MISMATCH' }]} nodes={[]} loading={false} refresh={refresh} />);
+    await user.click(screen.getByRole('button', { name: '重新扫码登录' }));
+    rerender(<Accounts instances={[{ ...saved, state: 'waiting-for-scan', connected: true }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(await screen.findByRole('img')).toBeInTheDocument();
+    rerender(<Accounts instances={[{ ...saved, error }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '重新扫码登录' }));
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByRole('button', { name: '重新扫码登录' }));
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(3));
+    expect(command.mock.calls).toEqual([['one', 'renew-qr'], ['one', 'renew-qr'], ['one', 'renew-qr']]);
+  });
+  it('changes a failed restore request to explicit QR renewal while keeping ordinary startup unchanged', async () => {
+    const user = userEvent.setup();
+    const command = vi.spyOn(api, 'command')
+      .mockRejectedValueOnce(new ApiError(409, 'SSO_AUTHENTICATION_MISMATCH', 'SSO_AUTHENTICATION_MISMATCH'))
+      .mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, hasTickets: true }]} nodes={[]} loading={false} refresh={vi.fn().mockResolvedValue(undefined)} />);
+    await user.click(screen.getByRole('button', { name: '启动 / 登录' }));
+    expect(command).toHaveBeenCalledExactlyOnceWith('one', 'start');
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('保存的登录态未通过认证');
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '重新扫码登录' }));
+    expect(command.mock.calls).toEqual([['one', 'start'], ['one', 'renew-qr']]);
+  });
   it('fetches a newly ready QR immediately and ignores the superseded request', async () => {
     vi.useFakeTimers(); const urls = imageUrls();
     let finish!: (blob: Blob | null) => void;

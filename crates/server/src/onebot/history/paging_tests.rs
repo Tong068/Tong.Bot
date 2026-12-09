@@ -22,6 +22,7 @@ fn record() -> Record {
         profile: Default::default(),
         pending_login: false,
         transfer_suspended: false,
+        packet_debug: false,
     }
 }
 fn message(kind: &str, seq: u32) -> Vec<u8> {

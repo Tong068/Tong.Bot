@@ -94,9 +94,9 @@ export const api = {
   logout: () => post<void>('/auth/logout'),
   instances: () => request<InstanceStatus[]>('/instances'),
   create: (displayName: string, profile: string, deviceName?: string) => post<InstanceStatus>('/instances', { displayName, profile, deviceName: deviceName || undefined }),
-  update: (id: string, value: { displayName: string; deviceName?: string }) => request<InstanceStatus>(instancePath(id), { method: 'PATCH', body: JSON.stringify(value) }),
+  update: (id: string, value: { displayName?: string; deviceName?: string; packetDebug?: boolean }) => request<InstanceStatus>(instancePath(id), { method: 'PATCH', body: JSON.stringify(value) }),
   deleteInstance: (id: string) => request<void>(instancePath(id), { method: 'DELETE' }),
-  command: (id: string, command: 'start' | 'stop' | 'logout') => post<void>(`${instancePath(id)}/${command}`),
+  command: (id: string, command: 'start' | 'renew-qr' | 'stop' | 'logout') => post<void>(`${instancePath(id)}/${command}`),
   qr: async (id: string, signal?: AbortSignal): Promise<Blob | null> => {
     const response = await requestResponse(`${instancePath(id)}/qr`, { signal });
     if (response.status === 202 || response.status === 204) return null;
@@ -195,6 +195,12 @@ const statusErrors: Record<string, string> = {
   protocol_operation_unsupported: '当前协议不支持此操作', protocol_operation_failed: '协议操作失败',
   runtime_not_started: '实例尚未启动', already_online: '账号已在线',
   connection_not_configured: '请先在系统设置中配置签名服务',
+  sso_authentication_mismatch: '保存的登录态未通过认证，请选择“重新扫码登录”，使用原 QQ 账号扫码确认',
+  packet_debug_io: '数据包记录写入失败，请检查服务器磁盘空间和目录权限后重新保存 Debug 设置',
+  packet_debug_queue_full: '数据包记录速度跟不上收发速度，记录已停止；请检查磁盘后重新保存 Debug 设置',
+  packet_debug_writer: '数据包记录线程不可用，请重新保存 Debug 设置以重试',
+  login_qr_required: '需要扫码登录，请选择“重新扫码登录”',
+  tong_sign_fresh_qr_required: '需要重新建立登录态，请选择“重新扫码登录”，使用原 QQ 账号扫码确认',
   account_not_found: '实例已不存在，请刷新列表', session_store_busy: '实例数据正被其他进程使用，请停止该进程后重试',
   qr_expired: '二维码已过期，请重新获取二维码', qr_cancelled: '手机已取消登录，请重新获取二维码',
   qr_response_invalid: '二维码响应格式无效，请检查服务地址',

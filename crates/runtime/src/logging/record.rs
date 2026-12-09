@@ -78,6 +78,9 @@ pub fn hint(code: &str) -> Option<&'static str> {
         "SIGNING_CONTEXT_EXPIRED" => Some("签名会话已过期，正在尝试恢复。"),
         "QR_EXPIRED" | "QR_UNAVAILABLE" => Some("重新获取二维码并完成扫码确认。"),
         "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => Some("在账号页面重新扫码登录。"),
+        "SSO_AUTHENTICATION_MISMATCH" => {
+            Some("登录态未通过认证，请在账号页面选择“重新扫码登录”，使用原 QQ 账号扫码确认。")
+        }
         "ACCOUNT_OFFLINE" | "ONLINE_STATE" => Some("等待账号上线后再执行此操作。"),
         "WEB_DOMAIN_DENIED" => {
             Some("QQ 拒绝签发该域名票据（1003: domain no permission），其他域名不受影响。")

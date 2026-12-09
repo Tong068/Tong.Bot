@@ -242,6 +242,7 @@ pub struct Account {
     task: Mutex<Option<JoinHandle<()>>>,
     cancel: Mutex<CancellationToken>,
     root: PathBuf,
+    packet_debug: Arc<crate::packet_debug::Recorder>,
     log_messages: bool,
     endpoint: Option<crate::remote::Endpoint>,
     expected_uin: std::sync::RwLock<Option<String>>,
@@ -278,6 +279,7 @@ impl Account {
         self.owner_pushes.subscribe()
     }
     pub fn new(root: PathBuf, events: Events, log_messages: bool) -> Arc<Self> {
+        let packet_debug = crate::packet_debug::Recorder::new(root.clone());
         Arc::new(Self {
             _database: crate::messages::Database::new(&root),
             storage_owner: Default::default(),
@@ -296,6 +298,7 @@ impl Account {
             #[cfg(not(feature = "synthetic-peer"))]
             address: "msfwifi.3g.qq.com:8080".into(),
             root,
+            packet_debug,
             status: Arc::new(Mutex::new(Status::default())),
             events,
             task: Mutex::new(None),
@@ -352,6 +355,9 @@ impl Account {
     }
     pub fn uptime(&self) -> u64 {
         self.created.elapsed().as_secs()
+    }
+    pub fn packet_debug(&self) -> Arc<crate::packet_debug::Recorder> {
+        self.packet_debug.clone()
     }
     pub fn own_uid(&self) -> Result<String> {
         let raw = crate::store::read_private(&self.root, "session-state.json")?.ok_or(Error {
@@ -664,6 +670,8 @@ impl Account {
             "SIGNING_POLICY_MISSING",
         )?;
         check(session.is_some() || allow_qr, "LOGIN_QR_REQUIRED")?;
+        let recorder = self.packet_debug.clone();
+        let _ = tokio::task::spawn_blocking(move || recorder.resume()).await;
         let cancel = CancellationToken::new();
         *self.cancel.lock().await = cancel.clone();
         let this = self.clone();
@@ -690,7 +698,8 @@ impl Account {
         *self.storage_owner.lock().unwrap() = Some(store.clone());
         use tracing::Instrument;
         let span = tracing::info_span!("account", account_id = self.events.account_id(), uin = %self.expected_uin.read().unwrap().as_deref().unwrap_or(""), profile = self.profile.id());
-        *task = Some(tokio::spawn(
+        *task = Some(tokio::spawn(crate::packet_debug::scope(
+            this.packet_debug.clone(),
             async move {
                 let result = async {
                     let (session, signer, connection) = match session.filter(|_| !renew) {
@@ -773,7 +782,7 @@ impl Account {
                 tracing::debug!(operation = "owner-release", code = "OWNER_RELEASED");
             }
             .instrument(span),
-        ));
+        )));
         Ok(())
     }
     pub async fn stop(&self) -> Result<()> {
@@ -787,6 +796,8 @@ impl Account {
             }
             self.storage_owner.lock().unwrap().take();
             if !matches!(outcome, Ok(Ok(()))) {
+                let recorder = self.packet_debug.clone();
+                let _ = tokio::task::spawn_blocking(move || recorder.close()).await;
                 let code = if outcome.is_err() {
                     "ACCOUNT_SHUTDOWN_TIMEOUT"
                 } else {
@@ -804,6 +815,8 @@ impl Account {
                 return Err(Error { code });
             }
         }
+        let recorder = self.packet_debug.clone();
+        let _ = tokio::task::spawn_blocking(move || recorder.close()).await;
         Ok(())
     }
     async fn run(

@@ -12,6 +12,7 @@ fn seed_registry(root: &Path, count: usize, devices: bool) {
             profile: Profile::Linux,
             pending_login: false,
             transfer_suspended: false,
+            packet_debug: false,
         })
         .collect();
     if devices {

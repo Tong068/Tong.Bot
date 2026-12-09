@@ -100,6 +100,9 @@ struct Pending {
     settled: CancellationToken,
 }
 struct Inner {
+    identity: uuid::Uuid,
+    peer: String,
+    packet_debug: Option<Arc<crate::packet_debug::Recorder>>,
     traffic: Arc<Traffic>,
     observer: std::sync::Mutex<Option<Observer>>,
     pending: std::sync::Mutex<HashMap<u32, Pending>>,
@@ -147,7 +150,11 @@ impl Connection {
         let (mut read, write) = stream.into_split();
         let (tx, pushes) = mpsc::channel(32);
         let stop = cancel.child_token();
+        let identity = uuid::Uuid::new_v4();
         let inner = Arc::new(Inner {
+            identity,
+            peer: address.into(),
+            packet_debug: crate::packet_debug::current(),
             traffic: Arc::new(Traffic {
                 generation,
                 stop: stop.clone(),
@@ -171,14 +178,12 @@ impl Connection {
         let reader = tokio::spawn(async move {
             let mut received_order = 0u64;
             let result:core::Result<()> = async {loop {
-            let mut len=[0;4];tokio::select!{_=task_inner.stop.cancelled()=>break,r=read.read_exact(&mut len)=>{r.map_err(|_|Error{code:"CONNECTION_CLOSED"})?;}}
-            *task_inner.last_rx.lock().await=Instant::now();let size=u32::from_be_bytes(len) as usize;
-            core::check((14..=16*1024*1024).contains(&size),"FRAME_SIZE_LIMIT")?;let mut frame=vec![0;size];frame[..4].copy_from_slice(&len);
-            // Frame completion has a deadline; no unbounded half-frame allocation lifetime.
-            tokio::select!{_=task_inner.stop.cancelled()=>break,r=timeout(Duration::from_secs(15),read.read_exact(&mut frame[4..]))=>{r.map_err(|_|Error{code:"FRAME_TIMEOUT"})?.map_err(|_|Error{code:"CONNECTION_CLOSED"})?;}}
-            task_inner.traffic.received.fetch_add(1,Ordering::Relaxed);task_inner.traffic.received_bytes.fetch_add(frame.len() as u64,Ordering::Relaxed);
-            *task_inner.last_rx.lock().await=Instant::now();let mut response=core::sso::decode(&frame,task_inner.decode_key.get())?;received_order+=1;response.received_order=received_order;
-            drop(frame);
+            let Some(mut capture)=read_frame(&mut read,&task_inner).await? else {break};
+            task_inner.traffic.received.fetch_add(1,Ordering::Relaxed);task_inner.traffic.received_bytes.fetch_add(capture.frame.len() as u64,Ordering::Relaxed);
+            *task_inner.last_rx.lock().await=Instant::now();
+            let mut response=core::sso::decode(&capture.frame,task_inner.decode_key.get()).map_err(|error|{capture.error(error.code);error})?;
+            received_order+=1;response.received_order=received_order;capture.decoded(&response);
+            drop(capture);
             *task_inner.traffic.last_response.lock().unwrap()=Some(Instant::now());
             if let Some(observer)=task_inner.observer.lock().unwrap().as_ref() { observer(&response); }
             let is_push=matches!(response.command.as_str(),core::sso::PUSH|core::sso::sync::PUSH|core::sso::sync::PARAMS|"ConfigPushSvc.PushReq"|"StatusService.KickNT"|"trpc.qq_new_tech.status_svc.StatusService.KickNT"|"StatSvc.ReqMSFOffline"|"MessageSvc.PushForceOffline");
@@ -230,7 +235,7 @@ impl Connection {
             );
         }.in_current_span());
         Ok(Self {
-            identity: uuid::Uuid::new_v4(),
+            identity,
             inner,
             writer: Mutex::new(write),
             reader: Some(reader),
@@ -435,6 +440,15 @@ impl Connection {
                     delivery: Delivery::NotSent,
                 });
             }
+            let mut capture = crate::packet_debug::WriteCapture::new(
+                self.inner.packet_debug.clone(),
+                self.inner.identity,
+                self.inner.generation,
+                &self.inner.peer,
+                command,
+                seq,
+                &frame,
+            );
             let mut offset = 0;
             while offset < frame.len() {
                 let n = writer
@@ -462,7 +476,9 @@ impl Connection {
                 written.store(true, Ordering::SeqCst);
                 delivery.record(n);
                 offset += n;
+                capture.written(n);
             }
+            drop(capture);
             self.inner.traffic.sent.fetch_add(1, Ordering::Relaxed);
             self.inner
                 .traffic
@@ -513,6 +529,66 @@ impl Connection {
             let _ = task.await;
         }
     }
+}
+async fn read_frame(
+    read: &mut tokio::net::tcp::OwnedReadHalf,
+    inner: &Arc<Inner>,
+) -> core::Result<Option<crate::packet_debug::ReadCapture>> {
+    let mut capture = crate::packet_debug::ReadCapture::new(
+        inner.packet_debug.clone(),
+        inner.identity,
+        inner.generation,
+        &inner.peer,
+    );
+    let prefix = tokio::select! {
+        _ = inner.stop.cancelled() => return Ok(None),
+        result = read_frame_bytes(read, &mut capture, 4) => result,
+    };
+    if let Err(error) = prefix {
+        capture.error(error.code);
+        return Err(error);
+    }
+    *inner.last_rx.lock().await = Instant::now();
+    let size = u32::from_be_bytes(capture.frame[..4].try_into().unwrap()) as usize;
+    capture.expected(size);
+    if !(14..=16 * 1024 * 1024).contains(&size) {
+        capture.error("FRAME_SIZE_LIMIT");
+        return Err(Error {
+            code: "FRAME_SIZE_LIMIT",
+        });
+    }
+    capture.frame.resize(size, 0);
+    // read() reports exact progress and is cancellation safe. Unlike a cancelled
+    // read_exact(), this preserves an unfinished prefix/body in the debug file.
+    let body = tokio::select! {
+        _ = inner.stop.cancelled() => return Ok(None),
+        result = timeout(Duration::from_secs(15), read_frame_bytes(read, &mut capture, size)) => {
+            result.unwrap_or(Err(Error { code: "FRAME_TIMEOUT" }))
+        }
+    };
+    if let Err(error) = body {
+        capture.error(error.code);
+        return Err(error);
+    }
+    capture.complete();
+    Ok(Some(capture))
+}
+async fn read_frame_bytes(
+    read: &mut tokio::net::tcp::OwnedReadHalf,
+    capture: &mut crate::packet_debug::ReadCapture,
+    until: usize,
+) -> core::Result<()> {
+    while capture.received < until {
+        let count = read
+            .read(&mut capture.frame[capture.received..until])
+            .await
+            .map_err(|_| Error {
+                code: "CONNECTION_CLOSED",
+            })?;
+        core::check(count > 0, "CONNECTION_CLOSED")?;
+        capture.received(count);
+    }
+    Ok(())
 }
 struct PendingGuard {
     inner: Arc<Inner>,
@@ -571,6 +647,207 @@ mod tests {
         let addr = l.local_addr().unwrap().to_string();
         let (c, s) = tokio::join!(Connection::connect(&addr, 1, None, &cancel), l.accept());
         (c.unwrap(), s.unwrap().0, cancel)
+    }
+    fn packet_debug_records(root: &std::path::Path) -> Vec<serde_json::Value> {
+        let mut files = std::fs::read_dir(root.join("packet-debug"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+            .into_iter()
+            .flat_map(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    #[tokio::test]
+    async fn packet_debug_is_account_scoped_and_can_toggle_on_existing_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let debug_root = temp.path().join(".private/accounts/debug");
+        let normal_root = temp.path().join(".private/accounts/normal");
+        let debug = crate::packet_debug::Recorder::new(debug_root.clone());
+        let normal = crate::packet_debug::Recorder::new(normal_root.clone());
+        let (connection, mut peer, cancel) =
+            crate::packet_debug::scope(debug.clone(), pair()).await;
+        let (normal_connection, mut normal_peer, _) =
+            crate::packet_debug::scope(normal.clone(), pair()).await;
+        assert!(!debug_root.exists());
+        assert!(!normal_root.exists());
+        debug.set_enabled(true).unwrap();
+        let sent = vec![0xab; 16384];
+        let request =
+            connection.write_oneway(1, sso::ACK, sent.clone(), Duration::from_secs(2), &cancel);
+        let mut received = vec![0; sent.len()];
+        let (_, result) = tokio::join!(peer.read_exact(&mut received), request);
+        result.unwrap();
+        assert_eq!(received, sent);
+        let pushed = reply(42, sso::PUSH);
+        peer.write_all(&pushed).await.unwrap();
+        normal_peer.write_all(&reply(43, sso::PUSH)).await.unwrap();
+        assert_eq!(connection.next_push().await.unwrap().sequence, 42);
+        assert_eq!(normal_connection.next_push().await.unwrap().sequence, 43);
+        debug.flush().unwrap();
+        let rows = packet_debug_records(&debug_root);
+        assert_eq!(rows.len(), 2);
+        let outgoing = rows.iter().find(|row| row["direction"] == "send").unwrap();
+        let incoming = rows
+            .iter()
+            .find(|row| row["direction"] == "receive")
+            .unwrap();
+        assert_eq!(outgoing["frameHex"], hex::encode(&sent));
+        assert_eq!(outgoing["size"], 16384);
+        assert_eq!(outgoing["complete"], true);
+        assert_eq!(incoming["frameHex"], hex::encode(&pushed));
+        assert_eq!(
+            incoming["decoded"]["bodyHex"],
+            hex::encode(4u32.to_be_bytes())
+        );
+        assert_eq!(incoming["decoded"]["command"], sso::PUSH);
+        assert_eq!(incoming["decoded"]["receivedOrder"], 1);
+        assert_eq!(outgoing["connectionId"], incoming["connectionId"]);
+        assert_eq!(outgoing["accountId"], "debug");
+        assert!(!normal_root.exists());
+
+        debug.set_enabled(false).unwrap();
+        peer.write_all(&reply(44, sso::PUSH)).await.unwrap();
+        connection.next_push().await.unwrap();
+        assert_eq!(packet_debug_records(&debug_root).len(), 2);
+        debug.set_enabled(true).unwrap();
+        peer.write_all(&reply(45, sso::PUSH)).await.unwrap();
+        connection.next_push().await.unwrap();
+        connection.close().await;
+        normal_connection.close().await;
+        debug.close();
+        let rows = packet_debug_records(&debug_root);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row["sequence"] == 45));
+        assert!(!rows.iter().any(|row| row["sequence"] == 44));
+        assert_eq!(debug.status()["enabled"], true);
+        assert_eq!(debug.status()["recording"], false);
+        assert_eq!(debug.status()["pendingPackets"], 0);
+    }
+
+    #[tokio::test]
+    async fn packet_debug_preserves_bad_frames_and_incomplete_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private/accounts/failed");
+        let debug = crate::packet_debug::Recorder::new(root.clone());
+        debug.set_enabled(true).unwrap();
+        let bad_frame = sized32(vec![0; 20]);
+        let partial_body = [200u32.to_be_bytes().to_vec(), vec![9, 8, 7]].concat();
+        for bytes in [
+            &bad_frame[..],
+            &[0, 0][..],
+            &partial_body[..],
+            &u32::MAX.to_be_bytes()[..],
+        ] {
+            let (connection, mut peer, _) = crate::packet_debug::scope(debug.clone(), pair()).await;
+            peer.write_all(bytes).await.unwrap();
+            drop(peer);
+            timeout(Duration::from_secs(1), connection.cancelled().cancelled())
+                .await
+                .unwrap();
+            connection.close().await;
+        }
+        debug.close();
+        let rows = packet_debug_records(&root);
+        assert_eq!(rows.len(), 4);
+        let bad = rows
+            .iter()
+            .find(|row| row["frameHex"] == hex::encode(&bad_frame))
+            .unwrap();
+        assert_eq!(bad["complete"], true);
+        assert_eq!(bad["error"], "SSO_VERSION");
+        assert_eq!(bad["decoded"], serde_json::Value::Null);
+        let partial = rows
+            .iter()
+            .find(|row| row["frameHex"] == hex::encode(&partial_body))
+            .unwrap();
+        assert_eq!(partial["complete"], false);
+        assert_eq!(partial["expectedSize"], 200);
+        assert_eq!(partial["size"], 7);
+        let prefix = rows.iter().find(|row| row["frameHex"] == "0000").unwrap();
+        assert_eq!(prefix["complete"], false);
+        assert_eq!(prefix["expectedSize"], serde_json::Value::Null);
+        let oversized = rows
+            .iter()
+            .find(|row| row["frameHex"] == "ffffffff")
+            .unwrap();
+        assert_eq!(oversized["error"], "FRAME_SIZE_LIMIT");
+        assert_eq!(oversized["size"], 4);
+    }
+
+    #[tokio::test]
+    async fn packet_debug_receive_timestamp_is_when_bytes_arrive_after_idle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private/accounts/idle");
+        let debug = crate::packet_debug::Recorder::new(root.clone());
+        debug.set_enabled(true).unwrap();
+        let (connection, mut peer, _) = crate::packet_debug::scope(debug.clone(), pair()).await;
+        // Let the reader enter its idle wait before the first byte exists.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let before_send = core::clock_micros().unwrap();
+        peer.write_all(&reply(1, sso::PUSH)).await.unwrap();
+        connection.next_push().await.unwrap();
+        let after_receive = core::clock_micros().unwrap();
+        connection.close().await;
+        debug.close();
+        let rows = packet_debug_records(&root);
+        assert_eq!(rows.len(), 1);
+        let recorded = rows[0]["timeMicros"].as_u64().unwrap();
+        assert!(
+            recorded >= before_send,
+            "idle time must not become packet arrival time"
+        );
+        assert!(recorded <= after_receive);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn packet_debug_partial_write_records_only_bytes_accepted_by_tcp() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private/accounts/partial-write");
+        let debug = crate::packet_debug::Recorder::new(root.clone());
+        debug.set_enabled(true).unwrap();
+        let (connection, mut peer, cancel) =
+            crate::packet_debug::scope(debug.clone(), pair()).await;
+        let bytes = vec![0x7d; 8 * 1024 * 1024];
+        let result = connection
+            .write_oneway(
+                1,
+                sso::ACK,
+                bytes.clone(),
+                Duration::from_millis(80),
+                &cancel,
+            )
+            .await;
+        let sent = match result {
+            Err(error) => {
+                assert_eq!(error.delivery, Delivery::Unknown);
+                false
+            }
+            Ok(()) => true,
+        };
+        connection.close().await;
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        debug.close();
+        let rows = packet_debug_records(&root);
+        assert_eq!(rows.len(), 1);
+        assert!(!received.is_empty());
+        assert_eq!(rows[0]["frameHex"], hex::encode(&received));
+        assert_eq!(rows[0]["size"], received.len());
+        assert_eq!(rows[0]["expectedSize"], bytes.len());
+        assert_eq!(rows[0]["complete"], sent);
+        assert_eq!(rows[0]["error"].is_null(), sent);
+        if !sent {
+            assert!(received.len() < bytes.len());
+        }
     }
     #[tokio::test]
     async fn early_response_waits_for_write_receipt() {

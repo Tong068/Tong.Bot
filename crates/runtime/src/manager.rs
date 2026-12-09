@@ -21,6 +21,12 @@ use zeroize::Zeroizing;
 
 pub const MAX_ACCOUNTS: usize = 3000;
 
+enum StartMode {
+    Restore,
+    Qr,
+    RenewQr,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
@@ -33,6 +39,8 @@ pub struct Record {
     pub pending_login: bool,
     #[serde(default)]
     pub transfer_suspended: bool,
+    #[serde(default)]
+    pub packet_debug: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -213,6 +221,7 @@ impl Manager {
             profile: crate::core::profile::Profile::Linux,
             pending_login: false,
             transfer_suspended: false,
+            packet_debug: false,
         };
         store.write("account.json", &serde_json::to_vec(&record).unwrap())?;
         let mut next = registry.clone();
@@ -278,6 +287,7 @@ impl Manager {
             profile,
             pending_login: true,
             transfer_suspended: false,
+            packet_debug: false,
         };
         store.write("account.json", &serde_json::to_vec(&record).unwrap())?;
         let mut next = registry.clone();
@@ -322,6 +332,76 @@ impl Manager {
         self.events.publish(
             "accounts-changed",
             json!({"accountId":id,"code":"ACCOUNT_RENAMED"}),
+        );
+        Ok(())
+    }
+    /// Change only this account's packet capture; the QQ connection stays running.
+    pub async fn set_packet_debug(self: &Arc<Self>, id: uuid::Uuid, enabled: bool) -> Result<()> {
+        let manager = self.clone();
+        // Finish the live/persisted switch together even if the HTTP caller leaves.
+        tokio::spawn(async move { manager.set_packet_debug_inner(id, enabled).await })
+            .await
+            .map_err(|_| Error {
+                code: "PACKET_DEBUG_WRITER",
+            })?
+    }
+    async fn set_packet_debug_inner(&self, id: uuid::Uuid, enabled: bool) -> Result<()> {
+        let _op = self.operation.lock().await;
+        check(!self.is_closing(), "SERVICE_STOPPING")?;
+        let mut registry = self.registry.lock().await;
+        let mut next = registry.clone();
+        let record = next.accounts.iter_mut().find(|r| r.id == id).ok_or(Error {
+            code: "ACCOUNT_NOT_FOUND",
+        })?;
+        let previous = record.packet_debug;
+        let account = self.accounts.lock().await.get(&id).cloned();
+        let recorder = account
+            .as_ref()
+            .map(|a| a.packet_debug())
+            .unwrap_or_else(|| {
+                crate::packet_debug::Recorder::new(self.store.root.join(id.to_string()))
+            });
+        let target = recorder.clone();
+        let live = account.is_some();
+        let applied = tokio::task::spawn_blocking(move || {
+            let result = target.set_enabled(enabled);
+            if !live {
+                target.close();
+            }
+            result
+        })
+        .await
+        .map_err(|_| Error {
+            code: "PACKET_DEBUG_IO",
+        })?;
+        if let Err(error) = applied {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = recorder.set_enabled(previous);
+                if !live {
+                    recorder.close();
+                }
+            })
+            .await;
+            return Err(error);
+        }
+        record.packet_debug = enabled;
+        if let Err(error) = self
+            .store
+            .write("accounts.json", &serde_json::to_vec(&next).unwrap())
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = recorder.set_enabled(previous);
+                if !live {
+                    recorder.close();
+                }
+            })
+            .await;
+            return Err(error);
+        }
+        *registry = next;
+        self.events.publish(
+            "accounts-changed",
+            json!({"accountId":id,"code":"ACCOUNT_PACKET_DEBUG_UPDATED","packetDebug":enabled}),
         );
         Ok(())
     }
@@ -450,6 +530,11 @@ impl Manager {
             )
         };
         let a = Account::for_profile(a, record.profile);
+        if record.packet_debug {
+            let recorder = a.packet_debug();
+            // Capture errors are exposed separately and must not take QQ offline.
+            let _ = tokio::task::spawn_blocking(move || recorder.set_enabled(true)).await;
+        }
         a.set_log_identity(
             if record.pending_login {
                 ""
@@ -462,6 +547,21 @@ impl Manager {
         Ok(a)
     }
     pub async fn start(&self, id: Option<uuid::Uuid>, qr: bool) -> Result<()> {
+        self.start_mode(
+            id,
+            if qr {
+                StartMode::Qr
+            } else {
+                StartMode::Restore
+            },
+        )
+        .await
+    }
+    /// Renew this instance's tickets with an explicit scan, preserving its owner and device.
+    pub async fn renew_qr(&self, id: uuid::Uuid) -> Result<()> {
+        self.start_mode(Some(id), StartMode::RenewQr).await
+    }
+    async fn start_mode(&self, id: Option<uuid::Uuid>, mode: StartMode) -> Result<()> {
         let _op = self.operation.lock().await;
         check(!self.is_closing(), "SERVICE_STOPPING")?;
         let id = {
@@ -476,10 +576,10 @@ impl Manager {
             id
         };
         let a = self.account(Some(id)).await?;
-        if qr {
-            a.start_qr().await?;
-        } else {
-            a.start().await?;
+        match mode {
+            StartMode::Restore => a.start().await?,
+            StartMode::Qr => a.start_qr().await?,
+            StartMode::RenewQr => a.renew_qr().await?,
         }
         if let Err(error) = self.remember_running(id, true).await {
             // Do not leave an accepted but unrecorded account running.
@@ -627,6 +727,7 @@ impl Manager {
             profile: crate::core::profile::Profile::parse(&device.profile)?,
             pending_login: false,
             transfer_suspended: false,
+            packet_debug: false,
         };
         store.write("device.json", data.device_json.as_bytes())?;
         store.write("session-state.json", data.session_json.as_bytes())?;
@@ -777,7 +878,11 @@ impl Manager {
                 storage_code = Some("ACCOUNT_ALREADY_EXISTS");
             }
             let device = view.map_or(Value::Null, |v| v.device.clone());
-            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended}));
+            let packet_debug_status = accounts.get(&r.id).map(|a| a.packet_debug().status()).unwrap_or_else(|| json!({
+                "enabled":r.packet_debug,"recording":false,"error":null,"packets":0,"bytes":0,"pendingPackets":0,"failedPackets":0,
+                "directory":self.store.root.join(r.id.to_string()).join("packet-debug")
+            }));
+            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status}));
         }
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }

@@ -15,8 +15,9 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/auth/logout` | POST 撤销当前会话与迁移预览 |
 | `/sign/status` | GET Tong.sign 配置、健康状态和固定协议路径；后台探测并共享 15 秒缓存，首次立即返回 `state:checking`；`state` 为 `unconfigured/checking/healthy/unhealthy`，`checkedAt` 为最近完成检测的 Unix 毫秒时间或 null；失败不回退本地 |
 | `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线实例；最多 3000 个，创建和迁移导入共用此上限 |
-| `/instances/{id}` | PATCH `{displayName?,deviceName?}`；绑定后禁止修改设备 |
+| `/instances/{id}` | PATCH `{displayName?,deviceName?,packetDebug?}`；绑定后禁止修改设备；`packetDebug` 为本账号独立的完整收发包记录开关，默认 `false`，在线修改不重连 |
 | `/instances/{id}/start` | POST 发起真实登录/票据恢复 |
+| `/instances/{id}/renew-qr` | POST 为已停止的实例重新发起扫码登录；保留原账号、设备与旧票据，新登录成功后更新票据 |
 | `/instances/{id}/stop` | POST 停止连接并保留恢复票据 |
 | `/instances/{id}/logout` | POST 退出本客户端账号并清理票据 |
 | `/instances/{id}` | DELETE 停止并删除实例及本机数据、关联 OneBot 连接；无需签名服务可用 |
@@ -40,6 +41,12 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/migration/import` | POST `{previewId}`；只创建新实例，QQ 或设备冲突会拒绝，不覆盖 |
 
 响应失败包含稳定错误码，不回显异常消息、请求正文或签名返回秘密。未知 JSON 顶层字段及重复字段被拒绝。迁移文件最大 2 MiB，账号数据、加密方式与错误码见[登录态迁移](migration.md)。上传不接收路径，不读取客户端指定主机文件。
+
+恢复登录返回 `SSO_AUTHENTICATION_MISMATCH`、`LOGIN_QR_REQUIRED` 或 `TONG_SIGN_FRESH_QR_REQUIRED` 时，账号页提供“重新扫码登录”，调用 `/instances/{id}/renew-qr`，不再重复恢复旧登录态。该接口沿用管理会话、同源和 CSRF 校验，不接受正在运行或已迁移挂起的实例。扫码必须使用原绑定账号；取消、过期或登录失败不会删除旧票据，也不会重置设备或 OneBot 连接。认证错误仍保留原错误码，不放宽 SSO 响应校验。
+
+实例 DTO 的 `packetDebug` 是已保存的账号开关，`packetDebugStatus` 包含 `enabled`、`recording`、`error`、`directory`、`packets`、`bytes`、`pendingPackets`、`failedPackets`（计数为本进程当前 Recorder 生命周期内的值；尚未载入账号时为 0）。开启后记录该账号所有 QQ SSO 主连接原始帧，包括登录、重连、心跳、请求、应答与推送；能解码的响应同时记录完整 body 和 SSO 头字段。Sign / 媒体 HTTP、OneBot 流量不在此范围。数据写入该实例私有目录下 `packet-debug/` 的 JSONL 分卷，不在 DTO、SSE 或普通日志中返回 payload。
+
+JSONL 每条含 `schemaVersion:1`、`timeMicros`（Unix 微秒）、`accountId`、`connectionId`、`generation`、`peer`、`direction`（`send` / `receive`）、`size`、`expectedSize`、`complete`、`error`、`command`、`sequence`、完整 `frameHex`，以及可解码响应的 `decoded`（含完整 `bodyHex`、`reserveHex`、`sessionIdHex`、`errorMessageHex`、`errorTrailerHex`）。`send` 仅证明字节被本机 TCP 写入接口接受；`complete:false` 保留部分收发的真实字节，不把中断发送标记为成功。每卷约 64 MiB、单条不拆分，不自动删除旧卷。磁盘或有界写入队列异常会设置 `error`、停止记录并累计 `failedPackets`，不关闭 QQ 连接；排除故障后 PATCH `{"packetDebug":true}` 可重试。开关在服务重启后保留；导入迁移账号默认关闭。
 
 账号当前固定使用 Linux profile；不接受 macOS profile。自定义设备名为 1–64 个 ASCII 字母、数字、下划线或短横线，首次登录绑定后不可编辑。
 

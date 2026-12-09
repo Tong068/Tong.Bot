@@ -6,6 +6,8 @@ export interface InstanceStatus {
   uin: number; nickname: string; state: string; connected: boolean; online: boolean;
   tokenReady: boolean; signHealthy: boolean; error: string | null; hasTickets: boolean;
   transferSuspended?: boolean;
+  packetDebug?: boolean;
+  packetDebugStatus?: { enabled: boolean; recording: boolean; error: string | null; packets: number; bytes: number; failedPackets?: number; directory: string } | null;
   oneBotState?: string; oneBotConnected?: boolean; oneBotAvailable?: boolean; signConfigured?: boolean;
   signState?: SignStatus['state'];
 }
