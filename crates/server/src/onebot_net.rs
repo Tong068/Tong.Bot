@@ -16,6 +16,8 @@ use tong_runtime::manager::Record;
 // The read buffer grows for large frames; protocol limits remain unchanged.
 const WS_READ_BUFFER: usize = 4 * 1024;
 const WS_WRITE_BUFFER: usize = 4 * 1024;
+pub(super) const GLOBAL_INSTANCE_ID: &str = "*";
+const GLOBAL_CONNECTION_PREFIX: &str = "global:";
 
 fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
@@ -136,7 +138,12 @@ fn read_settings(app: &App, record: &Record) -> ApiResult<ConnectionSettings> {
         Legacy(Settings),
     }
     match serde_json::from_slice(&bytes).map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422))? {
-        Saved::Connections(saved) => Ok(saved.connections),
+        Saved::Connections(mut saved) => {
+            saved
+                .connections
+                .retain(|id, _| !id.starts_with(GLOBAL_CONNECTION_PREFIX));
+            Ok(saved.connections)
+        }
         Saved::Legacy(settings) => Ok([("legacy".into(), settings)].into()),
     }
 }
@@ -145,7 +152,12 @@ fn save_settings(app: &App, record: &Record, connections: &ConnectionSettings) -
         &app.manager()?.root_for(record),
         "onebot.json",
         &serde_json::to_vec(&SavedConnections {
-            connections: connections.clone(),
+            // Global credentials live only in the shared configuration file.
+            connections: connections
+                .iter()
+                .filter(|(id, _)| !id.starts_with(GLOBAL_CONNECTION_PREFIX))
+                .map(|(id, settings)| (id.clone(), settings.clone()))
+                .collect(),
         })
         .unwrap(),
     )?;
@@ -236,6 +248,13 @@ impl Adapters {
                     gate = app.connection_gate.lock() => gate,
                 };
                 let Ok(manager) = app.manager() else { break };
+                if let Err(err) = inherit_unconfigured_accounts(&app).await {
+                    tracing::warn!(
+                        operation = "onebot-inherit",
+                        code = err.0,
+                        "new account adapter configuration could not be read"
+                    );
+                }
                 let mut entries = app.adapters.entries.lock().await;
                 for id in entries.keys().copied().collect::<Vec<_>>() {
                     let Ok(mut record) = manager.record_by_id(id).await else {
@@ -292,17 +311,30 @@ async fn online_generation(app: &App, record: &Record) -> Option<u64> {
     (!record.pending_login && !record.transfer_suspended && status.online)
         .then_some(status.generation)
 }
+fn runtime_connection_id(row: &Value) -> ApiResult<String> {
+    let id = row["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(ApiError("ONEBOT_CONFIG_INVALID", 422))?;
+    Ok(if row["instanceId"] == GLOBAL_INSTANCE_ID {
+        format!("{GLOBAL_CONNECTION_PREFIX}{id}")
+    } else {
+        id.to_owned()
+    })
+}
+
 fn settings_from_connections(rows: &[Value]) -> ApiResult<ConnectionSettings> {
     let mut connections = BTreeMap::new();
     for row in rows.iter().filter(|row| row["enabled"] == true) {
-        let id = row["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or(ApiError("ONEBOT_CONFIG_INVALID", 422))?;
+        let global = row["instanceId"] == GLOBAL_INSTANCE_ID;
+        let id = runtime_connection_id(row)?;
         let mut settings = Settings::default();
         let kind = row["kind"]
             .as_str()
             .ok_or(ApiError("ONEBOT_KIND_INVALID", 422))?;
+        if global && kind != "reverse_ws" {
+            return Err(ApiError("ONEBOT_GLOBAL_REVERSE_WS_ONLY", 422));
+        }
         let secret = row["accessToken"].as_str().unwrap_or("").to_owned();
         match kind {
             "http_api" => {
@@ -349,12 +381,13 @@ fn settings_from_connections(rows: &[Value]) -> ApiResult<ConnectionSettings> {
             _ => return Err(ApiError("ONEBOT_KIND_INVALID", 422)),
         }
         settings.validate()?;
-        if connections.insert(id.to_owned(), settings).is_some() {
+        if connections.insert(id, settings).is_some() {
             return Err(ApiError("ONEBOT_CONFIG_INVALID", 422));
         }
     }
     Ok(connections)
 }
+#[cfg(test)]
 pub(super) async fn apply_tong_connections(
     app: &Arc<App>,
     record: Record,
@@ -363,12 +396,99 @@ pub(super) async fn apply_tong_connections(
     let next = settings_from_connections(rows)?;
     apply_settings(app, record, next).await
 }
+fn read_configured_connections(app: &App) -> ApiResult<Option<Vec<Value>>> {
+    store::read_private(&app.config.private_dir, "onebot-connections.json")?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422))
+        })
+        .transpose()
+}
+
+fn settings_for_account(
+    app: &App,
+    record: &Record,
+    configured: Option<&[Value]>,
+    managed_local_ids: &[String],
+) -> ApiResult<ConnectionSettings> {
+    let Some(configured) = configured else {
+        return read_settings(app, record);
+    };
+    let instance_id = record.id.to_string();
+    let rows = configured
+        .iter()
+        .filter(|row| row["instanceId"] == GLOBAL_INSTANCE_ID || row["instanceId"] == instance_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    // Remove only centrally managed IDs, including IDs deleted/moved in this
+    // transaction. Never erase legacy/unmanaged account-local connections.
+    let mut settings = read_settings(app, record)?;
+    for id in managed_local_ids {
+        settings.remove(id);
+    }
+    for row in rows.iter().filter(|row| row["instanceId"] == instance_id) {
+        let id = row["id"]
+            .as_str()
+            .ok_or(ApiError("ONEBOT_CONFIG_INVALID", 422))?;
+        settings.remove(id);
+    }
+    settings.extend(settings_from_connections(&rows)?);
+    Ok(settings)
+}
+
+pub(super) async fn apply_account_connections(
+    app: &Arc<App>,
+    record: Record,
+    configured: &[Value],
+    managed_local_ids: &[String],
+) -> ApiResult<()> {
+    let next = settings_for_account(app, &record, Some(configured), managed_local_ids)?;
+    apply_settings(app, record, next).await
+}
+
+// Callers hold connection_gate so account creation and global CRUD are serialized.
+pub(super) async fn inherit_connections(app: &Arc<App>, record: Record) -> ApiResult<()> {
+    let configured = read_configured_connections(app)?;
+    let next = settings_for_account(app, &record, configured.as_deref(), &[])?;
+    apply_settings(app, record, next).await
+}
+
+async fn inherit_unconfigured_accounts(app: &Arc<App>) -> ApiResult<()> {
+    let records = app.manager()?.records().await;
+    let missing = {
+        let entries = app.adapters.entries.lock().await;
+        records
+            .into_iter()
+            .filter(|record| !entries.contains_key(&record.id))
+            .collect::<Vec<_>>()
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let configured = read_configured_connections(app)?;
+    for record in missing {
+        let next = settings_for_account(app, &record, configured.as_deref(), &[]);
+        let result = match next {
+            Ok(next) => apply_settings(app, record, next).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                operation = "onebot-inherit",
+                code = err.0,
+                "account adapter configuration could not be applied"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Value) -> Value {
     let online = online_generation(app, record).await.is_some();
+    let id = runtime_connection_id(row).unwrap_or_default();
     let entries = app.adapters.entries.lock().await;
     let entry = entries
         .get(&record.id)
-        .and_then(|connections| connections.get(row["id"].as_str().unwrap_or("")))
+        .and_then(|connections| connections.get(&id))
         .and_then(|entry| entry.running.as_ref())
         .filter(|_| online);
     connection_state(record, row, online, entry)
@@ -422,8 +542,92 @@ fn connection_state(record: &Record, row: &Value, online: bool, entry: Option<&R
             _ => ("error", false, "ONEBOT_KIND_INVALID"),
         }
     };
-    json!({"id":row["id"],"name":row["name"],"kind":kind,"transport":transport,"instanceId":record.id,"state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),"configured":enabled,"error":error,"sent":0,"failures":0,"lost":0,"connections":entry.map_or(0,|e|e.stats.clients.load(Ordering::Relaxed))})
+    let id = if row["instanceId"] == GLOBAL_INSTANCE_ID {
+        json!(format!(
+            "{GLOBAL_CONNECTION_PREFIX}{}:{}",
+            row["id"].as_str().unwrap_or(""),
+            record.id
+        ))
+    } else {
+        row["id"].clone()
+    };
+    let connections = if kind == "reverse_ws" {
+        usize::from(connected)
+    } else {
+        entry.map_or(0, |e| e.stats.clients.load(Ordering::Relaxed))
+    };
+    json!({"id":id,"connectionId":row["id"],"name":row["name"],"kind":kind,"transport":transport,"instanceId":record.id,"accountName":record.label,"uin":record.uin,"online":online,"state":state,"connected":connected,"healthy":matches!(state,"listening"|"connected"),"configured":enabled,"error":error,"sent":0,"failures":0,"lost":0,"connections":connections})
 }
+
+pub(super) async fn global_connection_status(app: &Arc<App>, row: &Value) -> Value {
+    let Ok(manager) = app.manager() else {
+        return Value::Null;
+    };
+    let mut accounts = Vec::new();
+    for record in manager.records().await {
+        accounts.push(connection_status(app, &record, row).await);
+    }
+    global_connection_state(row, accounts)
+}
+
+fn global_connection_state(row: &Value, accounts: Vec<Value>) -> Value {
+    let enabled = row["enabled"] == true;
+    let online = accounts
+        .iter()
+        .filter(|account| account["online"] == true)
+        .count();
+    let connected = accounts
+        .iter()
+        .filter(|account| account["connected"] == true)
+        .count();
+    let errors = accounts
+        .iter()
+        .filter(|account| account["state"] == "error")
+        .count();
+    let waiting = accounts
+        .iter()
+        .filter(|account| account["state"] == "waiting_login")
+        .count();
+    let state = if !enabled {
+        "disabled"
+    } else if online == 0 {
+        "waiting_login"
+    } else if connected == online {
+        "connected"
+    } else if connected > 0 {
+        "partial"
+    } else if errors > 0 {
+        "error"
+    } else if accounts
+        .iter()
+        .any(|account| account["state"] == "starting")
+    {
+        "starting"
+    } else {
+        "reconnecting"
+    };
+    let error = accounts
+        .iter()
+        .find(|account| !account["error"].is_null())
+        .map(|account| account["error"].clone())
+        .unwrap_or(Value::Null);
+    let total = |field: &str| -> u64 {
+        accounts
+            .iter()
+            .filter_map(|account| account[field].as_u64())
+            .sum()
+    };
+    json!({
+        "id":row["id"],"name":row["name"],"kind":row["kind"],"transport":row["kind"],
+        "instanceId":GLOBAL_INSTANCE_ID,"state":state,"configured":enabled,
+        "connected":enabled && connected > 0,"healthy":enabled && online > 0 && connected == online,
+        "error":error,"accountCount":accounts.len(),"onlineCount":online,
+        "connectedCount":connected,"waitingCount":waiting,"errorCount":errors,
+        "connections":total("connections"),"sent":total("sent"),"failures":total("failures"),"lost":total("lost"),
+        "accounts":accounts
+    })
+}
+
 async fn apply_settings(app: &Arc<App>, record: Record, next: ConnectionSettings) -> ApiResult<()> {
     let generation = online_generation(app, &record).await;
     configure(app, record, next, generation).await
@@ -438,7 +642,15 @@ async fn configure(
     if app.stop.is_cancelled() {
         return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
     }
-    let old = read_settings(app, &record)?;
+    // The runtime includes shared adapters that are deliberately not duplicated
+    // in onebot.json; keep those settings when rolling back a failed change.
+    let old = match entries.get(&record.id) {
+        Some(adapters) => adapters
+            .iter()
+            .map(|(id, adapter)| (id.clone(), adapter.settings.clone()))
+            .collect(),
+        None => read_settings(app, &record)?,
+    };
     let adapters = entries.entry(record.id).or_default();
     let result = async {
         reconcile_connections(app, &record, adapters, &next, generation, true).await?;
@@ -510,23 +722,9 @@ pub async fn restore(app: &Arc<App>) -> ApiResult<()> {
         return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
     }
     let records = app.manager()?.records().await;
-    let configured = store::read_private(&app.config.private_dir, "onebot-connections.json")?
-        .map(|bytes| {
-            serde_json::from_slice::<Vec<Value>>(&bytes)
-                .map_err(|_| ApiError("ONEBOT_CONFIG_INVALID", 422))
-        })
-        .transpose()?;
+    let configured = read_configured_connections(app)?;
     for record in records {
-        let settings = if let Some(configured) = &configured {
-            let rows = configured
-                .iter()
-                .filter(|row| row["instanceId"].as_str() == Some(&record.id.to_string()))
-                .cloned()
-                .collect::<Vec<_>>();
-            settings_from_connections(&rows)
-        } else {
-            read_settings(app, &record)
-        };
+        let settings = settings_for_account(app, &record, configured.as_deref(), &[]);
         match settings {
             Ok(settings) => {
                 save_settings(app, &record, &settings)?;
@@ -991,8 +1189,12 @@ async fn report(ep: Endpoint) {
 }
 
 #[cfg(test)]
+mod global_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod multiple_tests;
+#[cfg(test)]
+mod transaction_tests;
 #[cfg(test)]
 mod transport_tests;

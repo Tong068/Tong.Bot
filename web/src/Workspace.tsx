@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import { api } from './api';
 import { useLiveStore, useLiveSelector, type LiveState } from './stream';
-import { instanceOneBotStatus } from './nodeStatus';
+import { connectionNodes, instanceOneBotStatus } from './nodeStatus';
 import { Modal, Notice, useOperation } from './ui';
 import { useResource } from './workspaceData';
 import { readRoute } from './navigation';
@@ -33,7 +33,7 @@ function WorkspaceContent({ username, onLogout }: { username: string; onLogout: 
   }), [liveStore, accounts.refresh]);
   const op = useOperation();
   const page = route.page;
-  const nodes = useMemo(() => (connections.data ?? []).flatMap(c => c.status ? [c.status] : []), [connections.data]);
+  const nodes = useMemo(() => connectionNodes(connections.data ?? []), [connections.data]);
   const instances = useMemo(() => (accounts.data ?? []).map(instance => {
     const status = instanceOneBotStatus(instance.id, nodes);
     return { ...instance, signConfigured: sign.data?.configured, signState: sign.data?.state, signHealthy: (sign.data?.healthy ?? false) && !!sign.data?.profiles.find(p => p.profile === instance.profile)?.available, oneBotAvailable: status.available, oneBotState: connections.data === null ? '未报告' : status.state };

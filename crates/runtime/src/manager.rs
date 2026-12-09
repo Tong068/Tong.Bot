@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod limits_tests;
+mod startup;
+#[cfg(test)]
+mod startup_tests;
 mod storage;
 use crate::{
     Events,
@@ -38,6 +41,7 @@ struct Registry {
     accounts: Vec<Record>,
 }
 pub struct Manager {
+    startup: startup::Startup,
     storage_cache: Arc<storage::Cache>,
     databases: std::sync::Mutex<BTreeMap<uuid::Uuid, crate::messages::Database>>,
     operation: Mutex<()>,
@@ -77,7 +81,9 @@ impl Manager {
             registry.selected.is_none_or(|id| ids.contains(&id)),
             "ACCOUNT_REGISTRY_INVALID",
         )?;
+        let startup = startup::Startup::load(&store, &registry, &events);
         Ok(Arc::new(Self {
+            startup,
             storage_cache: Default::default(),
             databases: Default::default(),
             operation: Mutex::new(()),
@@ -355,8 +361,8 @@ impl Manager {
     }
     pub async fn logout(&self, id: uuid::Uuid) -> Result<()> {
         let _op = self.operation.lock().await;
-        let account = self.account(Some(id)).await?;
-        account.stop().await?;
+        self.record_by_id(id).await?;
+        self.stop_requested(id).await?;
         let store = Store::acquire(&self.store.root.join(id.to_string()))?;
         crate::store::remove_private(&store.root, "session-state.json")?;
         self.events.publish(
@@ -368,11 +374,7 @@ impl Manager {
     pub async fn delete(&self, id: uuid::Uuid) -> Result<()> {
         let _op = self.operation.lock().await;
         self.record_by_id(id).await?;
-        // Deleting an offline account must not require a configured signing service.
-        let account = self.accounts.lock().await.get(&id).cloned();
-        if let Some(account) = account {
-            account.stop().await?;
-        }
+        self.stop_requested(id).await?;
         let mut registry = self.registry.lock().await;
         let root = self.store.root.join(id.to_string());
         let store = Store::acquire(&root)?;
@@ -461,7 +463,8 @@ impl Manager {
     }
     pub async fn start(&self, id: Option<uuid::Uuid>, qr: bool) -> Result<()> {
         let _op = self.operation.lock().await;
-        {
+        check(!self.is_closing(), "SERVICE_STOPPING")?;
+        let id = {
             let r = self.registry.lock().await;
             let id = id.or(r.selected).ok_or(Error {
                 code: "ACCOUNT_NOT_SELECTED",
@@ -470,17 +473,30 @@ impl Manager {
                 code: "ACCOUNT_NOT_FOUND",
             })?;
             check(!record.transfer_suspended, "ACCOUNT_TRANSFER_SUSPENDED")?;
-        }
-        let a = self.account(id).await?;
+            id
+        };
+        let a = self.account(Some(id)).await?;
         if qr {
-            a.start_qr().await
+            a.start_qr().await?;
         } else {
-            a.start().await
+            a.start().await?;
         }
+        if let Err(error) = self.remember_running(id, true).await {
+            // Do not leave an accepted but unrecorded account running.
+            if let Err(stop_error) = a.stop().await {
+                tracing::error!(operation = "account-startup", code = stop_error.code);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     pub async fn stop(&self, id: Option<uuid::Uuid>) -> Result<()> {
         let _op = self.operation.lock().await;
-        self.account(id).await?.stop().await
+        let id = id.or(self.registry.lock().await.selected).ok_or(Error {
+            code: "ACCOUNT_NOT_SELECTED",
+        })?;
+        self.record_by_id(id).await?;
+        self.stop_requested(id).await
     }
     pub async fn export(
         &self,
@@ -524,10 +540,7 @@ impl Manager {
             })?,
         };
         data.validate()?;
-        let account = self.accounts.lock().await.get(&id).cloned();
-        if let Some(a) = account {
-            a.stop().await?;
-        }
+        self.stop_requested(id).await?;
         let store = Store::acquire(&root)?;
         // Take the final snapshot only after the owner released its lock.
         data.device_json = String::from_utf8(store.read("device.json")?.ok_or(Error {
@@ -672,6 +685,7 @@ impl Manager {
         let record = next.accounts.iter_mut().find(|v| v.id == id).ok_or(Error {
             code: "ACCOUNT_NOT_FOUND",
         })?;
+        self.remember_running(id, false).await?;
         let store = Store::acquire(&self.store.root.join(id.to_string()))?;
         record.transfer_suspended = false;
         store.write("account.json", &serde_json::to_vec(record).unwrap())?;
@@ -768,6 +782,7 @@ impl Manager {
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }
     pub async fn close(&self) -> Result<()> {
+        self.stop_startup().await;
         let _op = self.operation.lock().await;
         let accounts = self
             .accounts

@@ -1,10 +1,11 @@
-import type { NodeStatus } from './types';
+import { GLOBAL_INSTANCE_ID } from './connectionModel';
+import type { ConnectionView, NodeStatus } from './types';
 
 export function isForwardListener(node: NodeStatus) {
   return node.transport === 'http_api' || node.transport === 'forward_ws';
 }
 export function nodeAvailable(node: NodeStatus) {
-  return node.state === 'connected' || (isForwardListener(node) && node.state === 'listening');
+  return node.state === 'connected' || (node.state === 'partial' && node.connected === true) || (isForwardListener(node) && node.state === 'listening');
 }
 export function instanceOneBotStatus(instanceId: string, nodes: NodeStatus[]) {
   const related = nodes.filter(node => node.instanceId === instanceId);
@@ -16,4 +17,14 @@ export function instanceOneBotStatus(instanceId: string, nodes: NodeStatus[]) {
     related.some(node => node.state === 'error') ? '节点异常' : related.length && related.every(node => node.state === 'disabled') ? '未启用' :
       related.length ? '未连接' : '未配置节点';
   return { available, state };
+}
+/** Global reverse WS rows report per-account sockets; the summary must never enter exact-account logic. */
+export function connectionStatusNodes(connection: Pick<ConnectionView, 'instanceId' | 'status'>): NodeStatus[] {
+  const status = connection.status;
+  if (!status) return [];
+  if (connection.instanceId !== GLOBAL_INSTANCE_ID) return [status];
+  return Array.isArray(status.accounts) ? status.accounts : [];
+}
+export function connectionNodes(connections: Pick<ConnectionView, 'instanceId' | 'status'>[]): NodeStatus[] {
+  return connections.flatMap(connection => connectionStatusNodes(connection));
 }

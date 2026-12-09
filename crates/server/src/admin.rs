@@ -641,6 +641,7 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
     let os = caps["deviceTemplate"]["osVersion"]
         .as_str()
         .ok_or(ApiError("SIGN_PROFILE_UNAVAILABLE", 503))?;
+    let _gate = app.connection_gate.lock().await;
     let id = manager
         .add_pending_profile(
             input.display_name.trim().into(),
@@ -649,6 +650,7 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
             profile,
         )
         .await?;
+    inherit_instance_connections(&app, id).await?;
     let status = manager.snapshot().await;
     Ok(Json(
         instance_rows(&status)
@@ -656,6 +658,18 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
             .find(|row| row["id"] == id.to_string())
             .unwrap_or(Value::Null),
     ))
+}
+
+async fn inherit_instance_connections(app: &Arc<App>, id: Uuid) -> ApiResult<()> {
+    let manager = app.manager()?;
+    let record = manager.record_by_id(id).await?;
+    if let Err(error) = onebot_net::inherit_connections(app, record).await {
+        // Do not leave a half-created/imported account behind on configuration failure.
+        app.adapters.remove(id).await;
+        manager.delete(id).await?;
+        return Err(error);
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -748,12 +762,8 @@ async fn delete_instance(
     app.adapters.remove(id).await;
     if let Err(error) = manager.delete(id).await {
         save_connections(&app, &old)?;
-        let rows = old
-            .iter()
-            .filter(|row| row.instance_id == id.to_string())
-            .map(adapter_value)
-            .collect::<Vec<_>>();
-        let _ = onebot_net::apply_tong_connections(&app, record, &rows).await;
+        let rows = old.iter().map(adapter_value).collect::<Vec<_>>();
+        let _ = onebot_net::apply_account_connections(&app, record, &rows, &[]).await;
         return Err(error.into());
     }
     Ok(Json(json!({"ok":true})))
@@ -906,7 +916,9 @@ async fn import_migration(
             Zeroizing::new(preview.password.to_string()),
         )
     };
+    let _gate = app.connection_gate.lock().await;
     let id = app.manager()?.import(envelope, password, true).await?;
+    inherit_instance_connections(&app, id).await?;
     auth.previews.lock().await.remove(&input.preview_id);
     let row = instance_rows(&app.manager()?.snapshot().await)
         .into_iter()
@@ -1022,21 +1034,23 @@ fn adapter_value(row: &StoredConnection) -> Value {
     value
 }
 async fn connection_view(app: &Arc<App>, row: &StoredConnection) -> Value {
-    let status = match Uuid::parse_str(&row.instance_id) {
-        Ok(id) => match app.manager().and_then(|manager| Ok(manager.clone())) {
-            Ok(manager) => match manager.record_by_id(id).await {
-                Ok(record) => {
-                    onebot_net::connection_status(app, &record, &connection_value(row)).await
-                }
-                Err(_) => {
-                    json!({"id":row.id,"instanceId":row.instance_id,"state":"error","error":"ACCOUNT_NOT_FOUND"})
-                }
+    let mut result = connection_value(row);
+    let status = if row.instance_id == onebot_net::GLOBAL_INSTANCE_ID {
+        onebot_net::global_connection_status(app, &result).await
+    } else {
+        match Uuid::parse_str(&row.instance_id) {
+            Ok(id) => match app.manager() {
+                Ok(manager) => match manager.record_by_id(id).await {
+                    Ok(record) => onebot_net::connection_status(app, &record, &result).await,
+                    Err(_) => {
+                        json!({"id":row.id,"instanceId":row.instance_id,"state":"error","error":"ACCOUNT_NOT_FOUND"})
+                    }
+                },
+                Err(_) => Value::Null,
             },
             Err(_) => Value::Null,
-        },
-        Err(_) => Value::Null,
+        }
     };
-    let mut result = connection_value(row);
     result["status"] = status;
     result
 }
@@ -1053,7 +1067,18 @@ async fn nodes(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let view = connection_view(&app, &row).await;
-        result.push(view["status"].clone());
+        if row.instance_id == onebot_net::GLOBAL_INSTANCE_ID {
+            // Account pages consume individual nodes, not the all-account summary.
+            result.extend(
+                view["status"]["accounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        } else {
+            result.push(view["status"].clone());
+        }
     }
     Ok(Json(Value::Array(result)))
 }
@@ -1074,6 +1099,9 @@ fn validate_connection_set(rows: &[StoredConnection]) -> ApiResult<()> {
             ),
             "ONEBOT_KIND_INVALID",
         )?;
+        if row.instance_id == onebot_net::GLOBAL_INSTANCE_ID && row.kind != "reverse_ws" {
+            return Err(ApiError("ONEBOT_GLOBAL_REVERSE_WS_ONLY", 422));
+        }
         core::check(
             (5..=3600).contains(&row.heartbeat_seconds)
                 && (1..=300).contains(&row.reconnect_seconds)
@@ -1127,12 +1155,21 @@ async fn build_connection(
     previous: Option<&StoredConnection>,
     id: String,
 ) -> ApiResult<StoredConnection> {
-    let instance_id =
-        Uuid::parse_str(&input.instance_id).map_err(|_| ApiError("INSTANCE_NOT_FOUND", 404))?;
-    let record = app.manager()?.record_by_id(instance_id).await?;
-    if input.enabled && record.pending_login {
-        return Err(ApiError("ONEBOT_ACCOUNT_NOT_BOUND", 409));
-    }
+    let instance_id = if input.instance_id == onebot_net::GLOBAL_INSTANCE_ID {
+        app.manager()?;
+        if input.kind != "reverse_ws" {
+            return Err(ApiError("ONEBOT_GLOBAL_REVERSE_WS_ONLY", 422));
+        }
+        onebot_net::GLOBAL_INSTANCE_ID.to_owned()
+    } else {
+        let id =
+            Uuid::parse_str(&input.instance_id).map_err(|_| ApiError("INSTANCE_NOT_FOUND", 404))?;
+        let record = app.manager()?.record_by_id(id).await?;
+        if input.enabled && record.pending_login {
+            return Err(ApiError("ONEBOT_ACCOUNT_NOT_BOUND", 409));
+        }
+        id.to_string()
+    };
     let kind = input.kind;
     if let Some(previous) = previous {
         core::check(previous.kind == kind, "ONEBOT_KIND_IMMUTABLE")?;
@@ -1142,7 +1179,7 @@ async fn build_connection(
     Ok(StoredConnection {
         id,
         name,
-        instance_id: instance_id.to_string(),
+        instance_id,
         kind,
         enabled: input.enabled,
         host: input.host.unwrap_or_else(|| {
@@ -1184,7 +1221,7 @@ async fn apply_connection_changes(
 ) -> ApiResult<()> {
     validate_connection_set(next)?;
     let manager = app.manager()?.clone();
-    let affected = old
+    let changed = old
         .iter()
         .chain(next)
         .map(|row| row.instance_id.clone())
@@ -1195,48 +1232,85 @@ async fn apply_connection_changes(
                 .filter(|row| &row.instance_id == id)
                 .eq(next.iter().filter(|row| &row.instance_id == id))
         })
-        .collect::<Vec<_>>();
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut affected = std::collections::BTreeMap::new();
+    if changed.contains(onebot_net::GLOBAL_INSTANCE_ID) {
+        for record in manager.records().await {
+            affected.insert(record.id, record);
+        }
+    }
+    for id in changed
+        .iter()
+        .filter(|id| id.as_str() != onebot_net::GLOBAL_INSTANCE_ID)
+    {
+        let uuid = Uuid::parse_str(id).map_err(|_| ApiError("INSTANCE_NOT_FOUND", 404))?;
+        affected.insert(uuid, manager.record_by_id(uuid).await?);
+    }
+    let configured = next.iter().map(adapter_value).collect::<Vec<_>>();
     save_connections(app, next)?;
     let mut attempted = Vec::new();
     let apply = async {
-        for id in &affected {
-            let uuid = Uuid::parse_str(id).map_err(|_| ApiError("INSTANCE_NOT_FOUND", 404))?;
-            let record = manager.record_by_id(uuid).await?;
-            let rows = next
+        for record in affected.into_values() {
+            let instance_id = record.id.to_string();
+            let managed_local_ids = old
                 .iter()
-                .filter(|row| row.instance_id == *id)
-                .map(adapter_value)
+                .chain(next)
+                .filter(|row| row.instance_id == instance_id)
+                .map(|row| row.id.clone())
                 .collect::<Vec<_>>();
-            // The adapter manager replaces only changed connections in this account.
-            // Never touch accounts whose connection configuration is unchanged.
-            attempted.push(id.clone());
-            onebot_net::apply_tong_connections(app, record, &rows).await?;
+            // Keep the union for rollback too: newly created IDs must not
+            // survive in the account-local cache after a failed transaction.
+            attempted.push((record.id, managed_local_ids.clone()));
+            onebot_net::apply_account_connections(app, record, &configured, &managed_local_ids)
+                .await?;
         }
         Ok::<(), ApiError>(())
     }
     .await;
     if let Err(error) = apply {
         save_connections(app, old)?;
-        // Include the failed instance, which may have partially applied settings,
-        // but leave accounts we never attempted to configure running as they are.
-        for id in attempted {
-            if let Ok(uuid) = Uuid::parse_str(&id) {
-                if let Ok(record) = manager.record_by_id(uuid).await {
-                    let rows = old
-                        .iter()
-                        .filter(|row| row.instance_id == id)
-                        .map(adapter_value)
-                        .collect::<Vec<_>>();
-                    let _ = onebot_net::apply_tong_connections(app, record, &rows).await;
-                }
+        let configured = old.iter().map(adapter_value).collect::<Vec<_>>();
+        // Include the failed account, but do not touch unattempted accounts.
+        for (id, managed_local_ids) in attempted {
+            if let Ok(record) = manager.record_by_id(id).await {
+                let _ = onebot_net::apply_account_connections(
+                    app,
+                    record,
+                    &configured,
+                    &managed_local_ids,
+                )
+                .await;
             }
         }
         return Err(error);
     }
     Ok(())
 }
+async fn commit_connection_changes(
+    app: &Arc<App>,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+    old: Vec<StoredConnection>,
+    next: Vec<StoredConnection>,
+) -> ApiResult<()> {
+    let app = app.clone();
+    let request_id = tong_runtime::logging::REQUEST_ID
+        .try_with(Clone::clone)
+        .ok();
+    // The transaction owns the gate until application or rollback completes,
+    // even if the HTTP boundary times out and drops this JoinHandle.
+    tokio::spawn(async move {
+        let _gate = gate;
+        let apply = apply_connection_changes(&app, &old, &next);
+        match request_id {
+            Some(id) => tong_runtime::logging::REQUEST_ID.scope(id, apply).await,
+            None => apply.await,
+        }
+    })
+    .await
+    .map_err(|_| ApiError("ONEBOT_CONFIG_TASK_FAILED", 500))?
+}
 async fn create_connection(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<Json<Value>> {
-    let _gate = app.connection_gate.lock().await;
+    let gate = app.connection_gate.clone().lock_owned().await;
     let old = load_connections(&app)?;
     let input: ConnectionInput =
         serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
@@ -1244,7 +1318,7 @@ async fn create_connection(State(app): State<Arc<App>>, body: Bytes) -> ApiResul
     let row = build_connection(&app, input, None, Uuid::new_v4().to_string()).await?;
     let mut next = old.clone();
     next.push(row.clone());
-    apply_connection_changes(&app, &old, &next).await?;
+    commit_connection_changes(&app, gate, old, next).await?;
     Ok(Json(connection_view(&app, &row).await))
 }
 async fn update_connection(
@@ -1252,7 +1326,7 @@ async fn update_connection(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let _gate = app.connection_gate.lock().await;
+    let gate = app.connection_gate.clone().lock_owned().await;
     let old = load_connections(&app)?;
     let index = old
         .iter()
@@ -1260,14 +1334,13 @@ async fn update_connection(
         .ok_or(ApiError("ONEBOT_CONNECTION_NOT_FOUND", 404))?;
     let input: ConnectionInput =
         serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
-    core::check(
-        input.revision == Some(old[index].revision),
-        "ONEBOT_REVISION_CONFLICT",
-    )?;
+    if input.revision != Some(old[index].revision) {
+        return Err(ApiError("ONEBOT_REVISION_CONFLICT", 409));
+    }
     let row = build_connection(&app, input, Some(&old[index]), id).await?;
     let mut next = old.clone();
     next[index] = row.clone();
-    apply_connection_changes(&app, &old, &next).await?;
+    commit_connection_changes(&app, gate, old, next).await?;
     Ok(Json(connection_view(&app, &row).await))
 }
 #[derive(Deserialize)]
@@ -1280,7 +1353,7 @@ async fn delete_connection(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let _gate = app.connection_gate.lock().await;
+    let gate = app.connection_gate.clone().lock_owned().await;
     let old = load_connections(&app)?;
     let index = old
         .iter()
@@ -1288,13 +1361,12 @@ async fn delete_connection(
         .ok_or(ApiError("ONEBOT_CONNECTION_NOT_FOUND", 404))?;
     let input: DeleteConnectionInput =
         serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
-    core::check(
-        input.revision == old[index].revision,
-        "ONEBOT_REVISION_CONFLICT",
-    )?;
+    if input.revision != old[index].revision {
+        return Err(ApiError("ONEBOT_REVISION_CONFLICT", 409));
+    }
     let mut next = old.clone();
     next.remove(index);
-    apply_connection_changes(&app, &old, &next).await?;
+    commit_connection_changes(&app, gate, old, next).await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn catalog() -> Json<Value> {
@@ -1362,6 +1434,8 @@ async fn debug_upload(mut multipart: Multipart) -> ApiResult<Json<Value>> {
 mod connection_tests;
 mod debug_console;
 mod event_stream;
+#[cfg(test)]
+mod global_connection_tests;
 use event_stream::{events, logs, stream_status};
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { Events, Logs, type LiveData } from '../src/LogViewer';
-import { instanceOneBotStatus, nodeAvailable } from '../src/nodeStatus';
+import { connectionNodes, instanceOneBotStatus, nodeAvailable } from '../src/nodeStatus';
 import { LiveStore } from '../src/stream';
 import type { DiagnosticEvent, QqLog } from '../src/types';
 
@@ -85,5 +85,22 @@ describe('localized logs and listener availability', () => {
     expect(instanceOneBotStatus('one', [{ ...http, state: 'disabled' }])).toEqual({ available: false, state: '未启用' });
     expect(instanceOneBotStatus('one', [{ ...http, instanceId: 'another' }])).toEqual({ available: false, state: '未配置节点' });
     expect(instanceOneBotStatus('one', [http, { transport: 'reverse_ws', instanceId: 'one', state: 'connected' }])).toEqual({ available: true, state: '1 节点已连接' });
+  });
+  it('flattens global reverse WS summaries so only the matching account is counted', () => {
+    const summary = {
+      id: 'global-one', connectionId: 'global-one', instanceId: '*', kind: 'reverse_ws', transport: 'reverse_ws',
+      state: 'partial', connected: true, healthy: false, accountCount: 2, onlineCount: 2, connectedCount: 1, errorCount: 0, connections: 2,
+      accounts: [
+        { id: 'global:global-one:one', connectionId: 'global-one', instanceId: 'one', accountName: '账号一', uin: '1', transport: 'reverse_ws', state: 'connected', connected: true, online: true, healthy: true },
+        { id: 'global:global-one:two', connectionId: 'global-one', instanceId: 'two', accountName: '账号二', uin: '2', transport: 'reverse_ws', state: 'reconnecting', connected: false, online: true, healthy: false },
+      ],
+    };
+    const nodes = connectionNodes([{ instanceId: '*', status: summary }, { instanceId: 'one', status: null }]);
+    expect(nodes).toHaveLength(2);
+    expect(nodes.every(node => node.instanceId !== '*')).toBe(true);
+    expect(instanceOneBotStatus('one', nodes)).toEqual({ available: true, state: '1 节点已连接' });
+    expect(instanceOneBotStatus('two', nodes)).toEqual({ available: false, state: '未连接' });
+    expect(instanceOneBotStatus('three', nodes)).toEqual({ available: false, state: '未配置节点' });
+    expect(connectionNodes([{ instanceId: '*', status: { instanceId: '*', state: 'waiting_login', accounts: [] } }])).toEqual([]);
   });
 });

@@ -57,7 +57,7 @@ pub struct App {
     pub restart_accounts: Arc<AsyncMutex<Option<Vec<Uuid>>>>,
     adapters: onebot_net::Adapters,
     uploads: Arc<debug::Uploads>,
-    connection_gate: AsyncMutex<()>,
+    connection_gate: Arc<AsyncMutex<()>>,
     settings: AsyncMutex<Option<settings::SignConfig>>,
     music_settings: AsyncMutex<settings::music::MusicConfig>,
     sign_health: AsyncMutex<sign_health::Health>,

@@ -5,7 +5,7 @@ const stateNames: Record<string, string> = {
   logging_in: '登录中', restoring: '恢复登录态中', reconnecting: '重连中',
   'fetching-qr': '正在生成二维码', 'waiting-for-scan': '等待扫码', 'waiting-for-confirmation': '等待手机确认',
   authenticating: '登录认证中', registering: '正在注册上线', 'registered-awaiting-heartbeat': '正在确认上线', 'online-verified': '在线',
-  disabled: '未启用', waiting_login: '等待账号上线', listening: '监听中 · 可用', error: '运行异常',
+  disabled: '未启用', waiting_login: '等待账号上线', listening: '监听中 · 可用', error: '运行异常', partial: '部分连接',
 };
 export function stateName(value: string) { return stateNames[value] ?? value; }
 const directionNames: Record<string, string> = { system: '系统', in: '接收', out: '发送' };

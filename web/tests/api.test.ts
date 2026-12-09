@@ -23,6 +23,10 @@ describe('admin requests', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(fakeResponse({ error: { code: 'SIGN_REVISION_CONFLICT', message: 'Settings have changed' } }, 409)));
     await expect(api.saveSignSettings({ url: 'http://127.0.0.1:9000', revision: 0 })).rejects.toMatchObject({ code: 'SIGN_REVISION_CONFLICT' });
   });
+  it('translates the global reverse WS restriction and scope-scoped name conflicts', () => {
+    expect(errorText(new ApiError(400, 'ONEBOT_GLOBAL_REVERSE_WS_ONLY', 'ONEBOT_GLOBAL_REVERSE_WS_ONLY'))).toContain('只有反向 WS');
+    expect(errorText(new ApiError(409, 'ONEBOT_NAME_CONFLICT', 'ONEBOT_NAME_CONFLICT'))).toContain('同一配置范围内');
+  });
   it('treats pending and completed QR login as no image and validates ready images', async () => {
     const fetcher = vi.fn().mockResolvedValueOnce(fakeResponse({ code: 'QR_NOT_READY' }, 202))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
