@@ -351,7 +351,7 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
     let connection_list = method == "GET"
         && matches!(
             route.as_str(),
-            "/admin/api/onebot/connections" | "/admin/api/nodes"
+            "/admin/api/onebot/connections" | "/admin/api/onebot/defaults" | "/admin/api/nodes"
         );
     let response_limit = if connection_list {
         usize::MAX

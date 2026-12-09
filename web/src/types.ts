@@ -73,6 +73,12 @@ export interface ConnectionView extends ConnectionFields {
 export interface ConnectionInput extends ConnectionFields {
   revision?: number; accessToken?: string; httpSecret?: string;
 }
+export interface DefaultConnections {
+  revision: number; connections: ConnectionView[];
+}
+export interface DefaultConnectionsInput {
+  revision: number; connections: (ConnectionInput & { id: string })[];
+}
 export interface SignStatus {
   state?: 'unconfigured' | 'checking' | 'healthy' | 'unhealthy'; checkedAt?: number | null;
   configured: boolean; healthy: boolean; error: string | null; hostOs?: string | null; hostArch?: string | null;

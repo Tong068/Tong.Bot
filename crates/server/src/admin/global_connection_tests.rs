@@ -541,7 +541,7 @@ fn migration_bundle() -> tong_runtime::transfer::Envelope {
 }
 
 #[tokio::test]
-async fn created_and_imported_accounts_inherit_globals_without_starting_qq() {
+async fn created_and_imported_accounts_inherit_defaults_and_globals_without_starting_qq() {
     let (_temp, _config, app) = fixture().await;
     let auth = authorize(&app).await;
     assert_eq!(
@@ -551,6 +551,30 @@ async fn created_and_imported_accounts_inherit_globals_without_starting_qq() {
             Method::POST,
             "/onebot/connections",
             input("*", "Shared")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let defaults = ["http_api", "forward_ws", "reverse_ws", "http_post"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            json!({
+                "id":Uuid::new_v4(),"instanceId":"defaults","name":kind,"kind":kind,
+                "enabled":true,"host":"127.0.0.1","port":35001 + index,
+                "url":if kind == "reverse_ws" {"ws://127.0.0.1:60001/events"} else {"http://127.0.0.1:60002/events"},
+                "accessToken":"default-secret","httpSecret":""
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        call(
+            &app,
+            &auth,
+            Method::PUT,
+            "/onebot/defaults",
+            json!({"revision":0,"connections":defaults})
         )
         .await
         .0,
@@ -618,7 +642,32 @@ async fn created_and_imported_accounts_inherit_globals_without_starting_qq() {
                 .is_none()
         );
         assert_no_global_copy(&account_file(&app, id).await);
+        let rows = load_connections(&app).unwrap();
+        let inherited = rows
+            .iter()
+            .filter(|row| row.instance_id == id.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(inherited.len(), 4);
+        assert!(
+            inherited
+                .iter()
+                .all(|row| row.access_token == "default-secret")
+        );
+        let expected = if id == created_id {
+            vec![35001, 35002]
+        } else {
+            vec![35003, 35004]
+        };
+        assert_eq!(
+            inherited
+                .iter()
+                .filter(|row| matches!(row.kind.as_str(), "http_api" | "forward_ws"))
+                .map(|row| row.port)
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
+    assert_eq!(load_connections(&app).unwrap().len(), 9);
     let listed = call(&app, &auth, Method::GET, "/onebot/connections", Value::Null)
         .await
         .1;

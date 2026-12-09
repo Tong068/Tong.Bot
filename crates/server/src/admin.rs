@@ -417,6 +417,10 @@ pub(super) fn routes() -> Router<Arc<App>> {
             get(connections).post(create_connection),
         )
         .route(
+            "/admin/api/onebot/defaults",
+            get(default_connections::get).put(default_connections::save),
+        )
+        .route(
             "/admin/api/onebot/connections/{id}",
             axum::routing::put(update_connection).delete(delete_connection),
         )
@@ -641,7 +645,7 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
     let os = caps["deviceTemplate"]["osVersion"]
         .as_str()
         .ok_or(ApiError("SIGN_PROFILE_UNAVAILABLE", 503))?;
-    let _gate = app.connection_gate.lock().await;
+    let gate = app.connection_gate.clone().lock_owned().await;
     let id = manager
         .add_pending_profile(
             input.display_name.trim().into(),
@@ -650,7 +654,7 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
             profile,
         )
         .await?;
-    inherit_instance_connections(&app, id).await?;
+    commit_instance_inheritance(&app, gate, id).await?;
     let status = manager.snapshot().await;
     Ok(Json(
         instance_rows(&status)
@@ -670,6 +674,21 @@ async fn inherit_instance_connections(app: &Arc<App>, id: Uuid) -> ApiResult<()>
         return Err(error);
     }
     Ok(())
+}
+async fn commit_instance_inheritance(
+    app: &Arc<App>,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+    id: Uuid,
+) -> ApiResult<()> {
+    let app = app.clone();
+    // Keep the account and its copied defaults transaction alive when an HTTP
+    // request disconnects or times out, including cleanup on failure.
+    tokio::spawn(async move {
+        let _gate = gate;
+        inherit_instance_connections(&app, id).await
+    })
+    .await
+    .map_err(|_| ApiError("ONEBOT_CONFIG_TASK_FAILED", 500))?
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -916,9 +935,9 @@ async fn import_migration(
             Zeroizing::new(preview.password.to_string()),
         )
     };
-    let _gate = app.connection_gate.lock().await;
+    let gate = app.connection_gate.clone().lock_owned().await;
     let id = app.manager()?.import(envelope, password, true).await?;
-    inherit_instance_connections(&app, id).await?;
+    commit_instance_inheritance(&app, gate, id).await?;
     auth.previews.lock().await.remove(&input.preview_id);
     let row = instance_rows(&app.manager()?.snapshot().await)
         .into_iter()
@@ -1170,6 +1189,14 @@ async fn build_connection(
         }
         id.to_string()
     };
+    connection_from_input(input, previous, id, instance_id)
+}
+fn connection_from_input(
+    input: ConnectionInput,
+    previous: Option<&StoredConnection>,
+    id: String,
+    instance_id: String,
+) -> ApiResult<StoredConnection> {
     let kind = input.kind;
     if let Some(previous) = previous {
         core::check(previous.kind == kind, "ONEBOT_KIND_IMMUTABLE")?;
@@ -1433,6 +1460,7 @@ async fn debug_upload(mut multipart: Multipart) -> ApiResult<Json<Value>> {
 #[cfg(test)]
 mod connection_tests;
 mod debug_console;
+pub(super) mod default_connections;
 mod event_stream;
 #[cfg(test)]
 mod global_connection_tests;

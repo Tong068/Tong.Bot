@@ -199,3 +199,96 @@ async fn cancelled_global_update_applies_or_rolls_back_before_releasing_transact
         app.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn cancelled_account_creation_finishes_or_rolls_back_default_node_initialization() {
+    for fail in [false, true] {
+        let (_temp, app, auth, _records, _created) = fixture().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let stop = app.stop.clone();
+        let signer = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/api/tong/v1/capabilities", get(|| async {
+                axum::Json(json!({"code":0,"value":{"profiles":[{"profile":core::PROFILE,"cold_signing":true,"full_lifecycle":true,"transport":"/api/tong/v1/contexts"}]}}))
+            }))).with_graceful_shutdown(stop.cancelled_owned()).await.unwrap();
+        });
+        app.manager()
+            .unwrap()
+            .set_endpoint(
+                tong_runtime::remote::Endpoint::new_tong(&endpoint, "synthetic-token").unwrap(),
+            )
+            .await
+            .unwrap();
+        let default_id = Uuid::new_v4().to_string();
+        let response = router(app.clone())
+            .oneshot(auth.request("PUT", "/onebot/defaults", json!({
+                "revision":0,"connections":[{
+                    "id":default_id,"instanceId":"defaults","name":"new account","kind":"reverse_ws",
+                    "enabled":true,"url":"ws://127.0.0.1:60001/new","accessToken":"default-token"
+                }]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let entries = app.adapters.entries.lock().await;
+        let create = tokio::spawn(router(app.clone()).oneshot(auth.request(
+            "POST",
+            "/instances",
+            json!({"displayName":"cancelled request","profile":core::PROFILE,"deviceName":""}),
+        )));
+        let copied = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(row) = read_configured_connections(&app)
+                    .unwrap()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row["accessToken"] == "default-token")
+                {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = Uuid::parse_str(copied["instanceId"].as_str().unwrap()).unwrap();
+        let root = app
+            .manager()
+            .unwrap()
+            .root_for(&app.manager().unwrap().record_by_id(id).await.unwrap());
+        assert_ne!(copied["id"], default_id);
+        assert!(!root.join("onebot.json").exists());
+        create.abort();
+        assert!(create.await.unwrap_err().is_cancelled());
+        assert!(app.connection_gate.try_lock().is_err());
+        if fail {
+            app.stop.cancel();
+        }
+        drop(entries);
+        let gate = tokio::time::timeout(Duration::from_secs(3), app.connection_gate.lock())
+            .await
+            .unwrap();
+        let rows = read_configured_connections(&app).unwrap().unwrap();
+        if fail {
+            assert_eq!(rows.len(), 1);
+            assert!(app.manager().unwrap().record_by_id(id).await.is_err());
+        } else {
+            assert_eq!(rows.len(), 2);
+            let record = app.manager().unwrap().record_by_id(id).await.unwrap();
+            assert!(
+                app.manager()
+                    .unwrap()
+                    .active_status(&record)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(
+                read_settings(&app, &record).unwrap()[copied["id"].as_str().unwrap()].reverse_token,
+                "default-token"
+            );
+        }
+        drop(gate);
+        app.close().await.unwrap();
+        signer.await.unwrap();
+    }
+}

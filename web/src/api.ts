@@ -1,4 +1,4 @@
-import type { ActionDescriptor, ConnectionInput, ConnectionView, InstanceStatus, MigrationPreview, NodeStatus, OneBotCatalogAction, OneBotResponse, QqLog, Session, SignStatus } from './types';
+import type { ActionDescriptor, ConnectionInput, ConnectionView, DefaultConnections, DefaultConnectionsInput, InstanceStatus, MigrationPreview, NodeStatus, OneBotCatalogAction, OneBotResponse, QqLog, Session, SignStatus } from './types';
 
 export const API_ROOT = '/admin/api';
 export interface SignSettings { url: string; hasToken: boolean; configured: boolean; revision: number }
@@ -109,6 +109,8 @@ export const api = {
   logs: () => request<QqLog[]>('/logs'),
   nodes: () => request<NodeStatus[]>('/nodes'),
   connections: () => request<ConnectionView[]>('/onebot/connections'),
+  defaultConnections: () => request<DefaultConnections>('/onebot/defaults'),
+  saveDefaultConnections: (value: DefaultConnectionsInput) => request<DefaultConnections>('/onebot/defaults', { method: 'PUT', body: JSON.stringify(value) }),
   createConnection: (value: ConnectionInput) => post<ConnectionView>('/onebot/connections', value),
   updateConnection: (id: string, value: ConnectionInput & { revision: number }) => request<ConnectionView>(`/onebot/connections/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(value) }),
   deleteConnection: (id: string, revision: number) => request<void>(`/onebot/connections/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify({ revision }) }),
@@ -175,6 +177,9 @@ const statusErrors: Record<string, string> = {
   onebot_url_invalid: '目标地址无效，不能包含用户名、密码、查询参数或片段',
   onebot_unused_field: '当前连接类型不支持此配置字段',
   onebot_global_reverse_ws_only: '只有反向 WS 连接可以配置为全局（所有账号）；其他连接类型必须选择具体账号。',
+  onebot_defaults_invalid: '默认节点配置无效，请检查节点字段并重新读取',
+  onebot_default_id_invalid: '默认节点标识无效或重复，请重新读取后再编辑',
+  onebot_port_exhausted: '默认监听端口起始值过高，无法分配空闲端口，请降低模板端口',
   onebot_config_too_large: '连接配置超过服务端存储限制', onebot_config_link_rejected: '连接配置存储路径校验失败',
   onebot_bind_failed: '监听启动失败，请检查端口占用和监听地址',
   onebot_manager_stopped: '连接管理服务已停止',

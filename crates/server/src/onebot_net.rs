@@ -49,6 +49,10 @@ struct Settings {
     post_token: String,
     #[serde(default)]
     http_secret: String,
+    heartbeat_seconds: u64,
+    reconnect_seconds: u64,
+    request_timeout_seconds: u64,
+    report_self_message: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -69,16 +73,36 @@ impl Default for Settings {
             reverse_token: String::new(),
             post_token: String::new(),
             http_secret: String::new(),
+            heartbeat_seconds: 30,
+            reconnect_seconds: 2,
+            request_timeout_seconds: 6,
+            report_self_message: true,
         }
     }
 }
 impl Settings {
     fn accepts(&self, event: &Value) -> bool {
-        event["post_type"]
-            .as_str()
-            .is_some_and(|kind| self.event_types.contains(kind))
+        let Some(kind) = event["post_type"].as_str() else {
+            return false;
+        };
+        let self_message = kind == "message_sent"
+            || (kind == "message"
+                && event["self_id"].as_u64().is_some()
+                && event["self_id"].as_u64() == event["user_id"].as_u64());
+        (!self_message || self.report_self_message)
+            && self.event_types.contains(if kind == "message_sent" {
+                "message"
+            } else {
+                kind
+            })
     }
     fn validate(&self) -> ApiResult<()> {
+        core::check(
+            (5..=3600).contains(&self.heartbeat_seconds)
+                && (1..=300).contains(&self.reconnect_seconds)
+                && (1..=120).contains(&self.request_timeout_seconds),
+            "ONEBOT_INTERVAL_INVALID",
+        )?;
         if self.event_types.iter().any(|kind| {
             !matches!(
                 kind.as_str(),
@@ -336,6 +360,18 @@ fn settings_from_connections(rows: &[Value]) -> ApiResult<ConnectionSettings> {
             return Err(ApiError("ONEBOT_GLOBAL_REVERSE_WS_ONLY", 422));
         }
         let secret = row["accessToken"].as_str().unwrap_or("").to_owned();
+        settings.heartbeat_seconds = row["heartbeatSeconds"]
+            .as_u64()
+            .unwrap_or(settings.heartbeat_seconds);
+        settings.reconnect_seconds = row["reconnectSeconds"]
+            .as_u64()
+            .unwrap_or(settings.reconnect_seconds);
+        settings.request_timeout_seconds = row["requestTimeoutSeconds"]
+            .as_u64()
+            .unwrap_or(settings.request_timeout_seconds);
+        settings.report_self_message = row["reportSelfMessage"]
+            .as_bool()
+            .unwrap_or(settings.report_self_message);
         match kind {
             "http_api" => {
                 let host = row["host"]
@@ -447,6 +483,9 @@ pub(super) async fn apply_account_connections(
 
 // Callers hold connection_gate so account creation and global CRUD are serialized.
 pub(super) async fn inherit_connections(app: &Arc<App>, record: Record) -> ApiResult<()> {
+    if admin::default_connections::inherit(app, &record).await? {
+        return Ok(());
+    }
     let configured = read_configured_connections(app)?;
     let next = settings_for_account(app, &record, configured.as_deref(), &[])?;
     apply_settings(app, record, next).await
@@ -464,14 +503,8 @@ async fn inherit_unconfigured_accounts(app: &Arc<App>) -> ApiResult<()> {
     if missing.is_empty() {
         return Ok(());
     }
-    let configured = read_configured_connections(app)?;
     for record in missing {
-        let next = settings_for_account(app, &record, configured.as_deref(), &[]);
-        let result = match next {
-            Ok(next) => apply_settings(app, record, next).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = result {
+        if let Err(err) = inherit_connections(app, record).await {
             tracing::warn!(
                 operation = "onebot-inherit",
                 code = err.0,
@@ -480,6 +513,23 @@ async fn inherit_unconfigured_accounts(app: &Arc<App>) -> ApiResult<()> {
         }
     }
     Ok(())
+}
+
+pub(super) async fn configured_listener_ports(
+    app: &Arc<App>,
+) -> ApiResult<std::collections::BTreeSet<u16>> {
+    let mut ports = std::collections::BTreeSet::new();
+    for record in app.manager()?.records().await {
+        for settings in read_settings(app, &record)?.values() {
+            if settings.http {
+                ports.insert(settings.http_listen.unwrap_or(settings.listen).port());
+            }
+            if settings.ws {
+                ports.insert(settings.ws_listen.unwrap_or(settings.listen).port());
+            }
+        }
+    }
+    Ok(ports)
 }
 
 pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Value) -> Value {
@@ -717,17 +767,31 @@ async fn restore_one(app: &Arc<App>, record: &Record, s: Settings) -> Running {
 }
 pub async fn restore(app: &Arc<App>) -> ApiResult<()> {
     let _gate = app.connection_gate.lock().await;
-    let mut entries = app.adapters.entries.lock().await;
     if app.stop.is_cancelled() {
         return Err(ApiError("ONEBOT_MANAGER_STOPPED", 503));
     }
     let records = app.manager()?.records().await;
-    let configured = read_configured_connections(app)?;
+    // Keep the shared source failure visible even when there are no accounts.
+    read_configured_connections(app)?;
     for record in records {
+        match admin::default_connections::inherit(app, &record).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    operation = "onebot-restore",
+                    code = err.0,
+                    "account default configuration could not be initialized"
+                );
+                continue;
+            }
+        }
+        let configured = read_configured_connections(app)?;
         let settings = settings_for_account(app, &record, configured.as_deref(), &[]);
         match settings {
             Ok(settings) => {
                 save_settings(app, &record, &settings)?;
+                let mut entries = app.adapters.entries.lock().await;
                 if let Some(previous) = entries.remove(&record.id) {
                     for adapter in previous.into_values() {
                         adapter.stop().await;
@@ -993,7 +1057,7 @@ where
             }
             sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"lifecycle","sub_type":"connect"}))).await.ok()?;
         }
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let mut tick = tokio::time::interval(Duration::from_secs(ep.settings.heartbeat_seconds));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         let mut actions = futures_util::stream::SelectAll::new();
@@ -1028,7 +1092,7 @@ where
                 }
                 _ = tick.tick(), if meta => {
                     let status = ep.app.manager.as_ref()?.onebot_status(&ep.record).await;
-                    sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"heartbeat","interval":30000,"status":status}))).await.ok()?;
+                    sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"heartbeat","interval":ep.settings.heartbeat_seconds * 1000,"status":status}))).await.ok()?;
                 }
             }
         }
@@ -1060,7 +1124,7 @@ async fn reverse(ep: Endpoint) {
                 );
             }
             match tokio::time::timeout(
-                Duration::from_secs(8),
+                Duration::from_secs(ep.settings.request_timeout_seconds),
                 tokio_tungstenite::connect_async_with_config(req, Some(websocket_config()), false),
             )
             .await
@@ -1082,7 +1146,7 @@ async fn reverse(ep: Endpoint) {
                     );
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(ep.settings.reconnect_seconds)).await;
         }
     };
     tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
@@ -1130,7 +1194,7 @@ mod tests {
 async fn report(ep: Endpoint) {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(ep.settings.request_timeout_seconds))
         .build()
         .unwrap();
     let mut events = ep
@@ -1188,6 +1252,8 @@ async fn report(ep: Endpoint) {
     tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
 }
 
+#[cfg(test)]
+mod behavior_tests;
 #[cfg(test)]
 mod global_tests;
 #[cfg(test)]

@@ -6,7 +6,7 @@ import { nodeAvailable } from './nodeStatus';
 import { Badge, CopyButton, Empty, Field, Modal, Notice, useOperation } from './ui';
 import { useResource, type Resource } from './workspaceData';
 import { CONNECTION_KINDS, GLOBAL_INSTANCE_ID, GLOBAL_SCOPE_LABEL, connectionAddress, connectionDefaults, connectionFields, createConnectionInput, defaultInstanceId, isListener, newSecret, supportsGlobalScope, switchConnectionKind, validateConnection, type SecretEdit } from './connectionModel';
-import type { ConnectionFields, ConnectionKind, ConnectionView, InstanceStatus } from './types';
+import type { ConnectionFields, ConnectionInput, ConnectionKind, ConnectionView, InstanceStatus } from './types';
 
 const conflictText = '配置已被其他操作更新（409）。当前编辑已保留，请读取最新配置后核对再保存。';
 const isConflict = (error: unknown) => error instanceof ApiError && error.status === 409 && (error.code ?? error.message).toUpperCase() === 'ONEBOT_REVISION_CONFLICT';
@@ -59,7 +59,7 @@ export function Connections({ instances, resource, initialAccount = '' }: { inst
     return (kind === 'all' || c.kind === kind) && `${c.name} ${connectionAddress(c)}`.toLowerCase().includes(query.toLowerCase()) && (state === 'all' || (state === 'error' ? !!status?.error || status?.state === 'error' || !!status?.errorCount : state === 'enabled' ? c.enabled : !c.enabled));
   });
   return <>
-    <div className="page-heading"><div><h1 id="page-title" tabIndex={-1}>OneBot 连接</h1><p>{count(items.length)} 个连接 · {count(items.filter(c => c.enabled).length)} 个已启用</p></div><button className="primary" onClick={() => setEditor({ kind: newConnectionTarget(kind, account, instances).kind })}><Plus size={16} />新增连接</button></div>
+    <div className="page-heading"><div><h1 id="page-title" tabIndex={-1}>OneBot 连接</h1><p>{count(items.length)} 个连接 · {count(items.filter(c => c.enabled).length)} 个已启用</p></div><div className="actions"><a className="button" href="#settings?tab=defaults">默认节点配置</a><button className="primary" onClick={() => setEditor({ kind: newConnectionTarget(kind, account, instances).kind })}><Plus size={16} />新增连接</button></div></div>
     <div className="connections-layout"><aside className="account-picker"><h2><Users size={16} />账号</h2><div className="account-picker-list"><button className={!account ? 'selected' : ''} aria-pressed={!account} onClick={() => setAccount('')}>全部账号<span>{count(items.length)}</span></button><button className={account === GLOBAL_INSTANCE_ID ? 'selected' : ''} aria-pressed={account === GLOBAL_INSTANCE_ID} onClick={() => setAccount(GLOBAL_INSTANCE_ID)}>全局配置<span>{count(items.filter(c => c.instanceId === GLOBAL_INSTANCE_ID).length)}</span></button>{instances.map(i => <button key={i.id} className={account === i.id ? 'selected' : ''} aria-pressed={account === i.id} onClick={() => setAccount(i.id)}><span><strong>{i.displayName}</strong><small>{i.uin || '尚未登录'}</small></span><span>{count(items.filter(c => appliesToAccount(c, i.id)).length)}</span></button>)}</div><div className="mobile-account-filter"><Field label="所属账号"><select value={account} onChange={e => setAccount(e.target.value)}><option value="">全部账号</option><option value={GLOBAL_INSTANCE_ID}>全局配置</option>{instances.map(i => <option key={i.id} value={i.id}>{i.displayName}</option>)}</select></Field></div></aside>
     <section className="connections-content">
       <div className="tabs connection-tabs" role="tablist" aria-label="连接类型">{filters.map((item, index) => <button key={item.kind} id={`connection-tab-${item.kind}`} role="tab" aria-selected={kind === item.kind} aria-controls="connection-panel" tabIndex={kind === item.kind ? 0 : -1} onClick={() => setKind(item.kind)} onKeyDown={e => {
@@ -92,13 +92,15 @@ function ConnectionRow({ item, account, focus, busy, onToggle, onEdit, onDelete 
   </article>;
 }
 
-export function ConnectionEditor({ kind: initialKind, original, instances, initialInstanceId, onClose, onSaved }: {
+export function ConnectionEditor({ kind: initialKind, original, instances, initialInstanceId, initialFields, template, onClose, onSaved }: {
   kind: ConnectionKind; original?: ConnectionView; instances: InstanceStatus[]; initialInstanceId: string;
+  initialFields?: ConnectionFields;
+  template?: { otherNames: string[]; accessToken?: string; httpSecret?: string; onSubmit: (input: ConnectionInput) => void };
   onClose: () => void; onSaved: (saved: ConnectionView) => void;
 }) {
   const [kind, setKind] = useState(initialKind);
-  const [base, setBase] = useState(original); const [fields, setFields] = useState<ConnectionFields>(() => original ? connectionFields(original) : connectionDefaults(kind, defaultInstanceId(kind, initialInstanceId, instances.map(instance => instance.id))));
-  const [token, setToken] = useState<SecretEdit>({ mode: 'keep', value: '' }); const [secret, setSecret] = useState<SecretEdit>({ mode: 'keep', value: '' });
+  const [base, setBase] = useState(original); const [fields, setFields] = useState<ConnectionFields>(() => original ? connectionFields(original) : initialFields ?? connectionDefaults(kind, defaultInstanceId(kind, initialInstanceId, instances.map(instance => instance.id))));
+  const [token, setToken] = useState<SecretEdit>(() => template?.accessToken === undefined ? { mode: 'keep', value: '' } : { mode: template.accessToken ? 'replace' : 'clear', value: template.accessToken }); const [secret, setSecret] = useState<SecretEdit>(() => template?.httpSecret === undefined ? { mode: 'keep', value: '' } : { mode: template.httpSecret ? 'replace' : 'clear', value: template.httpSecret });
   const [conflict, setConflict] = useState(false); const [message, setMessage] = useState(''); const op = useOperation(); const errorSummary = useRef<HTMLDivElement>(null);
   const enabledId = useId(); const selfId = useId(); const formTitle = useId();
   const title = CONNECTION_KINDS.find(item => item.kind === kind)!.title; const globalScope = supportsGlobalScope(kind);
@@ -108,6 +110,11 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
     await op.run(async () => {
       const input = createConnectionInput(fields, token, secret, base); const validation = validateConnection(input);
       if (validation) throw new Error(validation);
+      if (template) {
+        if (template.otherNames.some(name => name.toLowerCase() === input.name.toLowerCase())) throw new Error('默认节点名称不可重复，请更换名称。');
+        template.onSubmit(input);
+        return;
+      }
       try {
         const saved = base ? await api.updateConnection(base.id, { ...input, revision: base.revision }) : await api.createConnection(input);
         setToken({ mode: 'keep', value: '' }); setSecret({ mode: 'keep', value: '' }); onSaved(saved);
@@ -121,15 +128,15 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
       setBase(latest); setFields(connectionFields(latest)); setToken({ mode: 'keep', value: '' }); setSecret({ mode: 'keep', value: '' }); setConflict(false); setMessage('已加载最新配置，请核对后保存。');
     });
   }
-  return <Modal title={base ? `编辑${title}连接` : `新增${title}连接`} onClose={onClose} wide>
-    <form className="connection-form" aria-labelledby={formTitle} method="post" action="/admin/api/onebot/connections" onSubmit={e => { e.preventDefault(); void submit(); }}>
-      <p id={formTitle} className="muted">{base ? '保存后立即应用修改。连接类型创建后不可更改。' : '新连接默认停用。填写配置后，可勾选启用或稍后从列表开启。'}</p>
+  return <Modal title={template ? `${base ? '编辑' : '添加'}默认${title}节点` : base ? `编辑${title}连接` : `新增${title}连接`} onClose={onClose} wide>
+    <form className="connection-form" aria-labelledby={formTitle} method="post" action={template ? '/admin/api/onebot/defaults' : '/admin/api/onebot/connections'} onSubmit={e => { e.preventDefault(); void submit(); }}>
+      <p id={formTitle} className="muted">{template ? '确认后加入草稿，点击“保存默认节点”后生效。首次生成账号配置时复制此模板。' : base ? '保存后立即应用修改。连接类型创建后不可更改。' : '新连接默认停用。填写配置后，可勾选启用或稍后从列表开启。'}</p>
       <fieldset disabled={op.busy}><legend>基本配置</legend>
-        {!base && <Field label="连接类型"><select value={kind} onChange={e => { const next = e.target.value as ConnectionKind; setKind(next); setFields(current => switchConnectionKind(current, next, instances.map(instance => instance.id))); setSecret({ mode: 'keep', value: '' }); }}>{CONNECTION_KINDS.map(k => <option key={k.kind} value={k.kind}>{k.title}</option>)}</select></Field>}
+        {!base && !template && <Field label="连接类型"><select value={kind} onChange={e => { const next = e.target.value as ConnectionKind; setKind(next); setFields(current => switchConnectionKind(current, next, instances.map(instance => instance.id))); setSecret({ mode: 'keep', value: '' }); }}>{CONNECTION_KINDS.map(k => <option key={k.kind} value={k.kind}>{k.title}</option>)}</select></Field>}
         <Field label="连接名称（必填）" hint="最多 64 个字符，同一配置范围内名称不可重复。"><input autoFocus name="name" required maxLength={64} value={fields.name} onChange={e => set('name', e.target.value)} placeholder="例如：生产机器人" /></Field>
-        <Field label={globalScope ? '配置范围（必填）' : '所属账号（必填）'} hint={globalScope ? '选择“全局 · 所有账号”时，会对每个现有账号及将来新增的账号各建立一条独立连接。' : undefined}><select name="instanceId" required value={fields.instanceId} onChange={e => set('instanceId', e.target.value)}><option value="">{globalScope ? '请选择账号或全局' : '请选择账号'}</option>{globalScope && <option value={GLOBAL_INSTANCE_ID}>{GLOBAL_SCOPE_LABEL}</option>}{instances.map(instance => <option key={instance.id} value={instance.id}>{instance.displayName} {instance.uin || ''}</option>)}{fields.instanceId && fields.instanceId !== GLOBAL_INSTANCE_ID && !instances.some(i => i.id === fields.instanceId) && <option value={fields.instanceId}>{fields.instanceId}（账号不可用）</option>}</select></Field>
+        {!template && <Field label={globalScope ? '配置范围（必填）' : '所属账号（必填）'} hint={globalScope ? '选择“全局 · 所有账号”时，会对每个现有账号及将来新增的账号各建立一条独立连接。' : undefined}><select name="instanceId" required value={fields.instanceId} onChange={e => set('instanceId', e.target.value)}><option value="">{globalScope ? '请选择账号或全局' : '请选择账号'}</option>{globalScope && <option value={GLOBAL_INSTANCE_ID}>{GLOBAL_SCOPE_LABEL}</option>}{instances.map(instance => <option key={instance.id} value={instance.id}>{instance.displayName} {instance.uin || ''}</option>)}{fields.instanceId && fields.instanceId !== GLOBAL_INSTANCE_ID && !instances.some(i => i.id === fields.instanceId) && <option value={fields.instanceId}>{fields.instanceId}（账号不可用）</option>}</select></Field>}
         {fields.instanceId === GLOBAL_INSTANCE_ID && <p className="footnote">全局配置：适用于所有现有账号和将来新增的账号。每个账号在 QQ 上线后各自建立独立连接，不会自动登录账号，也不会覆盖账号单独配置的连接。</p>}
-        <div className="connection-check"><input id={enabledId} name="enabled" type="checkbox" checked={fields.enabled} onChange={e => set('enabled', e.target.checked)} /><label htmlFor={enabledId}>保存后启用连接</label></div>
+        <div className="connection-check"><input id={enabledId} name="enabled" type="checkbox" checked={fields.enabled} onChange={e => set('enabled', e.target.checked)} /><label htmlFor={enabledId}>{template ? '账号继承后启用连接' : '保存后启用连接'}</label></div>
       </fieldset>
       <fieldset disabled={op.busy}><legend>{isListener(kind) ? '监听配置' : '目标配置'}</legend>
         {isListener(kind) ? <><Field label="监听 IP（必填）" hint="IPv4 或 IPv6，例如 127.0.0.1、0.0.0.0、::1。"><input name="host" required maxLength={64} autoCorrect="off" autoCapitalize="none" spellCheck={false} value={fields.host} onChange={e => set('host', e.target.value)} /></Field><Field label="监听端口（必填）"><input name="port" type="number" required min={1024} max={65535} step={1} inputMode="numeric" value={fields.port || ''} onChange={e => set('port', Number(e.target.value))} /></Field></> : <Field label="目标 URL（必填）" hint="不能包含用户名、密码、查询参数或片段；认证请使用下方令牌与签名密钥。"><input name="url" type="url" required maxLength={2048} autoCorrect="off" autoCapitalize="none" spellCheck={false} placeholder={kind === 'reverse_ws' ? 'wss://example.com/onebot' : 'https://example.com/events'} value={fields.url} onChange={e => set('url', e.target.value)} /></Field>}
@@ -140,13 +147,13 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
       </fieldset>
       <details className="advanced-settings"><summary>高级设置</summary><fieldset disabled={op.busy}><legend className="sr-only">连接行为</legend>
         <Field label="心跳间隔（秒）"><input name="heartbeatSeconds" type="number" min={5} max={3600} step={1} required value={fields.heartbeatSeconds || ''} onChange={e => set('heartbeatSeconds', Number(e.target.value))} /></Field>
-        <Field label="重连间隔（秒）"><input name="reconnectSeconds" type="number" min={1} max={300} step={1} required value={fields.reconnectSeconds || ''} onChange={e => set('reconnectSeconds', Number(e.target.value))} /></Field>
-        <Field label="请求超时（秒）"><input name="requestTimeoutSeconds" type="number" min={1} max={120} step={1} required value={fields.requestTimeoutSeconds || ''} onChange={e => set('requestTimeoutSeconds', Number(e.target.value))} /></Field>
+        <Field label="重连间隔（秒）" hint="用于反向 WebSocket 断线后的重连。"><input name="reconnectSeconds" type="number" min={1} max={300} step={1} required value={fields.reconnectSeconds || ''} onChange={e => set('reconnectSeconds', Number(e.target.value))} /></Field>
+        <Field label="请求超时（秒）" hint="用于反向 WebSocket 握手与 HTTP 事件上报。"><input name="requestTimeoutSeconds" type="number" min={1} max={120} step={1} required value={fields.requestTimeoutSeconds || ''} onChange={e => set('requestTimeoutSeconds', Number(e.target.value))} /></Field>
         <div className="connection-check"><input id={selfId} name="reportSelfMessage" type="checkbox" checked={fields.reportSelfMessage} onChange={e => set('reportSelfMessage', e.target.checked)} /><label htmlFor={selfId}>上报自身消息</label></div><p className="footnote">消息格式：OneBot 消息段数组。</p>
       </fieldset></details>
       <Notice>{message}</Notice><div ref={errorSummary} tabIndex={-1}><Notice kind="error">{op.error}</Notice></div>
       {conflict && <div className="conflict-actions"><p>加载最新配置会替换当前草稿并清空新输入的密钥。不会自动覆盖服务端。</p><button type="button" disabled={op.busy} onClick={() => void loadLatest()}>加载最新配置</button></div>}
-      <div className="form-actions"><button type="button" disabled={op.busy} onClick={onClose}>取消</button><button type="submit" className="primary" disabled={op.busy || conflict}>{op.busy ? '正在保存…' : base ? '保存修改' : '创建连接'}</button></div>
+      <div className="form-actions"><button type="button" disabled={op.busy} onClick={onClose}>取消</button><button type="submit" className="primary" disabled={op.busy || conflict}>{op.busy ? '正在保存…' : template ? base ? '确认修改' : '添加到模板' : base ? '保存修改' : '创建连接'}</button></div>
     </form>
   </Modal>;
 }

@@ -1,0 +1,23 @@
+@layer tong-console {
+  .default-nodes { min-inline-size: 0; }
+  .default-nodes-fields { border: 0; padding: 0; margin: 0; min-inline-size: 0; display: grid; gap: 1rem; }
+  .default-node-section { border-block-start: 1px solid var(--border); padding-block-start: .75rem; min-inline-size: 0; }
+  .default-node-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+  .default-node-heading h3 { display: flex; align-items: center; gap: .5rem; margin: 0; font-size: .9375rem; }
+  .default-node-section > .muted { font-size: .8125rem; margin-block: .5rem; }
+  .default-node-card { display: flex; align-items: center; gap: 1rem; border: 1px solid var(--border); border-radius: .875rem; padding: .875rem; margin-block-start: .5rem; }
+  .default-node-summary { min-inline-size: 0; flex: 1; display: grid; gap: .25rem; }
+  .default-node-summary strong, .default-node-summary code { overflow-wrap: anywhere; }
+  .default-node-summary code, .default-node-summary small { font-size: .75rem; color: var(--muted-foreground); }
+  .default-node-actions { display: flex; align-items: center; gap: .375rem; flex-shrink: 0; }
+  .default-node-footer { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; border-block-start: 1px solid var(--border); padding-block-start: 1rem; }
+  .default-nodes-empty { border-radius: .75rem; background: var(--muted); padding: .875rem; }
+  @media (max-width: 600px) {
+    .default-node-card { flex-direction: column; align-items: stretch; gap: .5rem; }
+    .default-node-actions { justify-content: flex-end; }
+    .default-node-actions .badge { margin-inline-end: auto; }
+  }
+  @media (pointer: coarse) {
+    .default-nodes button, .default-nodes .switch { min-block-size: 48px; min-inline-size: 48px; }
+  }
+}

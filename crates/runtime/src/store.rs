@@ -130,7 +130,7 @@ pub(crate) fn target(root: &Path, name: &str) -> Result<PathBuf> {
 fn size_limit(name: &str) -> Option<usize> {
     match name {
         // Connection collections have no fixed count or aggregate file-size cap.
-        "onebot-connections.json" | "onebot.json" => None,
+        "onebot-connections.json" | "onebot-defaults.json" | "onebot.json" => None,
         // 3000 account records, including JSON-escaped labels up to 128 bytes.
         "accounts.json" => Some(2 * 1024 * 1024),
         _ => Some(1024 * 1024),
@@ -199,7 +199,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::acquire(&temp.path().join(".private/connections")).unwrap();
         let data = vec![b' '; 3 * 1024 * 1024];
-        for name in ["onebot-connections.json", "onebot.json"] {
+        for name in [
+            "onebot-connections.json",
+            "onebot-defaults.json",
+            "onebot.json",
+        ] {
             store.write(name, &data).unwrap();
             assert_eq!(store.read(name).unwrap().unwrap(), data);
         }

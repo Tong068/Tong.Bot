@@ -34,6 +34,7 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/nodes` | GET 实际 OneBot 节点状态；全局连接按账号展开，不含凭据 |
 | `/onebot/connections` | GET 网页连接配置及状态（全局配置只返回一条汇总）；POST 新增连接并应用 |
 | `/onebot/connections/{id}` | PUT 完整配置加 revision；DELETE `{revision}`，关闭并删除此配置对应的连接 |
+| `/onebot/defaults` | GET `{revision,connections}` 默认节点模板；PUT `{revision,connections}` 整体保存，支持四类多节点，仅供首次生成账号配置使用 |
 | `/instances/{id}/export` | POST `{password,stopSource:true}`，停止并挂起源账号，下载 Tong Envelope `.tongaccount` |
 | `/migration/preview` | POST multipart `file`、`password`，验证后返回 10 分钟会话绑定 previewId |
 | `/migration/import` | POST `{previewId}`；只创建新实例，QQ 或设备冲突会拒绝，不覆盖 |
@@ -57,6 +58,10 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 登录态预览最多保留 64 项，10 分钟失效；管理员退出或会话过期会清理预览与密码缓冲，成功导入后移除预览。导出无需临时明文文件；密码和票据不写入浏览器存储或审计。活跃 QQ 内容仅向认证管理员及配置了独立凭据的 OneBot 应用提供。
 
 ## 网页 OneBot 配置契约
+
+默认节点使用独立的 `/onebot/defaults` 接口和 `onebot-defaults.json` 私有文件。文件不存在时返回 `{revision:0,connections:[]}`。GET 中各节点沿用连接 DTO，`instanceId:"defaults"`、`status:null`，不回显凭据。PUT 每个节点包含唯一 UUID `id`、`instanceId:"defaults"` 及连接输入字段；整体 `revision` 必须匹配。`accessToken` / `httpSecret` 省略保留原值，空字符串清空；不要把 GET 的 `status`、`hasAccessToken` 等只读字段放入 PUT。保存不创建运行连接、不修改已有账号，空数组可清空模板。
+
+新建、导入或首次初始化账号时，将模板复制为新的账号级连接 ID；监听端口从模板值向上跳过已配置的监听端口。账号已存在 `onebot.json` 或中央账号级节点时不会再继承，空账号配置也代表已初始化。账号创建的继承失败会回滚；重启恢复、删除最后节点及修改模板不会覆盖已有账号配置。原 `instanceId:"*"` 的全局反向 WS 契约保持不变。
 
 写入字段：`name, instanceId, kind, enabled, host, port, url, accessToken?, httpSecret?, heartbeatSeconds, reconnectSeconds, requestTimeoutSeconds, reportSelfMessage`。更新必须带当前 `revision`，新建禁止传 revision；服务端生成 id。kind 为 `http_api | forward_ws | reverse_ws | http_post`，创建后不变。`instanceId` 为账号 UUID；仅 `reverse_ws` 可以使用 `"*"`，表示所有现有和未来账号。
 

@@ -2,6 +2,14 @@
   "source": "SnowLuma-dev/packages/webui/src",
   "copyright": "Copyright (C) 2026 SnowLumaDevs",
   "license": "SnowLuma Source-Available Non-Commercial License v1.0",
+  "adaptations": [
+    {
+      "source": "components/settings/default-nodes-panel.tsx",
+      "target": "../DefaultNodes.tsx",
+      "sha256": "f668ad65a49796598de6b5cf8b0bc5560c17b13b7cbe4bf81dc9ebeae60f428c",
+      "notes": "Default node groups, local draft editing, removal, save and undo adapted to Tong.Bot connection fields and private credential API."
+    }
+  ],
   "files": [
     {
       "path": "components/ui/button.tsx",
