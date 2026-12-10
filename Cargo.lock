@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "tong-client"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-stream",
  "axum",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "tong-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes-gcm",
  "crc32fast",
@@ -2575,14 +2575,14 @@ dependencies = [
 
 [[package]]
 name = "tong-media-tool"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "silk-codec",
 ]
 
 [[package]]
 name = "tong-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "tong-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-stream",
  "axum",
