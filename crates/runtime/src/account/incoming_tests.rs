@@ -249,6 +249,91 @@ async fn stalled_profile_lookup_has_a_bounded_wait() {
     assert!(rx.try_recv().unwrap().reply.is_closed());
 }
 
+fn group_message(sequence: u64) -> Message {
+    core::message::decode(
+        &[
+            b(1, [u(1, SENDER.into()), b(8, u(1, 123456))].concat()),
+            b(
+                2,
+                [u(1, 82), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
+            ),
+            b(3, b(1, b(2, b(1, b(1, "测试消息"))))),
+        ]
+        .concat(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn group_sender_uses_the_cache_first_and_can_opt_into_a_live_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let account = Account::new(temp.path().join(".private"), Events::new(), true);
+    mark_online(&account).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
+    *account.roster_queries.lock().await = Some(tx);
+    let resolve = account.resolve_message_sender(group_message(1), OWNER);
+    let respond = async {
+        let query = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(query.kind, Kind::Members(123456)));
+        assert_eq!(query.lookup, Some(SENDER));
+        assert!(
+            query.cache_only,
+            "the default must never issue a QQ request"
+        );
+        assert!(!query.refresh);
+        let member = crate::core::contacts::Member {
+            user_id: SENDER,
+            uid: "u_test".into(),
+            nickname: "群昵称".into(),
+            card: "群名片".into(),
+            title: String::new(),
+            title_expire_time: None,
+            role: "admin",
+            level: 1,
+            join_time: 0,
+            last_sent_time: 0,
+            shut_up_timestamp: 0,
+        };
+        assert!(
+            query
+                .reply
+                .send(Ok(Arc::new(Snapshot::Members {
+                    members: vec![member],
+                    robot_ranges: Arc::new([]),
+                })))
+                .is_ok()
+        );
+    };
+    let (message, ()) = tokio::join!(resolve, respond);
+    assert_eq!(message.sender_nickname.as_deref(), Some("群昵称"));
+    assert_eq!(message.sender_name.as_deref(), Some("群名片"));
+    assert_eq!(message.sender_role, Some("admin"));
+
+    account.set_roster_cache(false);
+    let resolve = account.resolve_message_sender(group_message(2), OWNER);
+    let respond = async {
+        let query = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!query.cache_only, "opting out allows one live roster read");
+        assert!(
+            query
+                .reply
+                .send(Err(Error {
+                    code: "REQUEST_TIMEOUT",
+                }))
+                .is_ok()
+        );
+    };
+    let (message, ()) = tokio::join!(resolve, respond);
+    assert!(message.sender_nickname.is_none());
+    assert!(message.sender_role.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_push_resolves_nickname_before_log_storage_and_onebot_without_blocking_ack() {
     use super::synthetic_peer::{request, response};

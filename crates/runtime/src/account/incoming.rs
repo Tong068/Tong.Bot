@@ -25,9 +25,10 @@ impl Account {
 
     /// OneBot 11 requires `sender.nickname`, `sender.card` and `sender.role` on
     /// group messages, while a group push only carries the displayed card.
-    /// Nickname and role come from the owner's cached member roster. Delivery
-    /// is bounded: an unavailable roster leaves the fields absent rather than
-    /// inventing a role, and later messages reuse the populated cache.
+    /// Nickname and role come from the owner's member roster. Cache-first is
+    /// the default so message delivery never waits for QQ; accounts that opt
+    /// out may perform one bounded read when the snapshot is missing. An
+    /// unavailable roster leaves the fields absent rather than inventing a role.
     async fn resolve_group_sender(&self, message: &mut Message) {
         let parse = |value: Option<&str>| value.and_then(|value| value.parse::<u32>().ok());
         let group = parse(message.group_uin.as_deref());
@@ -35,12 +36,18 @@ impl Account {
         let (Some(group), Some(sender)) = (group, sender) else {
             return;
         };
-        let roster = timeout(
-            Duration::from_secs(2),
-            self.roster(Kind::Members(group), false, Some(sender)),
-        )
-        .await;
-        let Ok(Ok(snapshot)) = roster else {
+        let snapshot = if self.roster_cache() {
+            self.cached_roster(Kind::Members(group), Some(sender)).await
+        } else {
+            timeout(
+                Duration::from_secs(2),
+                self.roster(Kind::Members(group), false, Some(sender)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        };
+        let Some(snapshot) = snapshot else {
             return;
         };
         let Snapshot::Members { members, .. } = snapshot.as_ref() else {

@@ -13,6 +13,7 @@ fn seed_registry(root: &Path, count: usize, devices: bool) {
             pending_login: false,
             transfer_suspended: false,
             packet_debug: false,
+            roster_cache: true,
         })
         .collect();
     if devices {

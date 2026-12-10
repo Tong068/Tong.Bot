@@ -244,6 +244,7 @@ pub struct Account {
     root: PathBuf,
     packet_debug: Arc<crate::packet_debug::Recorder>,
     log_messages: bool,
+    roster_cache: std::sync::atomic::AtomicBool,
     endpoint: Option<crate::remote::Endpoint>,
     expected_uin: std::sync::RwLock<Option<String>>,
     qr: Arc<Mutex<Option<crate::login::QrImage>>>,
@@ -304,6 +305,7 @@ impl Account {
             task: Mutex::new(None),
             cancel: Mutex::new(CancellationToken::new()),
             log_messages,
+            roster_cache: std::sync::atomic::AtomicBool::new(true),
             endpoint: None,
             expected_uin: std::sync::RwLock::new(None),
             qr: Arc::new(Mutex::new(None)),
@@ -358,6 +360,15 @@ impl Account {
     }
     pub fn packet_debug(&self) -> Arc<crate::packet_debug::Recorder> {
         self.packet_debug.clone()
+    }
+    /// Read-only roster behavior for message enrichment. Enabled accounts use
+    /// only the connection snapshot so delivering a message never waits on QQ.
+    pub fn roster_cache(&self) -> bool {
+        self.roster_cache.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_roster_cache(&self, enabled: bool) {
+        self.roster_cache
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn own_uid(&self) -> Result<String> {
         let raw = crate::store::read_private(&self.root, "session-state.json")?.ok_or(Error {
@@ -585,6 +596,7 @@ impl Account {
             .try_send(crate::roster::Query {
                 kind,
                 refresh,
+                cache_only: false,
                 lookup,
                 reply,
             })
@@ -597,6 +609,26 @@ impl Account {
         response.await.map_err(|_| Error {
             code: "CONNECTION_CLOSED",
         })?
+    }
+    /// Resolve a roster snapshot without issuing a QQ request. This is the
+    /// message-ingest path: a miss is ordinary and must never stall delivery.
+    pub async fn cached_roster(
+        &self,
+        kind: crate::roster::Kind,
+        lookup: Option<u32>,
+    ) -> Option<Arc<crate::roster::Snapshot>> {
+        let queries = self.roster_queries.lock().await.clone()?;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        queries
+            .try_send(crate::roster::Query {
+                kind,
+                refresh: false,
+                cache_only: true,
+                lookup,
+                reply,
+            })
+            .ok()?;
+        response.await.ok()?.ok()
     }
     pub async fn start_qr(self: &Arc<Self>) -> Result<()> {
         self.start_mode(true, false, false).await

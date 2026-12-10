@@ -701,6 +701,7 @@ struct UpdateInstance {
     display_name: Option<String>,
     device_name: Option<String>,
     packet_debug: Option<bool>,
+    roster_cache: Option<bool>,
 }
 async fn update_instance(
     State(app): State<Arc<App>>,
@@ -722,6 +723,9 @@ async fn update_instance(
     }
     if let Some(enabled) = input.packet_debug {
         manager.set_packet_debug(id, enabled).await?;
+    }
+    if let Some(enabled) = input.roster_cache {
+        manager.set_roster_cache(id, enabled).await?;
     }
     let value = manager.snapshot().await;
     instance_rows(&value)

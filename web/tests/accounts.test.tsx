@@ -25,11 +25,12 @@ describe('account login and deletion', () => {
     await user.click(within(screen.getByRole('row', { name: /测试实例/ })).getByRole('button', { name: '配置' }));
     const checkbox = screen.getByRole('checkbox', { name: 'Debug：记录此账号完整收发包' });
     expect(checkbox).not.toBeChecked(); expect(checkbox).toBeEnabled();
+    expect(screen.getByRole('checkbox', { name: '群消息 sender 优先使用缓存' })).toBeChecked();
     checkbox.focus(); await user.keyboard(' ');
     expect(checkbox).toBeChecked(); expect(update).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '保存配置' }));
     await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
-    expect(update).toHaveBeenCalledExactlyOnceWith('one', { displayName: '测试实例', packetDebug: true });
+    expect(update).toHaveBeenCalledExactlyOnceWith('one', { displayName: '测试实例', packetDebug: true, rosterCache: true });
     expect(command).not.toHaveBeenCalled();
     rerender(<Accounts instances={[{ ...first, packetDebug: true, packetDebugStatus: { enabled: true, recording: true, error: null, packets: 2, bytes: 40, directory: '/data/.private/accounts/one/packet-debug' } }, second]} nodes={[]} loading={false} refresh={refresh} />);
     expect(within(screen.getByRole('row', { name: /测试实例/ })).getByText('Debug 记录中')).toBeInTheDocument();
@@ -39,7 +40,7 @@ describe('account login and deletion', () => {
     expect(screen.getByText('/data/.private/accounts/one/packet-debug')).toBeInTheDocument();
     await user.click(screen.getByRole('checkbox', { name: /Debug/ }));
     await user.click(screen.getByRole('button', { name: '保存配置' }));
-    await waitFor(() => expect(update).toHaveBeenLastCalledWith('one', { displayName: '测试实例', packetDebug: false }));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith('one', { displayName: '测试实例', packetDebug: false, rosterCache: true }));
   });
   it('shows a capture failure independently and retains configuration when saving fails', async () => {
     const user = userEvent.setup();

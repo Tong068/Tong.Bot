@@ -695,9 +695,9 @@ fn member_row(group: u32, m: &core::contacts::Member, ranges: &[(u32, u32)]) -> 
 }
 
 /// The OneBot 11 `sender` fields a group member contributes to an event, read
-/// from the owner's cached member roster. The wait is bounded so an unavailable
-/// member list cannot hold an event back: callers omit these fields instead of
-/// inventing an identity.
+/// from the owner's member roster. Cache-first accounts never issue a QQ request
+/// here; only an opted-out account performs one bounded read. Callers omit the
+/// fields instead of inventing an identity when the snapshot is unavailable.
 pub(super) struct MemberIdentity {
     pub nickname: String,
     pub card: String,
@@ -709,13 +709,19 @@ pub(super) async fn member_identity(
     group: u32,
     user: u32,
 ) -> Option<MemberIdentity> {
-    let snapshot = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        manager.roster(record, Kind::Members(group), false, Some(user)),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let snapshot = if record.roster_cache {
+        manager
+            .cached_roster(record, Kind::Members(group), Some(user))
+            .await?
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.roster(record, Kind::Members(group), false, Some(user)),
+        )
+        .await
+        .ok()?
+        .ok()?
+    };
     let Snapshot::Members { members, .. } = snapshot.as_ref() else {
         return None;
     };

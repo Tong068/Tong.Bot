@@ -52,9 +52,7 @@ fn group_message_events_carry_nickname_card_and_the_resolved_role() {
     let mut message = group_message(1, "群名片");
     message.sender_nickname = Some("昵称".into());
     message.sender_role = Some("owner");
-    let event = messages::receive(&root, OWNER, &message)
-        .unwrap()
-        .unwrap();
+    let event = messages::receive(&root, OWNER, &message).unwrap().unwrap();
     assert_eq!(event["message_type"], "group");
     assert_eq!(event["sender"]["user_id"], SENDER);
     assert_eq!(event["sender"]["nickname"], "昵称");
@@ -87,9 +85,7 @@ fn private_message_senders_keep_only_their_nickname() {
     let root = temp.path().join(".private");
     let mut message = private_message(3);
     message.sender_name = Some("好友昵称".into());
-    let event = messages::receive(&root, OWNER, &message)
-        .unwrap()
-        .unwrap();
+    let event = messages::receive(&root, OWNER, &message).unwrap().unwrap();
     assert_eq!(
         event["sender"],
         json!({"user_id": SENDER, "nickname": "好友昵称"})

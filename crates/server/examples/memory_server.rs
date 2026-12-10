@@ -88,6 +88,7 @@ async fn run(count: usize, messages: usize, bytes: usize, random: bool, ports: V
             pending_login: false,
             transfer_suspended: false,
             packet_debug: false,
+            roster_cache: true,
         });
         roots.push(account_root);
     }

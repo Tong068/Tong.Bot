@@ -591,6 +591,7 @@ mod tests {
             pending_login: false,
             transfer_suspended: false,
             packet_debug: false,
+            roster_cache: true,
         }
     }
     fn cursor() -> Cursor {

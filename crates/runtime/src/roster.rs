@@ -46,6 +46,9 @@ type Reply = oneshot::Sender<Result<Arc<Snapshot>>>;
 pub(crate) struct Query {
     pub kind: Kind,
     pub refresh: bool,
+    /// Resolve only from the connection's existing snapshot. A miss returns
+    /// `ROSTER_CACHE_MISS` instead of issuing a QQ request.
+    pub cache_only: bool,
     pub lookup: Option<u32>,
     pub reply: Reply,
 }
@@ -259,7 +262,14 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
                 let current=channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
                 if current!=epoch { cache.clear(); epoch=current; }
                 if query.reply.is_closed() { continue }
-                if let Some(readers) = waiters.get_mut(&query.kind) {
+                if query.cache_only {
+                    let snapshot = cache.get(&query.kind, Instant::now())
+                        .filter(|s| query.lookup.is_none_or(|id| s.contains(id)));
+                    let _ = query.reply.send(match snapshot {
+                        Some(snapshot) => Ok(snapshot.clone()),
+                        None => Err(Error { code: "ROSTER_CACHE_MISS" }),
+                    });
+                } else if let Some(readers) = waiters.get_mut(&query.kind) {
                     readers.retain(|r| !r.is_closed());
                     if readers.len() < 32 {
                         readers.push(query.reply);

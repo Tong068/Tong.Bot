@@ -21,6 +21,10 @@ use zeroize::Zeroizing;
 
 pub const MAX_ACCOUNTS: usize = 3000;
 
+fn default_roster_cache() -> bool {
+    true
+}
+
 enum StartMode {
     Restore,
     Qr,
@@ -41,6 +45,11 @@ pub struct Record {
     pub transfer_suspended: bool,
     #[serde(default)]
     pub packet_debug: bool,
+    /// Message sender enrichment reads only the cached member roster, so a
+    /// group push never waits for a QQ round trip. Opt out to allow a bounded
+    /// live read when the snapshot is missing.
+    #[serde(default = "default_roster_cache")]
+    pub roster_cache: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -172,6 +181,15 @@ impl Manager {
             })?;
         account.roster(kind, refresh, lookup).await
     }
+    pub async fn cached_roster(
+        &self,
+        record: &Record,
+        kind: crate::roster::Kind,
+        lookup: Option<u32>,
+    ) -> Option<Arc<crate::roster::Snapshot>> {
+        let account = self.accounts.lock().await.get(&record.id).cloned()?;
+        account.cached_roster(kind, lookup).await
+    }
     pub async fn online(&self, record: &Record) -> bool {
         self.active_status(record).await.is_some_and(|s| s.online)
     }
@@ -222,6 +240,7 @@ impl Manager {
             pending_login: false,
             transfer_suspended: false,
             packet_debug: false,
+            roster_cache: true,
         };
         store.write("account.json", &serde_json::to_vec(&record).unwrap())?;
         let mut next = registry.clone();
@@ -288,6 +307,7 @@ impl Manager {
             pending_login: true,
             transfer_suspended: false,
             packet_debug: false,
+            roster_cache: true,
         };
         store.write("account.json", &serde_json::to_vec(&record).unwrap())?;
         let mut next = registry.clone();
@@ -402,6 +422,29 @@ impl Manager {
         self.events.publish(
             "accounts-changed",
             json!({"accountId":id,"code":"ACCOUNT_PACKET_DEBUG_UPDATED","packetDebug":enabled}),
+        );
+        Ok(())
+    }
+    /// Choose whether message sender enrichment may read the member roster
+    /// live. The setting applies to the running connection without a restart.
+    pub async fn set_roster_cache(&self, id: uuid::Uuid, enabled: bool) -> Result<()> {
+        let _op = self.operation.lock().await;
+        check(!self.is_closing(), "SERVICE_STOPPING")?;
+        let mut registry = self.registry.lock().await;
+        let mut next = registry.clone();
+        let record = next.accounts.iter_mut().find(|r| r.id == id).ok_or(Error {
+            code: "ACCOUNT_NOT_FOUND",
+        })?;
+        record.roster_cache = enabled;
+        self.store
+            .write("accounts.json", &serde_json::to_vec(&next).unwrap())?;
+        if let Some(account) = self.accounts.lock().await.get(&id) {
+            account.set_roster_cache(enabled);
+        }
+        *registry = next;
+        self.events.publish(
+            "accounts-changed",
+            json!({"accountId":id,"code":"ACCOUNT_ROSTER_CACHE_UPDATED","rosterCache":enabled}),
         );
         Ok(())
     }
@@ -530,6 +573,7 @@ impl Manager {
             )
         };
         let a = Account::for_profile(a, record.profile);
+        a.set_roster_cache(record.roster_cache);
         if record.packet_debug {
             let recorder = a.packet_debug();
             // Capture errors are exposed separately and must not take QQ offline.
@@ -728,6 +772,7 @@ impl Manager {
             pending_login: false,
             transfer_suspended: false,
             packet_debug: false,
+            roster_cache: true,
         };
         store.write("device.json", data.device_json.as_bytes())?;
         store.write("session-state.json", data.session_json.as_bytes())?;
@@ -882,7 +927,7 @@ impl Manager {
                 "enabled":r.packet_debug,"recording":false,"error":null,"packets":0,"bytes":0,"pendingPackets":0,"failedPackets":0,
                 "directory":self.store.root.join(r.id.to_string()).join("packet-debug")
             }));
-            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status}));
+            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status,"rosterCache":r.roster_cache}));
         }
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }
@@ -929,6 +974,46 @@ pub(crate) fn valid_label(label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_accounts_default_to_cache_first_sender_resolution() {
+        let record: Record = serde_json::from_value(json!({
+            "id": uuid::Uuid::nil(),
+            "uin": "12345678",
+            "label": "legacy"
+        }))
+        .unwrap();
+        assert!(record.roster_cache);
+    }
+    #[tokio::test]
+    async fn roster_cache_switch_is_account_scoped_and_persisted() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private/accounts");
+        let manager = Manager::open(&root, Events::new(), false).unwrap();
+        let first = manager
+            .add("12345678".into(), "cache-off".into(), "test-kernel")
+            .await
+            .unwrap();
+        let second = manager
+            .add("12345679".into(), "cache-on".into(), "test-kernel")
+            .await
+            .unwrap();
+        assert!(manager.record_by_id(first).await.unwrap().roster_cache);
+        manager.set_roster_cache(first, false).await.unwrap();
+        assert!(!manager.record_by_id(first).await.unwrap().roster_cache);
+        assert!(manager.record_by_id(second).await.unwrap().roster_cache);
+        let rows = manager.snapshot().await["accounts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == first.to_string())
+            .unwrap();
+        assert_eq!(row["rosterCache"], false);
+        drop(manager);
+        let manager = Manager::open(&root, Events::new(), false).unwrap();
+        assert!(!manager.record_by_id(first).await.unwrap().roster_cache);
+    }
     #[tokio::test]
     async fn deletion_removes_local_data_without_signing_and_preserves_other_accounts() {
         let temp = tempfile::tempdir().unwrap();

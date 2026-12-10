@@ -23,6 +23,7 @@ fn record() -> Record {
         pending_login: false,
         transfer_suspended: false,
         packet_debug: false,
+        roster_cache: true,
     }
 }
 fn message(kind: &str, seq: u32) -> Vec<u8> {

@@ -8,6 +8,7 @@ export interface InstanceStatus {
   transferSuspended?: boolean;
   packetDebug?: boolean;
   packetDebugStatus?: { enabled: boolean; recording: boolean; error: string | null; packets: number; bytes: number; failedPackets?: number; directory: string } | null;
+  rosterCache?: boolean;
   oneBotState?: string; oneBotConnected?: boolean; oneBotAvailable?: boolean; signConfigured?: boolean;
   signState?: SignStatus['state'];
 }

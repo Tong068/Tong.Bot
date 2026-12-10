@@ -40,7 +40,7 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 | `request` | `friend`、`group`(add/invite) | `flag` 可直接用于 `set_friend_add_request` / `set_group_add_request` |
 | `meta_event` | `lifecycle`(connect)、`heartbeat` | `heartbeat.status` 为 `{online,good,time}` |
 
-`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号已缓存的群成员名单。名单不可用时消息照常入库投递——`card` 保留推送中的群名片，`nickname` 回退为该群名片，`role` 缺省而不猜测。首次遇到未缓存的大群有一次最多 2 秒的受限等待，之后命中 60 秒缓存。
+`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认只读缓存，名单未命中时消息照常入库投递——`card` 保留推送中的群名片，`nickname` 回退为该群名片，`role` 缺省而不猜测，消息投递不会为补全字段等待 QQ。可在账号配置中关闭“群消息 sender 优先使用缓存”；关闭后名单未命中会实时读取一次，最多等待 2 秒。名单命中后缓存 60 秒。
 
 当前不产生的事件：`group_upload`（群文件上传）、`friend_add`、`notify/honor`、`notify/lucky_king`。这些通知需要 QQ 侧额外解码，未实现前不伪造事件。`anonymous` 群消息未解码，字段固定为 `null`；生命周期只发送 `connect`，不发送 `enable` / `disable`。
 
