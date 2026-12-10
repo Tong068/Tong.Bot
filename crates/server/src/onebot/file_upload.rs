@@ -204,7 +204,8 @@ async fn send_prepared(
             error["delivery"] = receipt.delivery.into();
             return Err(error);
         }
-        let event = json!({"post_type":"message_sent","message_type":"private","sub_type":"friend","self_id":r.uin.parse::<u32>().map_err(|_|bad())?,"user_id":r.uin.parse::<u32>().map_err(|_|bad())?,"target_id":peer,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"nt_sequence":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"client_sequence":receipt.client_sequence,"message_random":receipt.random,"message":[part],"raw_message":raw_output(std::slice::from_ref(part)),"font":0});
+        let sender = local_sender(&account, r.uin.parse::<u32>().map_err(|_|bad())?).await;
+        let event = json!({"post_type":"message_sent","message_type":"private","sub_type":"friend","self_id":r.uin.parse::<u32>().map_err(|_|bad())?,"user_id":r.uin.parse::<u32>().map_err(|_|bad())?,"sender":sender,"target_id":peer,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"nt_sequence":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"client_sequence":receipt.client_sequence,"message_random":receipt.random,"message":[part],"raw_message":raw_output(std::slice::from_ref(part)),"font":0});
         let saved = messages::insert(&root, &request_id, event, peer.into())
             .map_err(|e| {
                 let mut error = from_error(e);
@@ -673,7 +674,8 @@ async fn run(
             return Err(e);
         }
         let parts = json!([{"type":"file","data":{"file":negotiation.id,"name":staged.info.name,"file_size":staged.info.size}}]);
-        let event = json!({"post_type":"message_sent","message_type":"private","sub_type":"friend","self_id":r.uin.parse::<u32>().map_err(|_|bad())?,"user_id":r.uin.parse::<u32>().map_err(|_|bad())?,"target_id":peer,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"nt_sequence":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"client_sequence":receipt.client_sequence,"message_random":receipt.random,"message":parts,"raw_message":format!("[CQ:file,file={}]",negotiation.id),"font":0});
+        let sender = local_sender(&account, r.uin.parse::<u32>().map_err(|_|bad())?).await;
+        let event = json!({"post_type":"message_sent","message_type":"private","sub_type":"friend","self_id":r.uin.parse::<u32>().map_err(|_|bad())?,"user_id":r.uin.parse::<u32>().map_err(|_|bad())?,"sender":sender,"target_id":peer,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"nt_sequence":receipt.message_sequence.as_deref().and_then(|s|s.parse::<u32>().ok()),"client_sequence":receipt.client_sequence,"message_random":receipt.random,"message":parts,"raw_message":format!("[CQ:file,file={}]",negotiation.id),"font":0});
         let saved = messages::insert(&root, &request_id, event, peer.into())
             .map_err(|e| {
                 let mut e = from_error(e);

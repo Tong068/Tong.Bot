@@ -62,6 +62,14 @@ pub struct Message {
     pub temporary_group_uin: Option<String>,
     pub group_name: Option<String>,
     pub sender_name: Option<String>,
+    /// Group pushes only carry the displayed group card. The QQ nickname is
+    /// filled from the owner's member roster so `sender.nickname` and
+    /// `sender.card` stay distinct as OneBot 11 requires.
+    pub sender_nickname: Option<String>,
+    /// OneBot 11 `sender.role` for group messages: `owner`, `admin` or
+    /// `member`. Stays `None` when the roster could not be read; a wrong role
+    /// must never be invented for a stored event.
+    pub sender_role: Option<&'static str>,
     pub message_id: String,
     pub message_uid: Option<String>,
     pub sequence: String,
@@ -1197,6 +1205,8 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
         temporary_group_uin,
         group_name,
         sender_name,
+        sender_nickname: None,
+        sender_role: None,
         message_id: required_u(&head, 4)?.to_string(),
         message_uid: codec::scalar(&head, 12)?
             .filter(|v| *v != 0)

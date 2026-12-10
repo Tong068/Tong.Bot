@@ -2,7 +2,7 @@ use super::*;
 use futures_util::{StreamExt, stream::BoxStream};
 use std::{collections::HashMap, sync::LazyLock};
 use tong_runtime::roster::{Kind, Snapshot};
-use tong_runtime::{manager::Record, messages};
+use tong_runtime::{account::Account, manager::Record, messages};
 // One 8 MiB inline media item plus base64 and JSON overhead. Larger inputs use uploads.
 pub(super) const ACTION_BODY_BYTES: usize = 12 * 1024 * 1024;
 pub(super) const ACTION_TIMEOUT_SECONDS: u64 = 300;
@@ -692,6 +692,53 @@ fn member_row(group: u32, m: &core::contacts::Member, ranges: &[(u32, u32)]) -> 
         value["title_expire_time"] = expiry.into();
     }
     value
+}
+
+/// The OneBot 11 `sender` fields a group member contributes to an event, read
+/// from the owner's cached member roster. The wait is bounded so an unavailable
+/// member list cannot hold an event back: callers omit these fields instead of
+/// inventing an identity.
+pub(super) struct MemberIdentity {
+    pub nickname: String,
+    pub card: String,
+    pub role: &'static str,
+}
+pub(super) async fn member_identity(
+    manager: &Manager,
+    record: &Record,
+    group: u32,
+    user: u32,
+) -> Option<MemberIdentity> {
+    let snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        manager.roster(record, Kind::Members(group), false, Some(user)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let Snapshot::Members { members, .. } = snapshot.as_ref() else {
+        return None;
+    };
+    members
+        .iter()
+        .find(|member| member.user_id == user)
+        .map(|member| MemberIdentity {
+            nickname: member.nickname.clone(),
+            card: member.card.clone(),
+            role: member.role,
+        })
+}
+
+/// The local account as an OneBot `sender` for events the owner itself
+/// produced: `message_sent` is an extension event, but it keeps the same sender
+/// shape as a message event so callers read one schema.
+pub(super) async fn local_sender(account: &Account, uin: u32) -> Value {
+    let mut sender = json!({"user_id":uin});
+    let nickname = account.status().await.login_nickname;
+    if let Some(name) = nickname.filter(|name| !name.is_empty()) {
+        sender["nickname"] = name.into();
+    }
+    sender
 }
 fn merge_group_detail(detail: &Value, base: Option<Value>) -> Result<Value, Value> {
     let mut result = base.unwrap_or_else(|| json!({}));
@@ -1424,7 +1471,26 @@ async fn execute(
                 r["delivery"] = receipt.delivery.into();
                 return Err(r);
             }
-            let mut event = json!({"post_type":"message_sent","message_type":if private {"private"} else {"group"},"sub_type":if private {"friend"} else {"normal"},"self_id":self_id,"user_id":self_id,"sender":{"user_id":self_id},"group_id":group,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|v|v.parse::<u32>().ok()),"font":0,"message":parts,"raw_message":raw_output(&parts)});
+            // `message_sent` carries the same sender shape as an incoming
+            // message event. The local account is the sender, so its nickname
+            // comes from the authenticated profile and a group membership gives
+            // the card and role.
+            let mut sender = local_sender(&account, self_id as u32).await;
+            let identity = if private {
+                None
+            } else {
+                member_identity(manager, record, group as u32, self_id as u32).await
+            };
+            if let Some(identity) = identity {
+                if !identity.nickname.is_empty() {
+                    sender["nickname"] = identity.nickname.into();
+                }
+                sender["card"] = identity.card.into();
+                sender["role"] = identity.role.into();
+            } else if !private {
+                sender["card"] = String::new().into();
+            }
+            let mut event = json!({"post_type":"message_sent","message_type":if private {"private"} else {"group"},"sub_type":if private {"friend"} else {"normal"},"self_id":self_id,"user_id":self_id,"sender":sender,"group_id":group,"time":receipt.time_seconds,"message_seq":receipt.message_sequence.as_deref().and_then(|v|v.parse::<u32>().ok()),"font":0,"message":parts,"raw_message":raw_output(&parts)});
             event["client_sequence"] = json!(receipt.client_sequence);
             event["message_random"] = json!(receipt.random);
             if private {
