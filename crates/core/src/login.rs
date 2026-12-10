@@ -622,30 +622,25 @@ pub fn decode_poll_profile(profile: Profile, data: &[u8]) -> Result<Poll> {
         [0, 0x11, 0x30, 0x35, 0x36].contains(&result),
         "QR_POLL_RESULT",
     )?;
+    // Waiting and scanned-pending replies carry the state byte only; the uin and
+    // ticket TLVs below belong to the confirmed layout.
+    if result == 0x30 {
+        return Ok(Poll::Waiting);
+    }
+    if result == 0x35 {
+        return Ok(Poll::Confirmation);
+    }
     let mut uin = 0;
     let fields = if r.remaining() > 0 || result == 0 {
         uin = r.u64()?;
         r.u32()?;
-        read_tlvs(
-            &mut r,
-            Some(if result == 0 {
-                &[2, 7, 0x18, 0x19, 0x1e, 0x3f, 0x65, 0xce]
-            } else if result == 0x11 || result == 0x36 {
-                &[0x12d]
-            } else {
-                &[]
-            }),
-            false,
-        )?
+        // Linux servers keep extending the ticket set (0x15 observed) and send
+        // tag 7 as 24 bytes instead of 4, so poll replies are parsed
+        // structurally: unknown tags are kept, duplicates still fail.
+        read_tlvs(&mut r, None, false)?
     } else {
         BTreeMap::new()
     };
-    for (tag, length) in [(2, 2), (7, 4)] {
-        check(
-            fields.get(&tag).is_none_or(|v| v.len() == length),
-            "QR_SCALAR_LENGTH",
-        )?;
-    }
     if let Some(info) = fields.get(&0x12d) {
         let general = crate::security::strict_fields(info, &[(1, 0), (2, 2)])?;
         check(
