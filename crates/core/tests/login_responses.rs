@@ -109,6 +109,48 @@ fn poll_terminal_states_and_confirmed_key_are_distinct() {
     assert!(login::decode_poll(&qr(0x12, bad)).is_err());
 }
 #[test]
+fn poll_state_replies_ignore_trailing_payload() {
+    // The state byte is authoritative: these replies must not be parsed with the
+    // confirmed layout even when payload bytes follow it.
+    let mut waiting = vec![0x30];
+    waiting.extend([0u8; 12]);
+    assert!(matches!(
+        login::decode_poll(&qr(0x12, waiting)).unwrap(),
+        login::Poll::Waiting
+    ));
+    let mut scanned = vec![0x35];
+    scanned.extend([0u8; 12]);
+    assert!(matches!(
+        login::decode_poll(&qr(0x12, scanned)).unwrap(),
+        login::Poll::Confirmation
+    ));
+}
+#[test]
+fn poll_confirmed_accepts_linux_ticket_tags() {
+    // Observed on Linux: the confirmed reply carries tag 0x15 outside the
+    // original allowlist and reports tag 7 as 24 bytes instead of 4.
+    let tail = [
+        vec![0],
+        3410586885u64.to_be_bytes().to_vec(),
+        vec![0; 4],
+        fields(vec![
+            tlv(0x18, b"synthetic-A1"),
+            tlv(0x15, vec![9u8; 4]),
+            tlv(0x1e, [7; 16]),
+            tlv(7, vec![0u8; 24]),
+        ]),
+    ]
+    .concat();
+    match login::decode_poll(&qr(0x12, tail)).unwrap() {
+        login::Poll::Confirmed { uin, tickets } => {
+            assert_eq!(uin, 3410586885);
+            assert_eq!(tickets[&0x15], vec![9u8; 4]);
+            assert_eq!(tickets[&7].len(), 24);
+        }
+        _ => panic!("wrong state"),
+    }
+}
+#[test]
 fn a1_requires_own_key_and_complete_ticket_set() {
     let tickets = fields(vec![
         tlv(0x143, b"synthetic-d2"),
