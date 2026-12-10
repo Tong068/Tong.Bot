@@ -27,6 +27,23 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 
 发送时向音卡 API POST JSON，再将返回的原始 UTF-8 JSON 卡片按现有 LightApp 协议压缩编码。单次请求超时 15 秒，卡片上限 64 KiB。HTTP 错误、错误响应对象或畸形卡片会返回 `MUSIC_SIGN_*` 和 `delivery: "not-sent"`，不自动重试或回退未签名卡片；混合消息中已完成的发送仍由 `completed_message_ids` / `batch_delivery` 表示。自动化测试验证参数、HTTP、配置及编码，实际 QQ 展示和播放需要真实客户端验证。
 
+## 事件
+
+消息、通知、请求和元事件都由当前账号连接产生，按各连接配置的 `event_types` 过滤后投递。字段以 OneBot 11 为准，附加字段是本实现的可选扩展。
+
+| 事件 | 关键字段 | 说明 |
+| --- | --- | --- |
+| `message`（群） | `time`、`self_id`、`post_type`、`message_type`、`sub_type`、`message_id`、`user_id`、`group_id`、`anonymous`、`message`、`raw_message`、`font`、`sender{user_id,nickname,card,role}` | `sender.role` 为 `owner` / `admin` / `member`；`card` 是群名片，`nickname` 是 QQ 昵称。扩展字段：`message_seq`、`message_random`、`client_sequence`、`nt_sequence`、`qq_message_id`、`completeText`、`unsupportedFields` |
+| `message`（私聊） | 同上，`sub_type` 为 `friend` 或 `group`，另有 `target_id` | `sender` 只有 `user_id` 与 `nickname` |
+| `message_sent` | `sender` 与消息事件同形 | 扩展事件；普通发送与文件发送都带 `sender` |
+| `notice` | `group_increase`(approve/invite)、`group_decrease`(leave/kick/kick_me)、`group_admin`(set/unset)、`group_recall`、`friend_recall`、`notify`/`poke`、`group_msg_emoji_like` | 群成员变动带 `operator_id`；撤回带 `message_id`，本地未索引时为 0 并标 `message_id_available=false` |
+| `request` | `friend`、`group`(add/invite) | `flag` 可直接用于 `set_friend_add_request` / `set_group_add_request` |
+| `meta_event` | `lifecycle`(connect)、`heartbeat` | `heartbeat.status` 为 `{online,good,time}` |
+
+`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号已缓存的群成员名单。名单不可用时消息照常入库投递——`card` 保留推送中的群名片，`nickname` 回退为该群名片，`role` 缺省而不猜测。首次遇到未缓存的大群有一次最多 2 秒的受限等待，之后命中 60 秒缓存。
+
+当前不产生的事件：`group_upload`（群文件上传）、`friend_add`、`notify/honor`、`notify/lucky_king`。这些通知需要 QQ 侧额外解码，未实现前不伪造事件。`anonymous` 群消息未解码，字段固定为 `null`；生命周期只发送 `connect`，不发送 `enable` / `disable`。
+
 ## 本地验证
 
 ```powershell

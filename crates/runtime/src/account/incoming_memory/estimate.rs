@@ -58,6 +58,8 @@ fn message_heap(message: &Message) -> usize {
         temporary_group_uin,
         group_name,
         sender_name,
+        sender_nickname,
+        sender_role: _,
         message_id,
         message_uid,
         sequence,
@@ -84,6 +86,7 @@ fn message_heap(message: &Message) -> usize {
                 temporary_group_uin,
                 group_name,
                 sender_name,
+                sender_nickname,
                 message_uid,
             ]
             .into_iter()

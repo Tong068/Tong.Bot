@@ -7,33 +7,77 @@ use crate::{
 use std::path::Path;
 
 impl Account {
-    /// Private pushes may omit the nickname. Resolve it before storing or
-    /// publishing so logs, the console and OneBot all see the same sender.
+    /// Private pushes may omit the nickname and group pushes only carry the
+    /// displayed card. Resolve both before storing or publishing so logs, the
+    /// console and OneBot all see the same sender.
     pub(super) async fn resolve_message_sender(
         &self,
         mut message: Message,
         owner: &str,
     ) -> Message {
-        if message.kind != "private"
-            || message
-                .sender_name
-                .as_deref()
-                .is_some_and(|name| !name.is_empty())
+        if message.kind == "group" {
+            self.resolve_group_sender(&mut message).await;
+        } else {
+            self.resolve_private_sender(&mut message, owner).await;
+        }
+        message
+    }
+
+    /// OneBot 11 requires `sender.nickname`, `sender.card` and `sender.role` on
+    /// group messages, while a group push only carries the displayed card.
+    /// Nickname and role come from the owner's cached member roster. Delivery
+    /// is bounded: an unavailable roster leaves the fields absent rather than
+    /// inventing a role, and later messages reuse the populated cache.
+    async fn resolve_group_sender(&self, message: &mut Message) {
+        let parse = |value: Option<&str>| value.and_then(|value| value.parse::<u32>().ok());
+        let group = parse(message.group_uin.as_deref());
+        let sender = parse(message.sender_uin.as_deref());
+        let (Some(group), Some(sender)) = (group, sender) else {
+            return;
+        };
+        let roster = timeout(
+            Duration::from_secs(2),
+            self.roster(Kind::Members(group), false, Some(sender)),
+        )
+        .await;
+        let Ok(Ok(snapshot)) = roster else {
+            return;
+        };
+        let Snapshot::Members { members, .. } = snapshot.as_ref() else {
+            return;
+        };
+        let Some(member) = members.iter().find(|member| member.user_id == sender) else {
+            return;
+        };
+        message.sender_role = Some(member.role);
+        if !member.nickname.is_empty() {
+            message.sender_nickname = Some(member.nickname.clone());
+        }
+        if message.sender_name.as_deref().is_none_or(str::is_empty) && !member.card.is_empty() {
+            message.sender_name = Some(member.card.clone());
+        }
+    }
+
+    async fn resolve_private_sender(&self, message: &mut Message, owner: &str) {
+        if message
+            .sender_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty())
         {
-            return message;
+            return;
         }
         let Some(sender) = message.sender_uin.as_deref() else {
-            return message;
+            return;
         };
         if sender == owner
             && let Some(name) = self.status.lock().await.login_nickname.clone()
             && !name.is_empty()
         {
             message.sender_name = Some(name);
-            return message;
+            return;
         }
         let Ok(uin) = sender.parse::<u32>() else {
-            return message;
+            return;
         };
         // Reuse the connection's profile cache and coalesced requests. A slow
         // or unavailable profile must not prevent delivery of the message.
@@ -48,7 +92,6 @@ impl Account {
         {
             message.sender_name = Some(name.to_owned());
         }
-        message
     }
 
     /// History indexing retains ownership until the blocking commit finishes,
@@ -60,6 +103,9 @@ impl Account {
         let owner = self.expected_uin.read().unwrap().clone().ok_or(Error {
             code: "SESSION_OWNER_MISMATCH",
         })?;
+        // A remotely read message becomes the same OneBot event as a live push,
+        // including the group sender identity resolved from the member roster.
+        let message = self.resolve_message_sender(message, &owner).await;
         crate::messages::run(self.root.clone(), move |root| {
             let _store = store;
             crate::messages::history_message(root, &owner, &message)

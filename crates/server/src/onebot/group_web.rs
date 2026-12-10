@@ -581,7 +581,8 @@ async fn essence(
     }
     let root = app.manager.as_ref().unwrap().root_for(r);
     for row in &mut out {
-        let event = json!({"post_type":"message","message_type":"group","sub_type":"normal","self_id":r.uin.parse::<u64>().map_err(|_|bad())?,"user_id":row["sender_id"],"sender":{"user_id":row["sender_id"],"nickname":row["sender_nick"]},"group_id":group,"time":row["sender_time"],"message_seq":row["msg_seq"],"message_random":row["msg_random"],"message":row["content"],"raw_message":raw_output(row["content"].as_array().unwrap()),"font":0});
+        let sender = essence_sender(app, r, group as u32, row).await;
+        let event = json!({"post_type":"message","message_type":"group","sub_type":"normal","self_id":r.uin.parse::<u64>().map_err(|_|bad())?,"user_id":row["sender_id"],"sender":sender,"group_id":group,"time":row["sender_time"],"message_seq":row["msg_seq"],"message_random":row["msg_random"],"message":row["content"],"raw_message":raw_output(row["content"].as_array().unwrap()),"font":0,"anonymous":null});
         let key = format!(
             "digest:{group}:{}:{}:{}",
             row["msg_seq"], row["msg_random"], row["sender_time"]
@@ -603,4 +604,29 @@ async fn essence(
         result["data"] = json!({"messages":out,"next_cursor":next});
         Err(result)
     }
+}
+
+/// Essence rows name only the sender nickname. Complete the OneBot 11 group
+/// `sender` shape from the member roster when it is available, keeping the web
+/// row as the fallback instead of inventing a membership role.
+async fn essence_sender(app: &App, r: &Record, group: u32, row: &Value) -> Value {
+    let mut sender = json!({"user_id":row["sender_id"],"nickname":row["sender_nick"],"card":""});
+    let Some(user) = row["sender_id"].as_u64() else {
+        return sender;
+    };
+    let Ok(user) = u32::try_from(user) else {
+        return sender;
+    };
+    let Some(manager) = app.manager.as_ref() else {
+        return sender;
+    };
+    let Some(identity) = super::member_identity(manager, r, group, user).await else {
+        return sender;
+    };
+    if !identity.nickname.is_empty() {
+        sender["nickname"] = identity.nickname.into();
+    }
+    sender["card"] = identity.card.into();
+    sender["role"] = identity.role.into();
+    sender
 }
