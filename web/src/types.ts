@@ -5,6 +5,7 @@ export interface InstanceStatus {
   id: string; displayName: string; profile: string; device: DeviceIdentity;
   uin: number; nickname: string; state: string; connected: boolean; online: boolean;
   tokenReady: boolean; signHealthy: boolean; error: string | null; hasTickets: boolean;
+  pendingLogin?: boolean;
   transferSuspended?: boolean;
   packetDebug?: boolean;
   packetDebugStatus?: { enabled: boolean; recording: boolean; error: string | null; packets: number; bytes: number; failedPackets?: number; directory: string } | null;

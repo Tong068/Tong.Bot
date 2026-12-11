@@ -278,17 +278,21 @@ async fn mac_qr_timeout_has_safe_stage_logs_no_resend_or_session() {
 }
 #[tokio::test]
 async fn actual_mac_qr_a1_driver_binds_sdk_guid_and_saves_only_decrypted_tickets() {
-    mac_qr_a1_driver(false, false).await;
+    mac_qr_a1_driver(false, false, false).await;
 }
 #[tokio::test]
 async fn actual_mac_qr_a1_driver_accepts_real_d1_tag8_shape() {
-    mac_qr_a1_driver(true, false).await;
+    mac_qr_a1_driver(true, false, false).await;
 }
 #[tokio::test]
 async fn explicit_mac_qr_renewal_keeps_saved_owner_in_sdk_and_all_envelopes() {
-    mac_qr_a1_driver(true, true).await;
+    mac_qr_a1_driver(true, true, false).await;
 }
-async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool) {
+#[tokio::test]
+async fn confirmed_qq_conflict_closes_signer_before_a1_and_keeps_saved_instances() {
+    mac_qr_a1_driver(true, false, true).await;
+}
+async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool, blocked: bool) {
     let f = fixture::fixture().await;
     f.state.lock().unwrap().reports = 1;
     let endpoint = crate::remote::Endpoint::new_tong(&f.url, "fixture").unwrap();
@@ -299,6 +303,30 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool) {
     store
         .write("device.json", &serde_json::to_vec(&device).unwrap())
         .unwrap();
+    let manager = crate::manager::Manager::open(
+        &temp.path().join(".private/manager"),
+        crate::Events::new(),
+        false,
+    )
+    .unwrap();
+    let owner_id = manager
+        .add_pending_profile("owner".into(), "fixture", None, core::profile::Profile::Mac)
+        .await
+        .unwrap();
+    let scan_id = manager
+        .add_pending_profile("scan".into(), "fixture", None, core::profile::Profile::Mac)
+        .await
+        .unwrap();
+    let occupied = if blocked {
+        Some(
+            manager
+                .claim_login(owner_id, &fixture::UIN.to_string())
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     if renew {
         device.bind_sdk_guid(&store, fixture::GUID).unwrap();
         let key = hex::encode([9; 16]);
@@ -480,6 +508,9 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool) {
                         .count()
                         == 2
                 {
+                    if blocked {
+                        return commands;
+                    }
                     break;
                 }
                 if stage == 1 && command == "wtlogin.login" {
@@ -489,9 +520,9 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool) {
         }
         commands
     });
-    let (session, mut signer) = tokio::time::timeout(
+    let result = tokio::time::timeout(
         Duration::from_secs(8),
-        perform_on(
+        perform_inner(
             &store,
             &endpoint,
             "0",
@@ -501,11 +532,33 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool) {
             Arc::new(Mutex::new(crate::account::Status::default())),
             &address,
             || login::derive_keys(&[1; 24]),
+            if blocked {
+                Some((Arc::downgrade(&manager), scan_id))
+            } else {
+                None
+            },
         ),
     )
     .await
-    .unwrap()
     .unwrap();
+    if blocked {
+        assert_eq!(result.err().unwrap().code, "ACCOUNT_LOGIN_IN_PROGRESS");
+        assert!(store.read("session-state.json").unwrap().is_none());
+        assert!(f.state.lock().unwrap().closed);
+        let commands = peer.await.unwrap();
+        assert!(!commands.iter().any(|command| command == "wtlogin.login"));
+        assert_eq!(manager.records().await.len(), 2);
+        drop(occupied);
+        drop(
+            manager
+                .claim_login(scan_id, &fixture::UIN.to_string())
+                .await
+                .unwrap(),
+        );
+        manager.close().await.unwrap();
+        return;
+    }
+    let (session, mut signer, _) = result.unwrap();
     assert_eq!(session.profile, fixture::PROFILE);
     assert_eq!(session.device_id, fixture::GUID);
     assert_eq!(session.sso_app_id, 537403747);

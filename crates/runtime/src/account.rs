@@ -19,6 +19,7 @@ mod incoming_memory;
 mod incoming_tests;
 #[cfg(test)]
 mod linux_saved_tests;
+pub(crate) mod login_success;
 #[cfg(test)]
 #[path = "account/mac_tests.rs"]
 mod mac_tests;
@@ -247,6 +248,7 @@ pub struct Account {
     roster_cache: std::sync::atomic::AtomicBool,
     endpoint: Option<crate::remote::Endpoint>,
     expected_uin: std::sync::RwLock<Option<String>>,
+    manager: Option<(std::sync::Weak<crate::manager::Manager>, uuid::Uuid)>,
     qr: Arc<Mutex<Option<crate::login::QrImage>>>,
     sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::business::Job>>>,
     roster_queries: Mutex<Option<tokio::sync::mpsc::Sender<crate::roster::Query>>>,
@@ -308,6 +310,7 @@ impl Account {
             roster_cache: std::sync::atomic::AtomicBool::new(true),
             endpoint: None,
             expected_uin: std::sync::RwLock::new(None),
+            manager: None,
             qr: Arc::new(Mutex::new(None)),
             sender: Mutex::new(None),
             roster_queries: Mutex::new(None),
@@ -345,6 +348,30 @@ impl Account {
     pub fn for_profile(mut account: Arc<Self>, profile: core::profile::Profile) -> Arc<Self> {
         Arc::get_mut(&mut account).expect("new account").profile = profile;
         account
+    }
+    pub(crate) fn with_manager(
+        mut account: Arc<Self>,
+        manager: std::sync::Weak<crate::manager::Manager>,
+        id: uuid::Uuid,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut account).expect("new account").manager = Some((manager, id));
+        account
+    }
+    async fn claim_identity(
+        &self,
+        session: &Session,
+    ) -> Result<Option<crate::manager::identity::Lease>> {
+        match &self.manager {
+            Some((manager, id)) => manager
+                .upgrade()
+                .ok_or(Error {
+                    code: "SERVICE_STOPPING",
+                })?
+                .claim_login(*id, &session.uin)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
     }
     #[cfg(test)]
     pub(crate) fn with_test_peer(
@@ -734,6 +761,12 @@ impl Account {
             this.packet_debug.clone(),
             async move {
                 let result = async {
+                    let mut identity = match session.as_ref() {
+                        Some(s) => {
+                            crate::remote::cancellable(&cancel, this.claim_identity(s)).await?
+                        }
+                        None => None,
+                    };
                     let (session, signer, connection) = match session.filter(|_| !renew) {
                         Some(s) if !confirm_device => {
                             return this.run_saved(s, &store, &cancel).await;
@@ -777,19 +810,25 @@ impl Account {
                                 .unwrap_or_else(|| "0".into());
                             // Large QR/crypto futures should be freed once
                             // login finishes instead of sizing every live task.
-                            let (session, signer) = Box::pin(crate::login::perform(
-                                &store,
-                                this.endpoint.as_ref().unwrap(),
-                                &expected_uin,
-                                &cancel,
-                                this.qr.clone(),
-                                this.events.clone(),
-                                this.status.clone(),
-                            ))
-                            .await?;
+                            let (session, signer, permit) =
+                                Box::pin(crate::login::perform_with_identity(
+                                    &store,
+                                    this.endpoint.as_ref().unwrap(),
+                                    &expected_uin,
+                                    &cancel,
+                                    this.qr.clone(),
+                                    this.events.clone(),
+                                    this.status.clone(),
+                                    this.manager.clone().filter(|_| identity.is_none()),
+                                ))
+                                .await?;
+                            if identity.is_none() {
+                                identity = permit;
+                            }
                             (session, signer, None)
                         }
                     };
+                    let _identity = identity;
                     *this.expected_uin.write().unwrap() = Some(session.uin.clone());
                     this.events.set_log_uin(&session.uin);
                     tracing::Span::current().record("uin", &session.uin);
@@ -803,6 +842,10 @@ impl Account {
                     s.online = false;
                     s.token_ready = false;
                     s.registered = false;
+                }
+                *this.qr.lock().await = None;
+                if let Err(error) = crate::store::remove_private(&store.root, "qrcode.png") {
+                    tracing::warn!(operation = "qr-cleanup", code = error.code);
                 }
                 this.state(
                     "stopped",
@@ -1161,6 +1204,9 @@ impl Account {
                     {let mut guard=signer.lock().await;let owner=guard.as_mut().ok_or(Error{code:"CONTEXT_CLOSED"}).map_err(convert)?;
                     crate::remote::cancellable(cancel,owner.verify_recovery(&conn,proof)).await.map_err(convert)?;}
                     channel().verify_signing_ready().await?;
+                }
+                if self.status.lock().await.heartbeat_count == 0 {
+                    login_success::record(store, s).map_err(convert)?;
                 }
                 {let mut st=self.status.lock().await;st.heartbeat_count+=1;st.heartbeat_interval_seconds=interval;st.verified_at=Some(now);st.online=true;}
                 if self.status.lock().await.heartbeat_count == 1 {

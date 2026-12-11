@@ -92,6 +92,8 @@ impl From<Error> for ApiError {
                 | "SIGNING_SERVER_TIMEOUT" => 503,
                 "SESSION_STORE_BUSY"
                 | "ACCOUNT_ALREADY_RUNNING"
+                | "ACCOUNT_ALREADY_ONLINE"
+                | "ACCOUNT_LOGIN_IN_PROGRESS"
                 | "LOGIN_QR_REQUIRED"
                 | "ACCOUNT_ALREADY_EXISTS"
                 | "ACCOUNT_DEVICE_ALREADY_EXISTS"

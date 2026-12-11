@@ -5,6 +5,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Mutex as SyncMutex, time::S
 pub(super) struct View {
     pub device: Value,
     pub session_uin: Option<String>,
+    pub session_verified: bool,
     pub code: Option<&'static str>,
 }
 #[derive(Clone, PartialEq)]
@@ -17,6 +18,7 @@ struct Stamp {
 struct Key {
     device: Option<Stamp>,
     session: Option<Stamp>,
+    success: Option<Stamp>,
     profile: crate::core::profile::Profile,
     uin: String,
     pending: bool,
@@ -49,6 +51,7 @@ fn read(root: &Path, record: &Record) -> Result<View> {
         "DEVICE_PROFILE_MISMATCH",
     )?;
     let mut session_uin = None;
+    let mut session_verified = false;
     if let Some(bytes) = crate::store::read_private(root, "session-state.json")? {
         let session = crate::account::Session::parse(&bytes)?;
         check(
@@ -59,12 +62,14 @@ fn read(root: &Path, record: &Record) -> Result<View> {
             "SESSION_BINDING_MISMATCH",
         )?;
         check(session.signing_mode.is_some(), "SIGNING_POLICY_MISSING")?;
+        session_verified = crate::account::login_success::verified(root, &session)?;
         session_uin = Some(session.uin);
     }
     let fingerprint = hex::encode(Sha256::digest(device.device_id.as_bytes()));
     Ok(View {
         device: json!({"name":device.device_name,"guidHex":device.device_id,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version}),
         session_uin,
+        session_verified,
         code: None,
     })
 }
@@ -80,6 +85,7 @@ impl Cache {
                     Ok(Key {
                         device: stamp(&root, "device.json")?,
                         session: stamp(&root, "session-state.json")?,
+                        success: stamp(&root, "login-success.json")?,
                         profile: record.profile,
                         uin: record.uin.clone(),
                         pending: record.pending_login,
@@ -107,6 +113,7 @@ impl Cache {
                     View {
                         device: Value::Null,
                         session_uin: None,
+                        session_verified: false,
                         code: Some(e.code),
                     }
                 });

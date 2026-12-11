@@ -606,6 +606,7 @@ fn instance_rows(value: &Value) -> Vec<Value> {
         });
         json!({
             "id":row["id"],"displayName":row["label"],"profile":row["profile"],
+            "pendingLogin":row["pendingLogin"] == true,
             "device":{"name":device["name"].as_str().unwrap_or("Unknown"),"model":device["name"].as_str().unwrap_or("Unknown"),"guidHex":device["guidHex"].as_str().unwrap_or(""),"androidId":"","qimei":"","signDeviceId":device["fingerprint"],"bound":row["hasSession"]},
         "uin":row["uin"].as_str().and_then(|value|value.parse::<i64>().ok()).unwrap_or(0),"nickname":row["nickname"].as_str().unwrap_or(""),
             "state":status["state"].as_str().unwrap_or("stopped"),"connected":status["running"] == true,
@@ -743,7 +744,11 @@ async fn start_instance(
         .as_array()
         .and_then(|rows| rows.iter().find(|r| r["id"] == id.to_string()).cloned())
         .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))?;
-    manager.start(Some(id), row["hasSession"] != true).await?;
+    if row["pendingLogin"] == true && row["hasSession"] == true {
+        manager.renew_qr(id).await?;
+    } else {
+        manager.start(Some(id), row["hasSession"] != true).await?;
+    }
     Ok(Json(
         instance_rows(&manager.snapshot().await)
             .into_iter()

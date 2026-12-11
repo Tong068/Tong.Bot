@@ -190,6 +190,7 @@ async fn attach(
         )
     };
     let account = Account::with_test_peer(account, peer.address);
+    let account = Account::with_manager(account, manager.self_ref.clone(), id);
     manager.accounts.lock().await.insert(id, account.clone());
     account
 }
@@ -320,6 +321,7 @@ async fn startup_waits_for_signer_then_recovers_without_qr() {
     let root = temp.path().join(".private/accounts");
     let manager = Manager::open(&root, Events::new(), false).unwrap();
     let id = seed(&manager, "12345678", true).await;
+    super::login_tests::verify(&manager, id);
     {
         // Simulate QR success followed by shutdown before the UI's next poll.
         let mut registry = manager.registry.lock().await;
@@ -841,5 +843,39 @@ async fn packet_debug_change_finishes_when_its_caller_is_cancelled() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(root.join("accounts.json")).unwrap()).unwrap();
     assert_eq!(saved["accounts"][0]["packetDebug"], true);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qq_online_blocks_a_new_instance_but_offline_history_does_not() {
+    let signer = fixture::fixture().await;
+    let endpoint = Endpoint::new_tong(&signer.url, "fixture").unwrap();
+    let peer = Peer::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = Manager::open(&temp.path().join(".private"), Events::new(), false).unwrap();
+    manager.set_endpoint(endpoint.clone()).await.unwrap();
+    let first = seed(&manager, "12345678", true).await;
+    let second =
+        super::login_tests::pending(&manager, "12345678", crate::core::profile::Profile::Linux)
+            .await;
+    super::login_tests::verify(&manager, second);
+    manager.snapshot().await;
+    let account = attach(&manager, first, &endpoint, &peer).await;
+    manager.start(Some(first), false).await.unwrap();
+    wait_status(&account, |s| s.online).await;
+    assert_eq!(
+        manager
+            .claim_login(second, "12345678")
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "ACCOUNT_ALREADY_ONLINE"
+    );
+    assert_eq!(manager.record("12345678").await.unwrap().id, first);
+    manager.stop(Some(first)).await.unwrap();
+    drop(manager.claim_login(second, "12345678").await.unwrap());
+    assert_eq!(manager.records().await.len(), 2);
+    assert!(!manager.record_by_id(first).await.unwrap().pending_login);
     manager.close().await.unwrap();
 }

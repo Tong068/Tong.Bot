@@ -4,6 +4,10 @@ import { api, ApiError, errorText, request, setCsrf } from '../src/api';
 afterEach(() => { setCsrf(); });
 function fakeResponse(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
 describe('admin requests', () => {
+  it("distinguishes online QQ conflicts from concurrent login without rejecting offline history", () => {
+    expect(errorText(new ApiError(409, "ACCOUNT_ALREADY_ONLINE", "ACCOUNT_ALREADY_ONLINE"))).toContain("已在其他实例在线");
+    expect(errorText(new ApiError(409, "ACCOUNT_LOGIN_IN_PROGRESS", "ACCOUNT_LOGIN_IN_PROGRESS"))).toContain("正在另一实例登录");
+  });
   it('updates packet debug only for its account with an authenticated PATCH', async () => {
     const fetcher = vi.fn().mockResolvedValue(fakeResponse({ packetDebug: true }));
     vi.stubGlobal('fetch', fetcher); setCsrf('csrf');

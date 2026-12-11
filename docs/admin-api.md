@@ -44,6 +44,10 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 
 恢复登录返回 `SSO_AUTHENTICATION_MISMATCH`、`LOGIN_QR_REQUIRED` 或 `TONG_SIGN_FRESH_QR_REQUIRED` 时，账号页提供“重新扫码登录”，调用 `/instances/{id}/renew-qr`，不再重复恢复旧登录态。该接口沿用管理会话、同源和 CSRF 校验，不接受正在运行或已迁移挂起的实例。扫码必须使用原绑定账号；取消、过期或登录失败不会删除旧票据，也不会重置设备或 OneBot 连接。认证错误仍保留原错误码，不放宽 SSO 响应校验。
 
+新建实例的 `pendingLogin` 在首次注册和 D2 心跳验证成功前保持 `true`，收到登录票据不代表绑定成功。成功证据单独保存在实例私有目录的 `login-success.json`，不改变票据格式。未完成首次登录但已有票据时，`/start` 和网页重试会重新扫码，而非反复恢复失败票据；失败或停止清理当前二维码并释放本次 QQ 登录占用，设备、消息和 OneBot 配置继续保留。
+
+扫码前不知道 QQ，因此不以历史实例限制登录。扫码识别账号后，仅拒绝该 QQ 已在线（`ACCOUNT_ALREADY_ONLINE`）或另一任务正在登录（`ACCOUNT_LOGIN_IN_PROGRESS`）的情况；同 QQ 的离线、失败和历史实例不会阻止新扫码登录，也不会自动被删除、接管或重置。注册表允许同 QQ 的多个历史记录，按 QQ 调用时优先定位唯一在线实例；若均离线且有多个候选，则仍需明确选择实例。迁移导入的防重复规则保持不变。
+
 实例 DTO 的 `packetDebug` 是已保存的账号开关，`packetDebugStatus` 包含 `enabled`、`recording`、`error`、`directory`、`packets`、`bytes`、`pendingPackets`、`failedPackets`（计数为本进程当前 Recorder 生命周期内的值；尚未载入账号时为 0）。开启后记录该账号所有 QQ SSO 主连接原始帧，包括登录、重连、心跳、请求、应答与推送；能解码的响应同时记录完整 body 和 SSO 头字段。Sign / 媒体 HTTP、OneBot 流量不在此范围。数据写入该实例私有目录下 `packet-debug/` 的 JSONL 分卷，不在 DTO、SSE 或普通日志中返回 payload。
 
 JSONL 每条含 `schemaVersion:1`、`timeMicros`（Unix 微秒）、`accountId`、`connectionId`、`generation`、`peer`、`direction`（`send` / `receive`）、`size`、`expectedSize`、`complete`、`error`、`command`、`sequence`、完整 `frameHex`，以及可解码响应的 `decoded`（含完整 `bodyHex`、`reserveHex`、`sessionIdHex`、`errorMessageHex`、`errorTrailerHex`）。`send` 仅证明字节被本机 TCP 写入接口接受；`complete:false` 保留部分收发的真实字节，不把中断发送标记为成功。每卷约 64 MiB、单条不拆分，不自动删除旧卷。磁盘或有界写入队列异常会设置 `error`、停止记录并累计 `failedPackets`，不关闭 QQ 连接；排除故障后 PATCH `{"packetDebug":true}` 可重试。开关在服务重启后保留；导入迁移账号默认关闭。
