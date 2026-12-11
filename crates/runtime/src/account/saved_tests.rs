@@ -306,7 +306,7 @@ async fn saved_case(case: Case) {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let state = account.status().await;
-            if case.online() && state.online || !state.running {
+            if case.online() && state.online || !case.online() && state.state == "stopped" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
