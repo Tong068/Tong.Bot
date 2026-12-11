@@ -20,6 +20,15 @@ fn require(ok: bool) -> Result<(), Value> {
         }))
     }
 }
+fn leave_body(group: u32, p: &Value) -> Result<Vec<u8>, Value> {
+    if boolean(p, "is_dismiss", false)? {
+        // The NT leave service is not an authenticated dissolve operation.
+        // Never silently ignore a destructive standard parameter.
+        return Err(failed(100, "GROUP_DISMISS_UNSUPPORTED"));
+    }
+    Ok(uint(1, u64::from(group)))
+}
+
 async fn detail(app: &App, r: &Record, g: u32) -> Result<Vec<codec::Field>, Value> {
     let a = app
         .manager
@@ -74,7 +83,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
     }
     let g = id(p, "group_id")? as u32;
     let (service, method, body, uin_form) = match name {
-        "set_group_leave" => (0x1097, 1, uint(1, u64::from(g)), false),
+        "set_group_leave" => (0x1097, 1, leave_body(g, p)?, false),
         "set_group_kick" | "set_group_kick_members" => {
             let users = if name == "set_group_kick" {
                 vec![id(p, "user_id")? as u32]

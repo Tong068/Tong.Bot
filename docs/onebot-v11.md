@@ -11,6 +11,8 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 
 `docs/onebot-actions.json` 和 `docs/onebot-local-extensions.json` 在编译时合并到服务中，构建与 Docker 镜像都需要这两个文件。未知动作、无效参数和缺少运行条件返回明确失败。支持声明按有效合同判断，不表示每种账号权限和网络条件都能成功。
 
+目录包含 38 个官方公开标准动作和第三方扩展；名称已注册不等于标准全部符合，不能将本地合同的“已实现”计数当作认证结果。
+
 ## 连接与鉴权
 
 在管理台为账号配置 HTTP API、正向 WebSocket、反向 WebSocket 或 HTTP 事件上报。每条连接拥有独立凭据、监听/目标地址和启用状态，保存后应用，重启后恢复。管理端口提供 `/admin/api`，外部 OneBot 使用所配置连接的地址与端口。
@@ -18,6 +20,10 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 管理会话使用 Cookie、Origin 和 CSRF 校验；OneBot 连接使用自己的 Access Token，HTTP 事件上报可配置 HMAC Secret。管理 Cookie 不替代 OneBot token，签名服务凭据也不作为 OneBot token。
 
 动作调用使用 `{action,params,echo}`；结果及 `echo` 由共享分发器返回。对已经开始的业务请求，失败或超时可能意味着结果未知；调用方应按返回字段判断，不能自动重发消息、审批或其他写操作。完整配置步骤见 [网页配置](onebot-web-config.md)。
+
+正向 WS 支持标准 `/api`、`/api/`（仅动作）、`/event`、`/event/`（仅事件）与 `/`（通用）；`/ws`、`/universal` 为通用兼容入口。HTTP 与 WS 的凭据由对应监听器固定选择，不依据客户端路径或伪造请求头切换。
+
+各 HTTP POST / WS 连接独立投递，不承诺“等待 HTTP POST 快速操作完成后才发 WS”的跨连接顺序；这是与官方文档描述的已知差异，慢接收端不会阻塞其他连接。
 
 ## 音乐卡片
 
@@ -36,13 +42,32 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 | `message`（群） | `time`、`self_id`、`post_type`、`message_type`、`sub_type`、`message_id`、`user_id`、`group_id`、`anonymous`、`message`、`raw_message`、`font`、`sender{user_id,nickname,card,role}` | `sender.role` 为 `owner` / `admin` / `member`；`card` 是群名片，`nickname` 是 QQ 昵称。扩展字段：`message_seq`、`message_random`、`client_sequence`、`nt_sequence`、`qq_message_id`、`completeText`、`unsupportedFields` |
 | `message`（私聊） | 同上，`sub_type` 为 `friend` 或 `group`，另有 `target_id` | `sender` 只有 `user_id` 与 `nickname` |
 | `message_sent` | `sender` 与消息事件同形 | 扩展事件；普通发送与文件发送都带 `sender` |
-| `notice` | `group_increase`(approve/invite)、`group_decrease`(leave/kick/kick_me)、`group_admin`(set/unset)、`group_recall`、`friend_recall`、`notify`/`poke`、`group_msg_emoji_like` | 群成员变动带 `operator_id`；撤回带 `message_id`，本地未索引时为 0 并标 `message_id_available=false` |
-| `request` | `friend`、`group`(add/invite) | `flag` 可直接用于 `set_friend_add_request` / `set_group_add_request` |
-| `meta_event` | `lifecycle`(connect)、`heartbeat` | `heartbeat.status` 为 `{online,good,time}` |
+| `notice` | `group_increase`(approve/invite)、`group_decrease`(leave/kick/kick_me)、`group_admin`(set/unset)、`group_recall`、`friend_recall`、群 `notify/poke` | 操作者未知时 `operator_id=0` 并标 `operator_id_available=false`；撤回未索引时 `message_id=0` 并标 `message_id_available=false` |
+| 扩展通知 | 私聊 `notify/poke`（`peer_id`）、`group_msg_emoji_like` | 不属于官方 V11 标准通知 |
+| `request` | `friend`、`group`(add/invite) | `flag` 可用于申请处理；好友附言保留推送值，群申请 `comment` 暂为空 |
+| `meta_event` | HTTP POST：`lifecycle/enable`、`disable`；正/反向 WS：`lifecycle/connect`；两者都有 `heartbeat` | `status` 与 `get_status` 同源，`interval` 为毫秒 |
 
 `sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认只读缓存，名单未命中时消息照常入库投递——`card` 保留推送中的群名片，`nickname` 回退为该群名片，`role` 缺省而不猜测，消息投递不会为补全字段等待 QQ。可在账号配置中关闭“群消息 sender 优先使用缓存”；关闭后名单未命中会实时读取一次，最多等待 2 秒。名单命中后缓存 60 秒。
 
-当前不产生的事件：`group_upload`（群文件上传）、`friend_add`、`notify/honor`、`notify/lucky_king`。这些通知需要 QQ 侧额外解码，未实现前不伪造事件。`anonymous` 群消息未解码，字段固定为 `null`；生命周期只发送 `connect`，不发送 `enable` / `disable`。
+当前不产生的标准事件：`group_upload`（群文件上传）、`group_ban`（群禁言）、`friend_add`、`notify/honor`、`notify/lucky_king`。这些通知尚缺 QQ 推送解码，未实现前不伪造。目标 UID 无法解析为数字 QQ 时不产生对应通知/请求；操作者未知不再丢弃已识别目标的事件。匿名群消息未解码，`anonymous` 为 `null`。
+
+### QQ 掉线如何感知
+
+官方 OneBot V11 **没有单独的 QQ 掉线 notice**。应用应观察 `meta_event_type="heartbeat"` 中的 `status.online`，或调用 `get_status`。`enable/disable` 表示 OneBot 连接启停，不代表 QQ 上下线；WS 的 `connect` 仅表示 WebSocket 建连成功。
+
+连接第一次启动仍等待实例确认登录，避免扫码前用未知身份拨号。启动后 QQ 掉线、停止或重连不关闭已启用连接；心跳持续报告 `online=false`，状态变化额外触发心跳（事件唤醒，1 秒轮询兜底）。接收端缓慢或网络不可达时不能保证立即送达；WS 自身断开时应用也应判定失联。配置停用/删除/轮换、账号删除/迁移/身份更换及服务关闭才撤销连接。进程重启后仍等待确认登录，不假定历史账号在线、不重放历史事件。元事件遵循 `event_types` 过滤。
+
+### HTTP POST 快速操作
+
+成功的 2xx 响应可返回 JSON 对象，`Content-Type` 不强制。消息支持 `reply/auto_escape/at_sender/delete/kick/ban/ban_duration`；请求支持显式 `approve` 及对应 `remark/reason`。204、空响应、空对象不操作；非 2xx、非法 JSON 或非对象不执行。响应体最多 12 MiB；操作复用 `.handle_quick_operation` 身份校验和部分失败语义，失败不重放事件。HTTP `disable` 停用时尝试一次，最多额外等待 2 秒，强杀进程无法保证投递。
+
+### 标准 API 补充与限制
+
+- 群荣誉接受 `all/talkative/performer/legend/strong_newbie/emotion`，仍取决于真实 Web 会话及权限。
+- 成员输出补齐 `sex/age/area/unfriendly/card_changeable/title_expire_time`。未知字段使用兼容默认值并以扩展 `unknown_fields` 标记，不持久化为真实资料；单成员补充信息优先。
+- `set_restart.delay` 为毫秒（0–60000），立即返回 `status=async, retcode=1`，保留 `echo`。
+- `set_group_leave.is_dismiss=true` 明确返回 `GROUP_DISMISS_UNSUPPORTED`；`false` 走普通退群，不忽略解散参数、不冒充成功。
+- `get_image.file` / 未转换的 `get_record.file` 仍为资源 URL，而非标准本地路径；语音转换以 `converted_file` 上传句柄扩展返回。这三项动作标记为部分支持。媒体工具、旧匿名功能及部分发送段仍有限制，见矩阵。
 
 ## 本地验证
 

@@ -18,6 +18,26 @@ fn session(d: &Device) -> serde_json::Value {
     ));
     json!({"schema":1,"format":"Tong/session/v1","profile":p,"phase":"tickets-issued","deviceId":d.device_id,"deviceName":d.device_name,"ssoAppId":p.sub_app_id(),"uin":"12345678","authenticated":false,"registered":false,"d2":"01","d2Key":key,"tgt":"02","ticketTlvs":{"262":"03","323":"01","773":key,"266":"02","1347":uid},"outerTlvs":{},"signingMode":2})
 }
+fn verified_session(store: &Store, device: &Device) {
+    // Model a completed historical login, not merely issued/restorable tickets.
+    store
+        .write(
+            "session-state.json",
+            &serde_json::to_vec(&session(device)).unwrap(),
+        )
+        .unwrap();
+    store
+        .write(
+            "login-success.json",
+            &serde_json::to_vec(&json!({
+                "version":1,"uin":"12345678","profile":device.profile,
+                "deviceId":device.device_id,"deviceName":device.device_name
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn profiles_persist_restart_and_mac_transfer_preserves_owned_device_without_starting() {
     let temp = tempfile::tempdir().unwrap();
@@ -40,12 +60,7 @@ async fn profiles_persist_restart_and_mac_transfer_preserves_owned_device_withou
     device
         .bind_sdk_guid(&store, "0123456789abcdef0123456789abcdef")
         .unwrap();
-    store
-        .write(
-            "session-state.json",
-            &serde_json::to_vec(&session(&device)).unwrap(),
-        )
-        .unwrap();
+    verified_session(&store, &device);
     drop(store);
     let snapshot = manager.snapshot().await;
     assert_eq!(snapshot["accounts"][0]["profile"], Profile::Linux.id());
@@ -144,7 +159,7 @@ async fn same_uin_across_profiles_binds_preserves_tickets_and_reopens() {
         .bind_sdk_guid(&store, "0123456789abcdef0123456789abcdef")
         .unwrap();
     let tickets = serde_json::to_vec(&session(&device)).unwrap();
-    store.write("session-state.json", &tickets).unwrap();
+    verified_session(&store, &device);
     drop(store);
     let snapshot = manager.snapshot().await;
     let row = snapshot["accounts"]
@@ -231,7 +246,7 @@ async fn same_uin_across_profiles_binds_preserves_tickets_and_reopens() {
 }
 
 #[tokio::test]
-async fn two_pending_instances_of_same_profile_cannot_bind_the_same_uin_in_one_snapshot() {
+async fn verified_offline_instances_of_same_profile_can_keep_the_same_uin() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private/accounts");
     let manager = Manager::open(&root, Events::new(), false).unwrap();
@@ -243,21 +258,21 @@ async fn two_pending_instances_of_same_profile_cannot_bind_the_same_uin_in_one_s
         let store =
             Store::acquire(&manager.root_for(&manager.record_by_id(id).await.unwrap())).unwrap();
         let device = Device::load(&store).unwrap();
-        store
-            .write(
-                "session-state.json",
-                &serde_json::to_vec(&session(&device)).unwrap(),
-            )
-            .unwrap();
+        verified_session(&store, &device);
     }
     let snapshot = manager.snapshot().await;
     assert_eq!(snapshot["accounts"][0]["pendingLogin"], false);
-    assert_eq!(snapshot["accounts"][1]["pendingLogin"], true);
+    assert_eq!(snapshot["accounts"][1]["pendingLogin"], false);
+    for row in snapshot["accounts"].as_array().unwrap() {
+        assert_eq!(row["uin"], "12345678");
+        assert!(row["storageCode"].is_null());
+        assert_eq!(row["hasSession"], true);
+        assert_eq!(row["status"]["online"], false);
+    }
     assert_eq!(
-        snapshot["accounts"][1]["storageCode"],
-        "ACCOUNT_ALREADY_EXISTS"
+        manager.record("12345678").await.err().unwrap().code,
+        "ACCOUNT_SELECTION_REQUIRED"
     );
-    assert_eq!(snapshot["accounts"][1]["hasSession"], true);
     drop(manager);
     assert!(Manager::open(&root, Events::new(), false).is_ok());
 }
@@ -329,4 +344,30 @@ async fn legacy_registry_only_defaults_to_linux_when_saved_device_agrees() {
         m.snapshot().await["accounts"][0]["storageCode"],
         "DEVICE_PROFILE_MISMATCH"
     );
+}
+
+#[tokio::test]
+async fn issued_tickets_do_not_prove_first_login_or_bind_pending_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager =
+        Manager::open(&temp.path().join(".private/accounts"), Events::new(), false).unwrap();
+    let id = manager
+        .add_pending("tickets only".into(), "fixture", None)
+        .await
+        .unwrap();
+    let record = manager.record_by_id(id).await.unwrap();
+    let store = Store::acquire(&manager.root_for(&record)).unwrap();
+    let device = Device::load(&store).unwrap();
+    store
+        .write(
+            "session-state.json",
+            &serde_json::to_vec(&session(&device)).unwrap(),
+        )
+        .unwrap();
+    drop(store);
+    let snapshot = manager.snapshot().await;
+    assert_eq!(snapshot["accounts"][0]["pendingLogin"], true);
+    assert_eq!(snapshot["accounts"][0]["hasSession"], true);
+    assert!(snapshot["accounts"][0]["uin"].is_null());
+    assert_eq!(manager.record_by_id(id).await.unwrap().uin, record.uin);
 }

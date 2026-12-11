@@ -18,6 +18,10 @@ const WS_READ_BUFFER: usize = 4 * 1024;
 const WS_WRITE_BUFFER: usize = 4 * 1024;
 pub(super) const GLOBAL_INSTANCE_ID: &str = "*";
 const GLOBAL_CONNECTION_PREFIX: &str = "global:";
+mod meta;
+use meta::{StatusFeed, heartbeat, lifecycle};
+mod http_post;
+use http_post::report;
 
 fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
@@ -200,6 +204,7 @@ struct Running {
     http_addr: Option<SocketAddr>,
     ws_addr: Option<SocketAddr>,
     stats: Arc<Stats>,
+    uin: String,
 }
 impl Running {
     async fn stop(self) {
@@ -217,19 +222,26 @@ impl Running {
 }
 struct Adapter {
     settings: Settings,
-    generation: Option<u64>,
     running: Option<Running>,
 }
 impl Adapter {
     async fn reconcile(&mut self, app: &Arc<App>, record: &Record, generation: Option<u64>) {
-        if self.generation == generation {
-            return;
-        }
-        if let Some(running) = self.running.take() {
+        // A QQ disconnect is not a OneBot disable. Keep an enabled transport
+        // alive so applications can observe offline status through heartbeats.
+        // An unbound/reassigned or transferred instance must not retain sockets
+        // identifying it as the previous QQ account.
+        if self.running.as_ref().is_some_and(|running| {
+            running.uin != record.uin
+                || record.pending_login
+                || record.transfer_suspended
+                || (generation.is_some()
+                    && running.tasks.is_empty()
+                    && running.stats.last_error.lock().unwrap().is_some())
+        }) && let Some(running) = self.running.take()
+        {
             running.stop().await;
         }
-        self.generation = generation;
-        if generation.is_some() && !app.stop.is_cancelled() {
+        if self.running.is_none() && generation.is_some() && !app.stop.is_cancelled() {
             self.running = Some(restore_one(app, record, self.settings.clone()).await);
         }
     }
@@ -298,8 +310,8 @@ impl Adapters {
                         };
                         record = bound;
                     }
-                    // Events only wake the watcher. Current verified account
-                    // state and connection generation remain authoritative.
+                    // Events only wake the watcher. Verified account identity
+                    // authorizes initial activation, not transport shutdown.
                     let generation = online_generation(&app, &record).await;
                     for adapter in entries.get_mut(&id).unwrap().values_mut() {
                         adapter.reconcile(&app, &record, generation).await;
@@ -539,8 +551,7 @@ pub(super) async fn connection_status(app: &Arc<App>, record: &Record, row: &Val
     let entry = entries
         .get(&record.id)
         .and_then(|connections| connections.get(&id))
-        .and_then(|entry| entry.running.as_ref())
-        .filter(|_| online);
+        .and_then(|entry| entry.running.as_ref());
     connection_state(record, row, online, entry)
 }
 fn connection_state(record: &Record, row: &Value, online: bool, entry: Option<&Running>) -> Value {
@@ -549,7 +560,7 @@ fn connection_state(record: &Record, row: &Value, online: bool, entry: Option<&R
     let error = entry.and_then(|entry| *entry.stats.last_error.lock().unwrap());
     let (state, connected, transport) = if !enabled {
         ("disabled", false, kind)
-    } else if !online {
+    } else if !online && entry.is_none() {
         ("waiting_login", false, kind)
     } else if let Some(error) = error {
         ("error", false, error)
@@ -628,7 +639,7 @@ fn global_connection_state(row: &Value, accounts: Vec<Value>) -> Value {
         .count();
     let connected = accounts
         .iter()
-        .filter(|account| account["connected"] == true)
+        .filter(|account| account["online"] == true && account["connected"] == true)
         .count();
     let errors = accounts
         .iter()
@@ -742,7 +753,6 @@ async fn reconcile_connections(
             id.clone(),
             Adapter {
                 settings: settings.clone(),
-                generation,
                 running,
             },
         );
@@ -761,6 +771,7 @@ async fn restore_one(app: &Arc<App>, record: &Record, s: Settings) -> Running {
                 http_addr: None,
                 ws_addr: None,
                 stats,
+                uin: record.uin.clone(),
             }
         }
     }
@@ -854,6 +865,7 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
     let ws_addr = ws_listener
         .as_ref()
         .and_then(|listener| listener.local_addr().ok());
+    let uin = record.uin.clone();
     let stop = app.stop.child_token();
     let stats = Arc::new(Stats::default());
     let ep = Endpoint {
@@ -873,7 +885,7 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
             .layer(axum::extract::DefaultBodyLimit::max(
                 onebot::ACTION_BODY_BYTES,
             ))
-            .layer(middleware::from_fn_with_state(ep.clone(), auth))
+            .layer(middleware::from_fn_with_state((ep.clone(), false), auth))
             .with_state(ep.clone());
         let cancel = stop.clone();
         tasks.push(tokio::spawn(async move {
@@ -887,7 +899,12 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
         let router = Router::new()
             .route("/", get(upgrade))
             .route("/ws", get(upgrade))
-            .layer(middleware::from_fn_with_state(ep.clone(), auth))
+            .route("/api", get(upgrade))
+            .route("/api/", get(upgrade))
+            .route("/event", get(upgrade))
+            .route("/event/", get(upgrade))
+            .route("/universal", get(upgrade))
+            .layer(middleware::from_fn_with_state((ep.clone(), true), auth))
             .with_state(ep.clone());
         let cancel = stop.clone();
         tasks.push(tokio::spawn(async move {
@@ -908,10 +925,15 @@ async fn start(app: Arc<App>, record: Record, s: Settings) -> ApiResult<Running>
         http_addr,
         ws_addr,
         stats,
+        uin,
     })
 }
-async fn auth(State(ep): State<Endpoint>, req: Request, next: Next) -> Response {
-    let websocket = req.uri().path() == "/ws" || req.headers().contains_key("sec-websocket-key");
+async fn auth(
+    State((ep, websocket)): State<(Endpoint, bool)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Credential selection belongs to the listener, never to untrusted headers/path.
     let configured = if websocket {
         if ep.settings.ws_token.is_empty() {
             &ep.settings.token
@@ -988,7 +1010,31 @@ async fn http(ep: Endpoint, r: Value) -> Response {
     }
     Json(onebot::last(ep.app, ep.record, r).await).into_response()
 }
-async fn upgrade(State(ep): State<Endpoint>, ws: WebSocketUpgrade) -> Response {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsRole {
+    Universal,
+    Api,
+    Event,
+}
+impl WsRole {
+    fn events(self) -> bool {
+        self != Self::Api
+    }
+    fn api(self) -> bool {
+        self != Self::Event
+    }
+}
+
+async fn upgrade(
+    State(ep): State<Endpoint>,
+    uri: axum::http::Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let role = match uri.path().trim_end_matches('/') {
+        "/api" => WsRole::Api,
+        "/event" => WsRole::Event,
+        _ => WsRole::Universal,
+    };
     if !ep.settings.ws {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1000,7 +1046,7 @@ async fn upgrade(State(ep): State<Endpoint>, ws: WebSocketUpgrade) -> Response {
         .max_message_size(onebot::ACTION_BODY_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            session(ep, socket).await
+            session(ep, socket, role).await
         })
 }
 trait Frame {
@@ -1029,7 +1075,7 @@ macro_rules! frame {
 }
 frame!(AxMessage);
 frame!(WsMessage);
-async fn session<S, M, E>(ep: Endpoint, socket: S)
+async fn session<S, M, E>(ep: Endpoint, socket: S, role: WsRole)
 where
     S: Stream<Item = Result<M, E>> + Sink<M, Error = E> + Unpin,
     M: Frame,
@@ -1040,22 +1086,14 @@ where
         .events
         .scoped(&ep.record.id.to_string())
         .onebot_events(&ep.record.uin);
-    let self_id = ep.record.uin.parse::<u64>().unwrap();
     ep.stats.clients.fetch_add(1, Ordering::Relaxed);
     adapter_log(&ep, "websocket", "connected", "ONEBOT_WS_CONNECTED");
     let drive = async {
         let send = |value: Value| M::json(&value);
-        let time = || core::clock_micros().unwrap_or(0) / 1_000_000;
-        let meta = ep.settings.event_types.contains("meta_event");
+        let meta = role.events() && ep.settings.event_types.contains("meta_event");
+        let mut status_feed = StatusFeed::new(&ep);
         if meta {
-            let manager = ep.app.manager.as_ref()?;
-            while !manager.online(&ep.record).await {
-                tokio::select! {
-                    _ = ep.stop.cancelled() => return None,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                }
-            }
-            sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"lifecycle","sub_type":"connect"}))).await.ok()?;
+            sink.send(send(lifecycle(&ep, "connect"))).await.ok()?;
         }
         let mut tick = tokio::time::interval(Duration::from_secs(ep.settings.heartbeat_seconds));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1067,6 +1105,7 @@ where
                     let frame = item?.ok()?;
                     if frame.closed() { return None::<()>; }
                     let Some(text) = frame.text() else { continue };
+                    if !role.api() { continue; }
                     match serde_json::from_str::<Value>(&text) {
                         Ok(request) => {
                             if actions.len() >= 16 {
@@ -1084,15 +1123,19 @@ where
                 Some(reply) = actions.next(), if !actions.is_empty() => {
                     sink.send(send(reply)).await.ok()?;
                 }
-                event = events.recv() => {
+                event = events.recv(), if role.events() => {
                     let event = event.ok()?;
                     if ep.settings.accepts(&event) {
                         sink.send(M::json(&event)).await.ok()?;
                     }
                 }
+                status = status_feed.next(&ep), if meta => {
+                    sink.send(send(heartbeat(&ep, status?))).await.ok()?;
+                }
                 _ = tick.tick(), if meta => {
                     let status = ep.app.manager.as_ref()?.onebot_status(&ep.record).await;
-                    sink.send(send(json!({"time":time(),"self_id":self_id,"post_type":"meta_event","meta_event_type":"heartbeat","interval":ep.settings.heartbeat_seconds * 1000,"status":status}))).await.ok()?;
+                    status_feed.observe(&status);
+                    sink.send(send(heartbeat(&ep, status))).await.ok()?;
                 }
             }
         }
@@ -1133,7 +1176,7 @@ async fn reverse(ep: Endpoint) {
                     ep.stats.reverse.store(true, Ordering::Relaxed);
                     *ep.stats.last_error.lock().unwrap() = None;
                     adapter_log(&ep, "reverse_ws", "connected", "ONEBOT_REVERSE_CONNECTED");
-                    session(ep.clone(), socket).await;
+                    session(ep.clone(), socket, WsRole::Universal).await;
                     ep.stats.reverse.store(false, Ordering::Relaxed);
                 }
                 _ => {
@@ -1191,66 +1234,6 @@ mod tests {
         }
     }
 }
-async fn report(ep: Endpoint) {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(ep.settings.request_timeout_seconds))
-        .build()
-        .unwrap();
-    let mut events = ep
-        .app
-        .events
-        .scoped(&ep.record.id.to_string())
-        .onebot_events(&ep.record.uin);
-    let drive = async {
-        loop {
-            let v = match events.recv().await {
-                Ok(v) => v,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_EVENT_GAP");
-                    adapter_log(&ep, "http_post", "disconnected", "HTTP_POST_EVENT_GAP");
-                    continue;
-                }
-                Err(_) => break,
-            };
-            if !ep.settings.accepts(&v) {
-                continue;
-            }
-            let Ok(body) = serde_json::to_vec(v.as_ref()) else {
-                continue;
-            };
-            let mut req = client
-                .post(&ep.settings.post_url)
-                .header("X-Self-ID", &ep.record.uin)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body.clone());
-            if !ep.settings.post_token.is_empty() {
-                req = req.bearer_auth(&ep.settings.post_token)
-            }
-            if !ep.settings.http_secret.is_empty() {
-                type HmacSha1 = hmac::Hmac<sha1::Sha1>;
-                if let Ok(mut signer) = HmacSha1::new_from_slice(ep.settings.http_secret.as_bytes())
-                {
-                    signer.update(&body);
-                    req = req.header(
-                        "X-Signature",
-                        format!("sha1={}", hex::encode(signer.finalize().into_bytes())),
-                    );
-                }
-            }
-            let ok = req.send().await.is_ok_and(|r| r.status().is_success());
-            let was_ok = ep.stats.post.swap(ok, Ordering::Relaxed);
-            if !ok {
-                *ep.stats.last_error.lock().unwrap() = Some("HTTP_POST_FAILED");
-                adapter_log(&ep, "http_post", "disconnected", "HTTP_POST_FAILED");
-            } else if !was_ok {
-                *ep.stats.last_error.lock().unwrap() = None;
-                adapter_log(&ep, "http_post", "connected", "HTTP_POST_RECOVERED");
-            }
-        }
-    };
-    tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
-}
 
 #[cfg(test)]
 mod behavior_tests;
@@ -1264,3 +1247,6 @@ mod multiple_tests;
 mod transaction_tests;
 #[cfg(test)]
 mod transport_tests;
+
+#[cfg(test)]
+mod roles_tests;

@@ -3351,7 +3351,7 @@
             "type": "integer"
           },
           "area": {
-            "description": "地区（QQ NT 不提供，恒空）",
+            "description": "列表未取得地区时为空，并在 unknown_fields 中标记",
             "type": "string"
           },
           "card": {
@@ -3359,7 +3359,7 @@
             "type": "string"
           },
           "card_changeable": {
-            "description": "是否可改名片（占位，恒 true）",
+            "description": "未知时保守返回 false，并在 unknown_fields 中标记",
             "type": "boolean"
           },
           "group_id": {
@@ -3433,11 +3433,11 @@
             "type": "string"
           },
           "title_expire_time": {
-            "description": "头衔过期时间戳（QQ NT 不提供，恒 0）",
+            "description": "NT 名册给出的过期时间；未知时为 0，并标记 unknown_fields",
             "type": "integer"
           },
           "unfriendly": {
-            "description": "是否不良记录（QQ NT 不提供，恒 false）",
+            "description": "未知时兼容返回 false，并在 unknown_fields 中标记，不代表真实无不良记录",
             "type": "boolean"
           },
           "user_id": {
@@ -3519,7 +3519,7 @@
             "type": "string"
           },
           "card_changeable": {
-            "description": "group_member_card MemberInfo field21存在时返回真实布尔值；缺失时未知并省略，用户已接受，不按角色猜测",
+            "description": "优先旧 MemberInfo field21 真实布尔值；未知时保守 false 并在 unknown_fields 中标记，不按角色猜测",
             "type": "boolean"
           },
           "group_id": {
@@ -3609,12 +3609,19 @@
             "type": "string"
           },
           "title_expire_time": {
-            "description": "优先NT名册field18，缺失时读取旧MemberInfo field32；0xffffffff归一为-1（永久），0及普通时间戳原样返回；均缺失则省略；旧服务头衔必须与NT名册匹配",
+            "description": "优先 NT field18，缺失补旧 MemberInfo field32，0xffffffff 为 -1；真实头衔需匹配，最终未知时为 0 并标记 unknown_fields",
             "type": "integer"
           },
           "unfriendly": {
-            "description": "无真实协议来源时未知并省略，用户已接受，不伪造false",
+            "description": "未知时兼容 false 并标记 unknown_fields，不持久化为真实资料",
             "type": "boolean"
+          },
+          "unknown_fields": {
+            "description": "使用兼容默认值而非实际取得的字段名称",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "user_id": {
             "description": "QQ 号",
@@ -3728,7 +3735,7 @@
             "type": "integer"
           },
           "area": {
-            "description": "地区（QQ NT 不提供，恒空）",
+            "description": "资料可用时采用 city，未知时为空并标记 unknown_fields",
             "type": "string"
           },
           "card": {
@@ -3736,7 +3743,7 @@
             "type": "string"
           },
           "card_changeable": {
-            "description": "是否可改名片（占位，恒 true）",
+            "description": "优先真实权限信息，未知时保守返回 false 并标记 unknown_fields",
             "type": "boolean"
           },
           "group_id": {
@@ -3810,11 +3817,11 @@
             "type": "string"
           },
           "title_expire_time": {
-            "description": "头衔过期时间戳（QQ NT 不提供，恒 0）",
+            "description": "优先真实 NT/旧成员信息，未知时为 0 并标记 unknown_fields",
             "type": "integer"
           },
           "unfriendly": {
-            "description": "是否不良记录（QQ NT 不提供，恒 false）",
+            "description": "未知时兼容返回 false，并标记 unknown_fields，不表示真实无不良记录",
             "type": "boolean"
           },
           "user_id": {
@@ -3876,7 +3883,7 @@
           "type": "string"
         },
         "card_changeable": {
-          "description": "group_member_card MemberInfo field21存在时返回真实布尔值；缺失时未知并省略，用户已接受，不按角色猜测",
+          "description": "优先旧 MemberInfo field21 真实布尔值；未知时保守 false 并在 unknown_fields 中标记，不按角色猜测",
           "type": "boolean"
         },
         "group_id": {
@@ -3966,12 +3973,19 @@
           "type": "string"
         },
         "title_expire_time": {
-          "description": "优先NT名册field18，缺失时读取旧MemberInfo field32；0xffffffff归一为-1（永久），0及普通时间戳原样返回；均缺失则省略；旧服务头衔必须与NT名册匹配",
+          "description": "优先 NT field18，缺失补旧 MemberInfo field32，0xffffffff 为 -1；真实头衔需匹配，最终未知时为 0 并标记 unknown_fields",
           "type": "integer"
         },
         "unfriendly": {
-          "description": "无真实协议来源时未知并省略，用户已接受，不伪造false",
+          "description": "未知时兼容 false 并标记 unknown_fields，不持久化为真实资料",
           "type": "boolean"
+        },
+        "unknown_fields": {
+          "description": "使用兼容默认值而非实际取得的字段名称",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "user_id": {
           "description": "QQ 号",
@@ -7038,7 +7052,7 @@
   {
     "aliases": [],
     "category": "群管理",
-    "coverage": "已实现",
+    "coverage": "部分支持",
     "examples": [
       {
         "notes": "会退出该群，请确认目标群号后调用。",
@@ -7057,6 +7071,11 @@
           "minimum": 1,
           "type": "integer",
           "x-role": "group_id"
+        },
+        "is_dismiss": {
+          "default": false,
+          "description": "是否解散群；true 当前明确返回 GROUP_DISMISS_UNSUPPORTED，不静默退群",
+          "type": "boolean"
         }
       },
       "required": [
@@ -7077,10 +7096,21 @@
           "type": "integer"
         },
         "type": "uint"
+      },
+      {
+        "default": false,
+        "desc": "是否解散群；true 当前明确返回 GROUP_DISMISS_UNSUPPORTED，不静默退群",
+        "name": "is_dismiss",
+        "required": false,
+        "schema": {
+          "default": false,
+          "type": "boolean"
+        },
+        "type": "bool"
       }
     ],
     "readOnly": false,
-    "reason": "",
+    "reason": "GROUP_DISMISS_UNSUPPORTED",
     "returnsSchema": {
       "description": "成功时 data 为 null；失败另见响应的 status、retcode 和 wording",
       "type": "null"
@@ -7180,7 +7210,7 @@
       {
         "notes": "兼容占位接口：当前返回成功但不会修改匿名设置。",
         "params": {},
-        "summary": "匿名开关（未实现，返回 ok）"
+        "summary": "匿名开关（旧 QQ 服务）"
       }
     ],
     "implementation": "Legacy",
@@ -7276,7 +7306,7 @@
       {
         "notes": "兼容占位接口：当前返回成功但不会修改匿名设置。",
         "params": {},
-        "summary": "匿名禁言（未实现，返回 ok）"
+        "summary": "匿名禁言（旧 QQ 服务）"
       }
     ],
     "implementation": "Legacy",
@@ -12518,7 +12548,7 @@
   {
     "aliases": [],
     "category": "扩展",
-    "coverage": "已实现",
+    "coverage": "部分支持",
     "examples": [
       {
         "notes": "file 或 file_id 原样取自图片消息段，须在当前账号媒体缓存中存在。",
@@ -12570,7 +12600,7 @@
       }
     ],
     "readOnly": true,
-    "reason": "",
+    "reason": "RESOURCE_FILE_IS_URL_OR_UPLOAD_HANDLE",
     "returnsSchema": {
       "properties": {
         "file": {
@@ -12603,7 +12633,7 @@
   {
     "aliases": [],
     "category": "扩展",
-    "coverage": "已实现",
+    "coverage": "部分支持",
     "examples": [
       {
         "notes": "file 来自语音消息段；格式转换依赖服务端可用的转换工具，成功时增加 out_format 和 base64。",
@@ -12695,7 +12725,7 @@
       }
     ],
     "readOnly": true,
-    "reason": "",
+    "reason": "RESOURCE_FILE_IS_URL_OR_UPLOAD_HANDLE",
     "returns": "语音信息（file/url 为向 QQ 获取的当前下载地址）；资源元数据缺失或远端获取失败时返回错误。out_format 指定时附带转码后的 base64。",
     "returnsSchema": {
       "allOf": [
@@ -13007,31 +13037,55 @@
   },
   {
     "aliases": [],
-    "category": "扩展",
+    "category": "标准",
     "coverage": "已实现",
     "examples": [
       {
-        "notes": "当前未实现，调用返回失败；不要将其当作可用能力。",
-        "params": {},
-        "summary": "重启（不支持）"
+        "notes": "delay 单位毫秒，立即异步响应；该操作会停止整个服务。",
+        "params": {
+          "delay": 2000
+        },
+        "summary": "延迟两秒重启"
       }
     ],
     "implementation": "Owner",
     "inputSchema": {
       "additionalProperties": true,
-      "properties": {},
+      "properties": {
+        "delay": {
+          "default": 0,
+          "description": "重启延迟，单位毫秒（0–60000）",
+          "maximum": 60000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "invariants": [],
     "name": "set_restart",
-    "params": [],
+    "params": [
+      {
+        "default": 0,
+        "desc": "重启延迟，单位毫秒（0–60000）",
+        "name": "delay",
+        "required": false,
+        "schema": {
+          "default": 0,
+          "maximum": 60000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": "uint"
+      }
+    ],
     "readOnly": false,
     "reason": "",
     "returnsSchema": {
-      "description": "当前始终返回失败，没有成功 data；失败响应 data 为 null，原因见 wording",
-      "not": {}
+      "description": "接受后 status=async、retcode=1、data=null；失败仍为标准 failed 信封",
+      "type": "null"
     },
-    "summary": "重启（不支持）"
+    "summary": "异步重启 OneBot 实现"
   },
   {
     "aliases": [],

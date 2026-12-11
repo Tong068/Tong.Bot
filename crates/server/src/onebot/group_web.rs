@@ -219,7 +219,16 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
     }
     let honor = if name == "get_group_honor_info" {
         let t = operations::string(p, "type", Some("all"))?;
-        if !["all", "talkative", "performer", "legend", "emotion"].contains(&t) {
+        if ![
+            "all",
+            "talkative",
+            "performer",
+            "legend",
+            "strong_newbie",
+            "emotion",
+        ]
+        .contains(&t)
+        {
             return Err(bad());
         }
         t

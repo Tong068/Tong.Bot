@@ -2429,7 +2429,7 @@
           "type": "string"
         },
         "card_changeable": {
-          "description": "group_member_card MemberInfo field21存在时返回真实布尔值；缺失时未知并省略，用户已接受，不按角色猜测",
+          "description": "优先旧 MemberInfo field21 真实布尔值；未知时保守 false 并在 unknown_fields 中标记，不按角色猜测",
           "type": "boolean"
         },
         "group_id": {
@@ -2503,11 +2503,11 @@
           "type": "string"
         },
         "title_expire_time": {
-          "description": "优先NT名册field18，缺失时读取旧MemberInfo field32；0xffffffff归一为-1（永久），0及普通时间戳原样返回；均缺失则省略；旧服务头衔必须与NT名册匹配",
+          "description": "优先 NT field18，缺失补旧 MemberInfo field32，0xffffffff 为 -1；真实头衔需匹配，最终未知时为 0 并标记 unknown_fields",
           "type": "integer"
         },
         "unfriendly": {
-          "description": "无真实协议来源时未知并省略，用户已接受，不伪造false",
+          "description": "未知时兼容 false 并标记 unknown_fields，不持久化为真实资料",
           "type": "boolean"
         },
         "user_id": {
@@ -2529,7 +2529,8 @@
         "member_card_error": {
           "type": "string",
           "description": "旧卡片不可用时的稳定原因码，不含个人数据"
-        }
+        },
+        "unknown_fields": {"type":"array","items":{"type":"string"},"description":"使用兼容默认值而非实际取得的字段名称"}
       },
       "type": "object",
       "allOf": [

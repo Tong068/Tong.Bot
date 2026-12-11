@@ -326,6 +326,9 @@ impl Handler {
         }
     }
     fn coverage(self, name: &str) -> &'static str {
+        if matches!(name, "set_group_leave" | "get_image" | "get_record") {
+            return "部分支持";
+        }
         if matches!(
             name,
             "check_url_safely"
@@ -519,6 +522,8 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 });
 fn reason(name: &str, category: &str) -> &'static str {
     match name {
+        "set_group_leave" => "GROUP_DISMISS_UNSUPPORTED",
+        "get_image" | "get_record" => "RESOURCE_FILE_IS_URL_OR_UPLOAD_HANDLE",
         "fetch_ptt_text" => "PTT_INDEXED_SOURCE_SCOPED_CALLBACK_20_SECONDS",
         "recall_poke" => "OBSERVED_OWNER_POKE_GROUP_UID_FALLBACK_OPT_IN",
         "get_msg_emoji_likes" => "OBSERVED_OR_EXPLICIT_REACTION_CODES_ONLY",
@@ -985,46 +990,40 @@ fn outgoing(
     Ok(out)
 }
 fn raw_output(parts: &[Value]) -> String {
+    fn escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('[', "&#91;")
+            .replace(']', "&#93;")
+    }
     parts
         .iter()
-        .map(|p| {
-            let d = &p["data"];
-            let v = |k: &str| match &d[k] {
-                Value::String(s) => s.clone(),
-                v => v.to_string(),
+        .map(|part| {
+            let Some(kind) = part["type"].as_str() else {
+                return String::new();
             };
-            match p["type"].as_str() {
-                Some("text") => core::message::Segment::Text { text: v("text") }.cq(),
-                Some("face") => core::message::Segment::Face { id: v("id") }.cq(),
-                Some("at") => core::message::Segment::At { qq: v("qq") }.cq(),
-                Some("reply") if d.get("id").is_some() => format!("[CQ:reply,id={}]", v("id")),
-                Some("reply") => format!(
-                    "[CQ:reply,seq={},qq={},time={}]",
-                    v("seq"),
-                    v("qq"),
-                    v("time")
-                ),
-                Some("forward") => core::message::Segment::Forward {
-                    id: v("id"),
-                    name: None,
-                }
-                .cq(),
-                Some("image") => core::message::Segment::Image { file: v("file") }.cq(),
-                Some("record") => core::message::Segment::Record { file: v("file") }.cq(),
-                Some("video") => core::message::Segment::Video { file: v("file") }.cq(),
-                Some("file") => core::message::Segment::File { file: v("file") }.cq(),
-                Some("flash_file") => core::message::Segment::FlashFile {
-                    fileset_id: v("fileset_id"),
-                    file_name: v("file_name"),
-                    file_size: 0,
-                    expire_time: 0,
-                    thumb_url: String::new(),
-                }
-                .cq(),
-                Some("json") => core::message::Segment::Json { data: v("data") }.cq(),
-                Some("xml") => core::message::Segment::Xml { data: v("data") }.cq(),
-                _ => String::new(),
+            let Some(data) = part["data"].as_object() else {
+                return format!("[CQ:{kind}]");
+            };
+            if kind == "text" {
+                return escape(data.get("text").and_then(Value::as_str).unwrap_or(""));
             }
+            let mut raw = format!("[CQ:{kind}");
+            for (key, value) in data {
+                // CQ parameters are scalar. Nested forward/quote messages stay
+                // in the structured event; serializing an unrefreshed child
+                // here would retain stale URLs in its parent raw_message.
+                if value.is_null() || value.is_array() || value.is_object() {
+                    continue;
+                }
+                let value = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                raw.push_str(&format!(",{key}={}", escape(&value).replace(',', "&#44;")));
+            }
+            raw.push(']');
+            raw
         })
         .collect()
 }
@@ -1289,11 +1288,12 @@ async fn execute(
                         .map_err(operations::business_error)
                 })
                 .await
+                .map(profile::member_defaults)
             } else {
                 Ok(Value::Array(
                     members
                         .iter()
-                        .map(|m| member_row(group, m, robot_ranges))
+                        .map(|m| profile::member_defaults(member_row(group, m, robot_ranges)))
                         .collect(),
                 ))
             }
@@ -1606,7 +1606,11 @@ pub(super) fn frames(app: Arc<App>, record: Record, request: Value) -> BoxStream
                     }
                 }
             } else {
-                progress::run(Duration::from_secs(ACTION_TIMEOUT_SECONDS),tong_runtime::logging::REQUEST_ID.scope(request_id.clone(), execute(&app, &record, handler, doc, params))).await.map(ok).unwrap_or_else(|failure|failure)
+                match progress::run(Duration::from_secs(ACTION_TIMEOUT_SECONDS),tong_runtime::logging::REQUEST_ID.scope(request_id.clone(), execute(&app, &record, handler, doc, params))).await {
+                    Ok(data) if doc["name"] == "set_restart" => json!({"status":"async","retcode":1,"data":data}),
+                    Ok(data) => ok(data),
+                    Err(failure) => failure,
+                }
             }
         } else {
             failed(1404, "UNKNOWN_ACTION")
@@ -1968,3 +1972,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod standard_tests;

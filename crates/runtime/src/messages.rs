@@ -668,13 +668,15 @@ pub fn notify(
         event["post_type"] = "notice".into();
         event["notice_type"] = n.kind.into();
         if matches!(n.kind, "group_increase" | "group_decrease") {
-            event["operator_id"] = n
-                .operator
-                .as_deref()
-                .map(resolve)
-                .transpose()?
-                .unwrap_or(0)
-                .into();
+            let operator = match n.operator.as_deref().map(resolve).transpose() {
+                Ok(value) => value,
+                Err(e) if e.code == "ONEBOT_ID_UNRESOLVED" => None,
+                Err(e) => return Err(e),
+            };
+            event["operator_id"] = operator.unwrap_or(0).into();
+            if operator.is_none() {
+                event["operator_id_available"] = false.into();
+            }
         }
     }
     unique_notice(&conn, n.identity, event)

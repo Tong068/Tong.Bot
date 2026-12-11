@@ -1861,19 +1861,19 @@
           },
           "area": {
             "type": "string",
-            "description": "地区（QQ NT 不提供，恒空）"
+            "description": "列表未取得地区时为空，并在 unknown_fields 中标记"
           },
           "unfriendly": {
             "type": "boolean",
-            "description": "是否不良记录（QQ NT 不提供，恒 false）"
+            "description": "未知时兼容返回 false，并在 unknown_fields 中标记，不代表真实无不良记录"
           },
           "title_expire_time": {
             "type": "integer",
-            "description": "头衔过期时间戳（QQ NT 不提供，恒 0）"
+            "description": "NT 名册给出的过期时间；未知时为 0，并标记 unknown_fields"
           },
           "card_changeable": {
             "type": "boolean",
-            "description": "是否可改名片（占位，恒 true）"
+            "description": "未知时保守返回 false，并在 unknown_fields 中标记"
           },
           "qidian_master_flag": {
             "type": "integer",
@@ -2030,19 +2030,19 @@
         },
         "area": {
           "type": "string",
-          "description": "地区（QQ NT 不提供，恒空）"
+          "description": "资料可用时采用 city，未知时为空并标记 unknown_fields"
         },
         "unfriendly": {
           "type": "boolean",
-          "description": "是否不良记录（QQ NT 不提供，恒 false）"
+          "description": "未知时兼容返回 false，并标记 unknown_fields，不表示真实无不良记录"
         },
         "title_expire_time": {
           "type": "integer",
-          "description": "头衔过期时间戳（QQ NT 不提供，恒 0）"
+          "description": "优先真实 NT/旧成员信息，未知时为 0 并标记 unknown_fields"
         },
         "card_changeable": {
           "type": "boolean",
-          "description": "是否可改名片（占位，恒 true）"
+          "description": "优先真实权限信息，未知时保守返回 false 并标记 unknown_fields"
         },
         "qidian_master_flag": {
           "type": "integer",
@@ -4173,6 +4173,11 @@
           "minimum": 1
         },
         "desc": "群号"
+      },
+      {
+        "name": "is_dismiss", "type": "bool", "required": false, "default": false,
+        "schema": {"type":"boolean","default":false},
+        "desc": "是否解散群；true 当前明确返回 GROUP_DISMISS_UNSUPPORTED，不静默退群"
       }
     ],
     "invariants": [],
@@ -4184,7 +4189,8 @@
           "minimum": 1,
           "description": "群号",
           "x-role": "group_id"
-        }
+        },
+        "is_dismiss": {"type":"boolean","default":false}
       },
       "required": [
         "group_id"
@@ -4278,14 +4284,14 @@
   {
     "name": "set_group_anonymous",
     "aliases": [],
-    "summary": "匿名开关（未实现，返回 ok）",
+    "summary": "匿名开关（旧 QQ 服务，取决于远端可用性与权限）",
     "returnsSchema": {
       "type": "null",
       "description": "成功时 data 为 null；失败另见响应的 status、retcode 和 wording"
     },
     "examples": [
       {
-        "summary": "匿名开关（未实现，返回 ok）",
+        "summary": "匿名开关（旧 QQ 服务）",
         "params": {},
         "notes": "兼容占位接口：当前返回成功但不会修改匿名设置。"
       }
@@ -4303,14 +4309,14 @@
   {
     "name": "set_group_anonymous_ban",
     "aliases": [],
-    "summary": "匿名禁言（未实现，返回 ok）",
+    "summary": "匿名禁言（旧 QQ 服务，取决于远端可用性与权限）",
     "returnsSchema": {
       "type": "null",
       "description": "成功时 data 为 null；失败另见响应的 status、retcode 和 wording"
     },
     "examples": [
       {
-        "summary": "匿名禁言（未实现，返回 ok）",
+        "summary": "匿名禁言（旧 QQ 服务）",
         "params": {},
         "notes": "兼容占位接口：当前返回成功但不会修改匿名设置。"
       }
@@ -8224,27 +8230,27 @@
   {
     "name": "set_restart",
     "aliases": [],
-    "summary": "重启（不支持）",
+    "summary": "异步重启 OneBot 实现",
     "returnsSchema": {
-      "not": {},
-      "description": "当前始终返回失败，没有成功 data；失败响应 data 为 null，原因见 wording"
+      "type": "null",
+      "description": "接受后 status=async、retcode=1、data=null；失败仍为标准 failed 信封"
     },
     "examples": [
       {
-        "summary": "重启（不支持）",
-        "params": {},
-        "notes": "当前未实现，调用返回失败；不要将其当作可用能力。"
+        "summary": "延迟两秒重启",
+        "params": {"delay":2000},
+        "notes": "delay 单位毫秒，立即异步响应；该操作会停止整个服务。"
       }
     ],
     "readOnly": false,
-    "params": [],
+    "params": [{"name":"delay","type":"uint","required":false,"default":0,"schema":{"type":"integer","minimum":0,"maximum":60000,"default":0},"desc":"重启延迟，单位毫秒（0–60000）"}],
     "invariants": [],
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {"delay":{"type":"integer","minimum":0,"maximum":60000,"default":0}},
       "additionalProperties": true
     },
-    "category": "扩展"
+    "category": "标准"
   },
   {
     "name": "clean_cache",
