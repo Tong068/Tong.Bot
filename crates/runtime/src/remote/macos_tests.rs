@@ -661,7 +661,9 @@ async fn mac_abandoned_creation_closes_and_same_label_can_be_reopened() {
     );
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if f.state.lock().unwrap().closed {
+            let closed = f.state.lock().unwrap().closed;
+            let released = endpoint.owners.lock().unwrap().is_empty();
+            if closed && released {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
