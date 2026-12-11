@@ -52,6 +52,8 @@ mod single_use;
 mod transcode;
 mod video;
 mod web;
+#[cfg(feature = "synthetic-peer")]
+pub(super) use history::prepare as profile_history;
 
 #[derive(Clone, Copy, Debug)]
 enum Handler {

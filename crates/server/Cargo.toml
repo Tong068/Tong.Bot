@@ -12,6 +12,10 @@ synthetic-peer = ["tong-runtime/synthetic-peer"]
 name = "memory_server"
 required-features = ["synthetic-peer"]
 
+[[example]]
+name = "history_profile"
+required-features = ["synthetic-peer"]
+
 [dependencies]
 tong-runtime = { path = "../runtime" }
 axum = { workspace = true, features = ["ws", "multipart"] }

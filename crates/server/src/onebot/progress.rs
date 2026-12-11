@@ -1,17 +1,52 @@
 //! Per invocation receipts survive the enclosing timeout dropping its future.
 use super::*;
+use std::sync::{Arc, Mutex};
+
+struct HistoryCheckpoint {
+    messages: Arc<Mutex<Vec<Value>>>,
+    sort_key: &'static str,
+}
 tokio::task_local! {
     static RECEIPTS: std::cell::RefCell<Value>;
     static QUERY: std::cell::RefCell<Value>;
     static PREPARING: bool;
+    static HISTORY: std::cell::RefCell<Option<HistoryCheckpoint>>;
+}
+fn materialize_history(mut fields: Value) -> Value {
+    let _ = HISTORY.try_with(|history| {
+        if let Some(checkpoint) = history.borrow().as_ref() {
+            let mut messages = checkpoint.messages.lock().unwrap().clone();
+            messages.sort_by_key(|message| message[checkpoint.sort_key].as_u64().unwrap_or(0));
+            fields["data"]["messages"] = messages.into();
+        }
+    });
+    fields
 }
 /// A read checkpoint contains only fully validated pages and the first unread
 /// cursor. Replacing it atomically avoids publishing half a page on cancellation.
 pub(super) fn checkpoint(mut fields: Value) {
+    let _ = HISTORY.try_with(|history| *history.borrow_mut() = None);
     if PREPARING.try_with(|v| *v).unwrap_or(false) {
         fields["delivery"] = "not-sent".into();
     }
     let _ = QUERY.try_with(|value| *value.borrow_mut() = fields);
+}
+/// Retain committed history rows until an error needs a complete response body.
+pub(super) fn checkpoint_history(
+    messages: Arc<Mutex<Vec<Value>>>,
+    mut fields: Value,
+    sort_key: &'static str,
+) {
+    if PREPARING.try_with(|v| *v).unwrap_or(false) {
+        fields["delivery"] = "not-sent".into();
+    }
+    let _ = QUERY.try_with(|value| *value.borrow_mut() = fields);
+    let _ = HISTORY.try_with(|history| {
+        *history.borrow_mut() = Some(HistoryCheckpoint { messages, sort_key });
+    });
+}
+pub(super) fn clear_history_checkpoint() {
+    let _ = HISTORY.try_with(|history| *history.borrow_mut() = None);
 }
 /// Reads nested inside send preparation must retain read data without claiming
 /// that a chat write could have started when the enclosing deadline expires.
@@ -87,14 +122,20 @@ where
     RECEIPTS
         .scope(
             std::cell::RefCell::new(json!({})),
-            QUERY.scope(std::cell::RefCell::new(json!({})), async {
-                let result = match tokio::time::timeout(budget, action).await {
-                    Ok(result) => result,
-                    Err(_) => Err(timeout("ACTION_TIMEOUT")),
-                };
-                result
-                    .map_err(|error| QUERY.with(|query| preserve(receipts(error), &query.borrow())))
-            }),
+            QUERY.scope(
+                std::cell::RefCell::new(json!({})),
+                HISTORY.scope(std::cell::RefCell::new(None), async {
+                    let result = match tokio::time::timeout(budget, action).await {
+                        Ok(result) => result,
+                        Err(_) => Err(timeout("ACTION_TIMEOUT")),
+                    };
+                    result.map_err(|error| {
+                        let fields =
+                            QUERY.with(|query| materialize_history(query.borrow().clone()));
+                        preserve(receipts(error), &fields)
+                    })
+                }),
+            ),
         )
         .await
 }

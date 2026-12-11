@@ -1,0 +1,96 @@
+{
+  "environment": {
+    "rust": "1.97.1",
+    "rust_profile": "release with workspace thin LTO",
+    "host": "WSL2 Arch Linux x86_64",
+    "cpu": "Intel Core i5-12600KF",
+    "logical_cpus": 16,
+    "node": "v26.12.1",
+    "warmup_rounds": 1,
+    "measured_rounds": 5
+  },
+  "history_paging": {
+    "harness": "synthetic history_profile; real scan/progress code; no QQ, SQLite, HTTP or WebSocket",
+    "messages": 200,
+    "text_bytes_per_message": 65536,
+    "input_constructed_before_measurement": true,
+    "before": {
+      "median_elapsed_us": 537744,
+      "median_allocated_bytes": 5571693857,
+      "additional_peak_bytes": 55926870,
+      "allocations": 590291,
+      "samples": [
+        {"elapsed_us":537744,"allocated_bytes":5571693857,"allocations":590291,"additional_peak_bytes":55926870},
+        {"elapsed_us":528479,"allocated_bytes":5571693857,"allocations":590291,"additional_peak_bytes":55926870},
+        {"elapsed_us":526192,"allocated_bytes":5571693857,"allocations":590291,"additional_peak_bytes":55926870},
+        {"elapsed_us":541787,"allocated_bytes":5571693857,"allocations":590291,"additional_peak_bytes":55926870},
+        {"elapsed_us":549646,"allocated_bytes":5571693857,"allocations":590291,"additional_peak_bytes":55926870}
+      ]
+    },
+    "after": {
+      "median_elapsed_us": 5145,
+      "median_allocated_bytes": 53505805,
+      "additional_peak_bytes": 180715,
+      "allocations": 9153,
+      "samples": [
+        {"elapsed_us":5172,"allocated_bytes":53505805,"allocations":9153,"additional_peak_bytes":180715},
+        {"elapsed_us":5145,"allocated_bytes":53505805,"allocations":9153,"additional_peak_bytes":180715},
+        {"elapsed_us":4444,"allocated_bytes":53505805,"allocations":9153,"additional_peak_bytes":180715},
+        {"elapsed_us":5172,"allocated_bytes":53505805,"allocations":9153,"additional_peak_bytes":180715},
+        {"elapsed_us":4922,"allocated_bytes":53505805,"allocations":9153,"additional_peak_bytes":180715}
+      ]
+    }
+  },
+  "web_live_store": {
+    "harness": "stream-profile.ts; 200 separate flushes; 2000 retained logs; 1 KiB summaries",
+    "node": "v26.12.1",
+    "before": {
+      "legacy_without_event_id": {
+        "median_elapsed_us":329157,
+        "key_serializations":400200,
+        "samples":[
+          {"elapsed_us":338756,"key_serializations":400200},
+          {"elapsed_us":329157,"key_serializations":400200},
+          {"elapsed_us":328582,"key_serializations":400200},
+          {"elapsed_us":332259,"key_serializations":400200},
+          {"elapsed_us":326944,"key_serializations":400200}
+        ]
+      },
+      "with_event_id": {
+        "median_elapsed_us":38419,
+        "key_serializations":0,
+        "samples":[
+          {"elapsed_us":38089,"key_serializations":0},
+          {"elapsed_us":38782,"key_serializations":0},
+          {"elapsed_us":38419,"key_serializations":0},
+          {"elapsed_us":38860,"key_serializations":0},
+          {"elapsed_us":36959,"key_serializations":0}
+        ]
+      }
+    },
+    "after": {
+      "legacy_without_event_id": {
+        "median_elapsed_us":1786,
+        "key_serializations":200,
+        "samples":[
+          {"elapsed_us":2719,"key_serializations":200},
+          {"elapsed_us":2457,"key_serializations":200},
+          {"elapsed_us":1746,"key_serializations":200},
+          {"elapsed_us":1786,"key_serializations":200},
+          {"elapsed_us":1694,"key_serializations":200}
+        ]
+      },
+      "with_event_id": {
+        "median_elapsed_us":1681,
+        "key_serializations":0,
+        "samples":[
+          {"elapsed_us":2466,"key_serializations":0},
+          {"elapsed_us":1952,"key_serializations":0},
+          {"elapsed_us":1622,"key_serializations":0},
+          {"elapsed_us":1681,"key_serializations":0},
+          {"elapsed_us":1488,"key_serializations":0}
+        ]
+      }
+    }
+  }
+}

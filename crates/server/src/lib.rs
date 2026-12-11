@@ -11,6 +11,14 @@ mod static_ui;
 pub fn onebot_catalog() -> Value {
     onebot::catalog()
 }
+/// Generated paging fixture; absent from normal production builds.
+#[cfg(feature = "synthetic-peer")]
+pub fn synthetic_history_profile(
+    count: u32,
+    text_bytes: usize,
+) -> impl std::future::Future<Output = Result<Value, Value>> {
+    onebot::profile_history(count, text_bytes)
+}
 use axum::{
     Json, Router,
     body::{Bytes, to_bytes},

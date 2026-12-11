@@ -2,6 +2,10 @@ use super::*;
 use base64::Engine;
 #[cfg(test)]
 mod paging_tests;
+#[cfg(feature = "synthetic-peer")]
+mod profile;
+#[cfg(feature = "synthetic-peer")]
+pub(crate) use profile::prepare;
 #[derive(Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -93,22 +97,22 @@ pub(super) fn check_local_target(
     }
     Ok(())
 }
-fn checkpoint(messages: &[Value], cursor: Cursor) {
-    let mut messages = messages.to_vec();
+fn checkpoint(messages: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, cursor: Cursor) {
     let key = if cursor.kind == "group" {
         "message_seq"
     } else {
         "nt_sequence"
     };
-    messages.sort_by_key(|v| v[key].as_u64().unwrap_or(0));
     let next_cursor = if (!cursor.roam && cursor.sequence == 0) || (cursor.roam && cursor.time == 0)
     {
         Value::Null
     } else {
         next(cursor)
     };
-    progress::checkpoint(
-        json!({"data":{"messages":messages,"source":"qq","partial":true,"next_cursor":next_cursor},"next_cursor":next_cursor}),
+    progress::checkpoint_history(
+        messages.clone(),
+        json!({"data":{"source":"qq","partial":true,"next_cursor":next_cursor},"next_cursor":next_cursor}),
+        key,
     );
 }
 pub(super) async fn single(app: &App, record: &Record, p: &Value) -> Result<Value, Value> {
@@ -196,16 +200,17 @@ where
     I: FnMut(core::message::Message) -> IndexFuture,
     IndexFuture: std::future::Future<Output = Result<Value, Value>>,
 {
-    let mut out = Vec::new();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(count as usize)));
     let mut identities = HashMap::new();
     let mut cursors = std::collections::HashSet::from([(cursor.time, cursor.random)]);
     let mut complete = !cursor.roam && cursor.sequence == 0;
     for _ in 0..12 {
-        if complete || out.len() >= count as usize {
+        let out_len = out.lock().unwrap().len();
+        if complete || out_len >= count as usize {
             break;
         }
         checkpoint(&out, cursor.clone());
-        let remain = count - out.len() as u32;
+        let remain = count - out_len as u32;
         let range = if cursor.roam {
             None
         } else {
@@ -268,9 +273,9 @@ where
                 message.nt_sequence.unwrap()
             };
             if !identities.contains_key(&seq) {
-                out.push(index(message.clone()).await?);
-                // Index failure on a later row keeps completed stable IDs. The
-                // retry cursor remains at this page until all its rows commit.
+                let indexed = index(message.clone()).await?;
+                out.lock().unwrap().push(indexed);
+                // The retry cursor remains at this page until all its rows commit.
                 checkpoint(&out, cursor.clone());
             }
         }
@@ -287,6 +292,11 @@ where
             (cursor.time, cursor.random) = page.cursor;
         }
     }
+    progress::clear_history_checkpoint();
+    let mut out = std::sync::Arc::try_unwrap(out)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let key = if cursor.kind == "group" {
         "message_seq"
     } else {
@@ -562,14 +572,12 @@ mod tests {
             c.kind = kind.into();
             c.roam = false;
             c.sequence = 30;
-            let error = progress::run(Duration::from_millis(20), async {
-                checkpoint(
-                    &[
-                        json!({"message_seq":32,"nt_sequence":32}),
-                        json!({"message_seq":31,"nt_sequence":31}),
-                    ],
-                    c,
-                );
+            let messages = std::sync::Arc::new(std::sync::Mutex::new(vec![
+                json!({"message_seq":32,"nt_sequence":32}),
+                json!({"message_seq":31,"nt_sequence":31}),
+            ]));
+            let error = progress::run(Duration::from_millis(20), async move {
+                checkpoint(&messages, c);
                 Err(failed(100, "SYNTHETIC_HISTORY_FAILURE"))
             })
             .await

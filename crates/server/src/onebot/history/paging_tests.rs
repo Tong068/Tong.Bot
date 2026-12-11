@@ -312,6 +312,54 @@ async fn roam_cycles_and_changed_message_identities_fail_before_indexing_the_bad
 }
 
 #[tokio::test]
+async fn same_window_failure_and_timeout_keep_committed_rows_and_retry_cursor() {
+    for timeout in [false, true] {
+        let error = progress::run(
+            Duration::from_millis(20),
+            scan(
+                start("group", 3, true),
+                3,
+                |query| std::future::ready(decode_window("group", query, &[1, 2, 3])),
+                move |message| async move {
+                    if message.sequence == "2" {
+                        if timeout {
+                            std::future::pending::<Result<Value, Value>>().await
+                        } else {
+                            Err(failed(100, "SYNTHETIC_HISTORY_REJECTED"))
+                        }
+                    } else {
+                        project(&message)
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error["wording"],
+            if timeout {
+                "ACTION_TIMEOUT"
+            } else {
+                "SYNTHETIC_HISTORY_REJECTED"
+            }
+        );
+        assert_eq!(
+            error["data"]["messages"],
+            json!([{"message_seq":1,"nt_sequence":1}])
+        );
+        let cursor = resume(
+            &json!({"cursor":error["next_cursor"]}),
+            &record(),
+            "group",
+            9,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cursor.sequence, 3);
+    }
+}
+
+#[tokio::test]
 async fn second_window_failure_or_cancellation_keeps_stable_ids_and_resumes() {
     for timeout in [false, true] {
         for kind in ["group", "private"] {
