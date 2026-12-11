@@ -120,3 +120,12 @@ async fn renew_qr_returns_the_updated_instance_without_deleting_it() {
     assert_eq!(account.status().await.code, "SYNTHETIC_LOGIN_DISABLED");
     app.close().await.unwrap();
 }
+
+#[test]
+fn qq_online_and_concurrent_login_are_conflicts_not_invalid_instances() {
+    for code in ["ACCOUNT_ALREADY_ONLINE", "ACCOUNT_LOGIN_IN_PROGRESS"] {
+        let error = crate::ApiError::from(core::Error { code });
+        assert_eq!(error.0, code);
+        assert_eq!(error.1, 409);
+    }
+}

@@ -1,5 +1,8 @@
+pub(crate) mod identity;
 #[cfg(test)]
 mod limits_tests;
+#[cfg(test)]
+mod login_tests;
 mod startup;
 #[cfg(test)]
 mod startup_tests;
@@ -59,6 +62,8 @@ struct Registry {
 }
 pub struct Manager {
     startup: startup::Startup,
+    self_ref: std::sync::Weak<Self>,
+    login_claims: std::sync::Mutex<BTreeMap<String, uuid::Uuid>>,
     storage_cache: Arc<storage::Cache>,
     databases: std::sync::Mutex<BTreeMap<uuid::Uuid, crate::messages::Database>>,
     operation: Mutex<()>,
@@ -83,23 +88,20 @@ impl Manager {
             .transpose()?
             .unwrap_or_default();
         check(registry.accounts.len() <= MAX_ACCOUNTS, "ACCOUNT_LIMIT")?;
-        let mut uins = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
         for r in &registry.accounts {
             valid_uin(&r.uin)?;
             valid_label(&r.label)?;
-            check(
-                (r.pending_login || uins.insert((r.profile.id(), r.uin.clone())))
-                    && ids.insert(r.id),
-                "ACCOUNT_REGISTRY_INVALID",
-            )?;
+            check(ids.insert(r.id), "ACCOUNT_REGISTRY_INVALID")?;
         }
         check(
             registry.selected.is_none_or(|id| ids.contains(&id)),
             "ACCOUNT_REGISTRY_INVALID",
         )?;
         let startup = startup::Startup::load(&store, &registry, &events);
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|self_ref| Self {
+            self_ref: self_ref.clone(),
+            login_claims: Default::default(),
             startup,
             storage_cache: Default::default(),
             databases: Default::default(),
@@ -117,16 +119,29 @@ impl Manager {
         self.registry.lock().await.accounts.clone()
     }
     pub async fn record(&self, uin: &str) -> Result<Record> {
-        let registry = self.registry.lock().await;
-        let mut matches = registry
-            .accounts
-            .iter()
-            .filter(|r| !r.pending_login && r.uin == uin);
-        let record = matches.next().ok_or(Error {
-            code: "ACCOUNT_NOT_FOUND",
-        })?;
-        check(matches.next().is_none(), "ACCOUNT_SELECTION_REQUIRED")?;
-        Ok(record.clone())
+        let matches = self
+            .records()
+            .await
+            .into_iter()
+            .filter(|r| !r.pending_login && r.uin == uin)
+            .collect::<Vec<_>>();
+        check(!matches.is_empty(), "ACCOUNT_NOT_FOUND")?;
+        if matches.len() == 1 {
+            return Ok(matches[0].clone());
+        }
+        let accounts = self.accounts.lock().await.clone();
+        let mut online = None;
+        for record in matches {
+            if let Some(account) = accounts.get(&record.id)
+                && account.status().await.online
+            {
+                check(online.is_none(), "ACCOUNT_SELECTION_REQUIRED")?;
+                online = Some(record);
+            }
+        }
+        online.ok_or(Error {
+            code: "ACCOUNT_SELECTION_REQUIRED",
+        })
     }
     pub async fn record_by_id(&self, id: uuid::Uuid) -> Result<Record> {
         self.registry
@@ -573,6 +588,7 @@ impl Manager {
             )
         };
         let a = Account::for_profile(a, record.profile);
+        let a = Account::with_manager(a, self.self_ref.clone(), id);
         a.set_roster_cache(record.roster_cache);
         if record.packet_debug {
             let recorder = a.packet_debug();
@@ -622,6 +638,7 @@ impl Manager {
         let a = self.account(Some(id)).await?;
         match mode {
             StartMode::Restore => a.start().await?,
+            StartMode::Qr if self.record_by_id(id).await?.pending_login => a.renew_qr().await?,
             StartMode::Qr => a.start_qr().await?,
             StartMode::RenewQr => a.renew_qr().await?,
         }
@@ -860,13 +877,8 @@ impl Manager {
             }
             if let Some(uin) = views
                 .get(&record.id)
+                .filter(|view| view.session_verified)
                 .and_then(|view| view.session_uin.as_ref())
-                && !next.accounts.iter().any(|other| {
-                    other.id != record.id
-                        && !other.pending_login
-                        && other.profile == record.profile
-                        && other.uin == *uin
-                })
             {
                 next.accounts[index].uin = uin.clone();
                 next.accounts[index].pending_login = false;
@@ -910,18 +922,7 @@ impl Manager {
             };
             let view = views.get(&r.id);
             let has_session = view.is_some_and(|v| v.session_uin.is_some());
-            let mut storage_code = view.map_or(Some("STATE_IO"), |v| v.code);
-            if r.pending_login
-                && let Some(uin) = view.and_then(|v| v.session_uin.as_ref())
-                && records.iter().any(|other| {
-                    other.id != r.id
-                        && !other.pending_login
-                        && other.profile == r.profile
-                        && other.uin == *uin
-                })
-            {
-                storage_code = Some("ACCOUNT_ALREADY_EXISTS");
-            }
+            let storage_code = view.map_or(Some("STATE_IO"), |v| v.code);
             let device = view.map_or(Value::Null, |v| v.device.clone());
             let packet_debug_status = accounts.get(&r.id).map(|a| a.packet_debug().status()).unwrap_or_else(|| json!({
                 "enabled":r.packet_debug,"recording":false,"error":null,"packets":0,"bytes":0,"pendingPackets":0,"failedPackets":0,

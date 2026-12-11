@@ -40,6 +40,8 @@ export class LiveStore {
   private source?: EventSource;
   private timer?: ReturnType<typeof setTimeout>;
   private flushTimer?: ReturnType<typeof setTimeout>;
+  private logKeys = new Set<string>();
+  private logOrder: string[] = [];
   private pending: DiagnosticEvent[] = [];
   private cursor = 0;
   // The subscription boundary is NOT an accepted business-event sequence.
@@ -57,7 +59,7 @@ export class LiveStore {
   private update(patch: Partial<LiveState>) { this.state = { ...this.state, ...patch }; this.listeners.forEach(fn => fn()); }
   private reset(streamId?: string) {
     this.generation++; this.cursor = 0; this.boundary = 0; this.lossThrough = 0;
-    this.streamId = streamId; this.pending = [];
+    this.streamId = streamId; this.pending = []; this.logKeys.clear(); this.logOrder = [];
     clearTimeout(this.flushTimer); this.flushTimer = undefined;
     this.update({ epoch: this.state.epoch + 1, events: [], logs: [] });
     this.invalidateAccounts();
@@ -145,14 +147,20 @@ export class LiveStore {
     const batch = this.pending.splice(0);
     const events = appendBounded(this.state.events, batch, EVENT_LIMIT);
     const candidates = batch.map(e => e.log ?? (e.kind === 'qq_log' ? e.data : null)).filter(isQqLog);
-    const seen = new Set(candidates.length ? this.state.logs.map(logKey) : []);
-    const incomingLogs = candidates.filter(log => {
+    const seen = this.logKeys;
+    const incomingLogs: Array<{ log: QqLog; key: string }> = [];
+    for (const log of candidates) {
       const key = logKey(log);
-      if (seen.has(key)) return false;
+      if (seen.has(key)) continue;
       seen.add(key);
-      return true;
-    });
-    const logs = incomingLogs.length ? appendBounded(this.state.logs, incomingLogs, LOG_LIMIT) : { items: this.state.logs, dropped: 0 };
+      incomingLogs.push({ log, key });
+    }
+    const overflow = Math.max(0, this.state.logs.length + incomingLogs.length - LOG_LIMIT);
+    for (const key of this.logOrder.splice(0, overflow)) this.logKeys.delete(key);
+    for (const item of incomingLogs) this.logOrder.push(item.key);
+    const logs = incomingLogs.length
+      ? appendBounded(this.state.logs, incomingLogs.map(item => item.log), LOG_LIMIT)
+      : { items: this.state.logs, dropped: 0 };
     this.update({ events: events.items, logs: logs.items, droppedEvents: this.state.droppedEvents + events.dropped, droppedLogs: this.state.droppedLogs + logs.dropped });
     if (batch.some(event => event.kind === 'account')) this.invalidateAccounts();
   }
@@ -167,7 +175,10 @@ export class LiveStore {
       const merged = [...new Map(snapshot.concat(this.state.logs)
         .filter(log => !this.streamId || !log.streamId || log.streamId === this.streamId)
         .map(log => [logKey(log), log])).values()].sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
-      this.update({ logs: merged.slice(-LOG_LIMIT), droppedLogs: Math.max(this.state.droppedLogs, merged.length - LOG_LIMIT), error: '' });
+      const logs = merged.slice(-LOG_LIMIT);
+      this.logOrder = logs.map(logKey);
+      this.logKeys = new Set(this.logOrder);
+      this.update({ logs, droppedLogs: Math.max(this.state.droppedLogs, merged.length - LOG_LIMIT), error: '' });
     } catch (error) { if (generation === this.generation && request === this.snapshotRequest) this.update({ error: errorText(error) }); }
     finally { if (generation === this.generation && request === this.snapshotRequest) this.update({ logsLoading: false }); }
   }

@@ -26,10 +26,11 @@ fn db_error(_: rusqlite::Error) -> Error {
     }
 }
 fn initialize(conn: &Connection) -> Result<()> {
+    const VERSION: u32 = 2;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(db_error)?;
-    if version >= 1 {
+    if version >= VERSION {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
@@ -37,10 +38,13 @@ fn initialize(conn: &Connection) -> Result<()> {
     let version: u32 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(db_error)?;
-    if version >= 1 {
+    if version >= VERSION {
         return tx.commit().map_err(db_error);
     }
-    tx.execute_batch(
+    // Version 1's history backfill must only run for uninitialized databases.
+    // Upgrading query indexes never rewrites messages or latest-message state.
+    if version < 1 {
+        tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 2147483647),
         identity TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, peer INTEGER NOT NULL,
@@ -60,9 +64,12 @@ fn initialize(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS messages_peer ON messages(kind,peer,timestamp,id);",
     )
     .map_err(db_error)?;
-    tx.execute_batch(include_str!("messages/latest.sql"))
+        tx.execute_batch(include_str!("messages/latest.sql"))
+            .map_err(db_error)?;
+    }
+    tx.execute_batch(include_str!("messages/queries.sql"))
         .map_err(db_error)?;
-    tx.pragma_update(None, "user_version", 1)
+    tx.pragma_update(None, "user_version", VERSION)
         .map_err(db_error)?;
     tx.commit().map_err(db_error)
 }
@@ -661,13 +668,15 @@ pub fn notify(
         event["post_type"] = "notice".into();
         event["notice_type"] = n.kind.into();
         if matches!(n.kind, "group_increase" | "group_decrease") {
-            event["operator_id"] = n
-                .operator
-                .as_deref()
-                .map(resolve)
-                .transpose()?
-                .unwrap_or(0)
-                .into();
+            let operator = match n.operator.as_deref().map(resolve).transpose() {
+                Ok(value) => value,
+                Err(e) if e.code == "ONEBOT_ID_UNRESOLVED" => None,
+                Err(e) => return Err(e),
+            };
+            event["operator_id"] = operator.unwrap_or(0).into();
+            if operator.is_none() {
+                event["operator_id_available"] = false.into();
+            }
         }
     }
     unique_notice(&conn, n.identity, event)

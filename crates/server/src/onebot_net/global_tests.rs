@@ -485,3 +485,18 @@ async fn global_only_changes_preserve_legacy_account_local_settings() {
     assert!(read_settings(&app, &record).unwrap()["legacy"] == legacy);
     app.close().await.unwrap();
 }
+
+#[test]
+fn offline_transports_do_not_distort_online_global_health() {
+    let result = global_connection_state(
+        &json!({"id":"shared","enabled":true}),
+        vec![
+            json!({"online":true,"connected":true,"state":"connected"}),
+            json!({"online":false,"connected":true,"state":"connected"}),
+        ],
+    );
+    assert_eq!(result["state"], "connected");
+    assert_eq!(result["healthy"], true);
+    assert_eq!(result["onlineCount"], 1);
+    assert_eq!(result["connectedCount"], 1);
+}

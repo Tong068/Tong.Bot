@@ -22,6 +22,19 @@ fn recent_parameters(p: &Value) -> Result<(u32, bool, bool), Value> {
     }
     Ok((count as u32, no_cache, local_only))
 }
+fn lifecycle_delay(name: &str, p: &Value) -> Result<Duration, Value> {
+    let delay = number(p, "delay", Some(0))?;
+    let limit = if name == "set_restart" { 60_000 } else { 60 };
+    if !(0..=limit).contains(&delay) {
+        return Err(bad());
+    }
+    Ok(if name == "set_restart" {
+        Duration::from_millis(delay as u64)
+    } else {
+        Duration::from_secs(delay as u64)
+    })
+}
+
 pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Result<Value, Value> {
     let manager = app.manager.as_ref().unwrap();
     let root = manager.root_for(r);
@@ -141,10 +154,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             Ok(json!({"db_key":key}))
         }
         "set_restart" | "bot_exit" => {
-            let delay = number(p, "delay", Some(0))?;
-            if !(0..=60).contains(&delay) {
-                return Err(bad());
-            }
+            let delay = lifecycle_delay(name, p)?;
             let restart = name == "set_restart";
             if restart {
                 std::env::current_exe()
@@ -177,8 +187,7 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
             }
             let stop = app.stop.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(250) + Duration::from_secs(delay as u64))
-                    .await;
+                tokio::time::sleep(Duration::from_millis(250) + delay).await;
                 stop.cancel();
             });
             Ok(Value::Null)
@@ -228,6 +237,29 @@ mod tests {
             json!({"count":10,"no_cache":true,"local_only":true}),
         ] {
             assert!(recent_parameters(&input).is_err(), "{input}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    #[test]
+    fn restart_delay_is_milliseconds_and_exit_keeps_its_extension_unit() {
+        assert_eq!(
+            lifecycle_delay("set_restart", &json!({"delay":2000})).unwrap(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            lifecycle_delay("set_restart", &json!({})).unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            lifecycle_delay("bot_exit", &json!({"delay":2})).unwrap(),
+            Duration::from_secs(2)
+        );
+        for delay in [json!(-1), json!(60001), Value::Null, json!(1.5)] {
+            assert!(lifecycle_delay("set_restart", &json!({"delay":delay})).is_err());
         }
     }
 }

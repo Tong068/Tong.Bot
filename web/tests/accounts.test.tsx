@@ -14,6 +14,23 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it.each([null, "SIGNING_SERVER_DISCONNECTED", "REGISTER_REJECTED"])("retries unfinished first login with fresh QR instead of restoring failed tickets (%s)", async error => {
+    const user = userEvent.setup();
+    const command = vi.spyOn(api, "command").mockResolvedValue(undefined);
+    const create = vi.spyOn(api, "create");
+    const remove = vi.spyOn(api, "deleteInstance");
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, pendingLogin: true, hasTickets: true, device: { ...instance.device, bound: true }, error }]} nodes={[]} loading={false} refresh={refresh} />);
+    expect(screen.queryByRole("button", { name: "启动 / 登录" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "二维码" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(screen.getByRole("dialog")).toHaveTextContent("无需创建新实例");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("无需重新获取二维码");
+    await user.click(dialog.getByRole("button", { name: "重新扫码登录" }));
+    expect(command).toHaveBeenCalledExactlyOnceWith("one", "renew-qr");
+    expect(create).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
   it('saves debug only for the selected online account without restarting either account', async () => {
     const user = userEvent.setup();
     const update = vi.spyOn(api, 'update').mockResolvedValue({ ...instance, packetDebug: true });

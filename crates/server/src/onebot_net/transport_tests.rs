@@ -105,13 +105,13 @@ async fn configuration_failure_restores_bound_listener_and_preserves_token() {
         .iter()
         .filter(|action| action["coverage"] == "部分支持")
         .collect();
-    assert_eq!(partial.len(), 0);
+    assert_eq!(partial.len(), 3);
     assert_eq!(
         partial
             .iter()
             .map(|action| 1 + action["aliases"].as_array().unwrap().len())
             .sum::<usize>(),
-        0
+        3
     );
     let action = |name: &str| {
         catalog

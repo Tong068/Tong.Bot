@@ -160,6 +160,31 @@ where
     Ok(member)
 }
 
+/// Compatibility defaults are applied only to final API output, after genuine
+/// profile/card enrichment. They are not persisted as observed QQ data.
+pub(super) fn member_defaults(mut member: Value) -> Value {
+    if let Some(fields) = member.as_object_mut() {
+        let mut unknown = Vec::new();
+        for (name, value) in [
+            ("sex", json!("unknown")),
+            ("age", json!(0)),
+            ("area", json!("")),
+            ("unfriendly", json!(false)),
+            ("card_changeable", json!(false)),
+            ("title_expire_time", json!(0)),
+        ] {
+            if !fields.contains_key(name) {
+                unknown.push(name);
+                fields.insert(name.into(), value);
+            }
+        }
+        if !unknown.is_empty() {
+            fields.insert("unknown_fields".into(), json!(unknown));
+        }
+    }
+    member
+}
+
 /// The OneBot profile contract requires these compatibility fields even when
 /// the remote profile omits the corresponding property. Keep this normalization
 /// at the action boundary so roster lookups can still represent unknown fields

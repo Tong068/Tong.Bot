@@ -1,0 +1,173 @@
+{
+  "baseline_runtime_commit": "d637326bf2efeb1c162fc4f910649735106fb5ce",
+  "environment": {
+    "os": "WSL2 Arch Linux x86_64",
+    "rust": "1.97.1",
+    "sqlite": "3.46.0",
+    "cpu": "Intel Core i5-12600KF",
+    "logical_cpus": 16,
+    "profile": "release (thin LTO)",
+    "fixture_storage": "Linux temporary directory",
+    "sqlite_cache_kib": 256,
+    "mmap_bytes": 0,
+    "warmup_rounds": 1,
+    "measured_rounds": 5,
+    "unit": "microseconds per batch of 32 API calls (16 hits, 16 misses)"
+  },
+  "original_before": {
+    "database_bytes": 59957248,
+    "group_sequence": {
+      "median_us": 919128,
+      "queries_per_sample": 32,
+      "samples_us": [
+        915382,
+        918026,
+        919128,
+        919234,
+        919436
+      ]
+    },
+    "load_us": 450307,
+    "observed_user": {
+      "median_us": 932050,
+      "queries_per_sample": 32,
+      "samples_us": [
+        923304,
+        927906,
+        932050,
+        935592,
+        938987
+      ]
+    },
+    "query_plans": [
+      [
+        "SEARCH messages USING INDEX messages_latest_order (kind=? AND peer=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ],
+      [
+        "SEARCH messages USING INDEX messages_latest_order (kind=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    ],
+    "rows_per_kind": 20000,
+    "schema_version": 1,
+    "text_bytes": 1024
+  },
+  "original_after": {
+    "database_bytes": 60690432,
+    "group_sequence": {
+      "median_us": 453,
+      "queries_per_sample": 32,
+      "samples_us": [
+        422,
+        441,
+        453,
+        522,
+        522
+      ]
+    },
+    "load_us": 540512,
+    "observed_user": {
+      "median_us": 431,
+      "queries_per_sample": 32,
+      "samples_us": [
+        427,
+        428,
+        431,
+        446,
+        477
+      ]
+    },
+    "query_plans": [
+      [
+        "SEARCH messages USING INDEX messages_group_sequence (peer=? AND <expr>=?)"
+      ],
+      [
+        "SEARCH messages USING INDEX messages_observed_user (<expr>=?)"
+      ]
+    ],
+    "rows_per_kind": 20000,
+    "schema_version": 2,
+    "text_bytes": 1024
+  },
+  "controlled_before": {
+    "database_bytes": 59957248,
+    "group_sequence": {
+      "median_us": 873005,
+      "queries_per_sample": 32,
+      "samples_us": [
+        851495,
+        863313,
+        873005,
+        878663,
+        885596
+      ]
+    },
+    "load_us": 467686,
+    "observed_user": {
+      "median_us": 907785,
+      "queries_per_sample": 32,
+      "samples_us": [
+        870505,
+        898142,
+        907785,
+        922560,
+        959728
+      ]
+    },
+    "query_plans": [
+      [
+        "SEARCH messages USING INDEX messages_latest_order (kind=? AND peer=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ],
+      [
+        "SEARCH messages USING INDEX messages_latest_order (kind=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    ],
+    "rows_per_kind": 20000,
+    "schema_version": 2,
+    "text_bytes": 1024,
+    "lookup_indexes": false,
+    "sqlite_version": "3.46.0"
+  },
+  "controlled_after": {
+    "database_bytes": 60690432,
+    "group_sequence": {
+      "median_us": 442,
+      "queries_per_sample": 32,
+      "samples_us": [
+        423,
+        439,
+        442,
+        584,
+        992
+      ]
+    },
+    "load_us": 520533,
+    "observed_user": {
+      "median_us": 411,
+      "queries_per_sample": 32,
+      "samples_us": [
+        408,
+        408,
+        411,
+        426,
+        456
+      ]
+    },
+    "query_plans": [
+      [
+        "SEARCH messages USING INDEX messages_group_sequence (peer=? AND <expr>=?)"
+      ],
+      [
+        "SEARCH messages USING INDEX messages_observed_user (<expr>=?)"
+      ]
+    ],
+    "rows_per_kind": 20000,
+    "schema_version": 2,
+    "text_bytes": 1024,
+    "lookup_indexes": true,
+    "sqlite_version": "3.46.0"
+  }
+}

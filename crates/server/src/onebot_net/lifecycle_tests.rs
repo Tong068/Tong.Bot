@@ -52,8 +52,30 @@ async fn reverse_connection(
     .unwrap()
 }
 
+async fn check_offline<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    socket
+        .send(WsMessage::Text(
+            json!({"action":"get_status","echo":"offline"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply.into_text().unwrap()).unwrap();
+    assert_eq!(reply["echo"], "offline");
+    assert_eq!(reply["data"]["online"], false);
+}
+
 #[tokio::test]
-async fn transports_follow_verified_generation_and_never_replay_offline_events() {
+async fn transports_survive_qq_disconnects_and_do_not_replay_before_activation() {
     let (_temp, app, record) = fixture().await;
     let reverse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let post_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -70,7 +92,6 @@ async fn transports_follow_verified_generation_and_never_replay_offline_events()
             event_types: ["notice".into()].into(),
             ..Settings::default()
         },
-        generation: None,
         running: None,
     };
     let events = app.events.scoped(&record.id.to_string());
@@ -134,38 +155,25 @@ async fn transports_follow_verified_generation_and_never_replay_offline_events()
         &adapter.running.as_ref().unwrap().stats
     ));
     no_connection(&reverse_listener).await;
-    // Even if a disconnect notification was lost, a new QQ generation closes
-    // both WebSockets and replaces all subscriptions and pending actions.
+    // QQ generations and offline transitions do not restart OneBot transports.
     adapter.reconcile(&app, &record, Some(2)).await;
-    let closed = tokio::time::timeout(Duration::from_secs(3), reverse.next())
-        .await
-        .unwrap();
-    assert!(closed.is_none_or(|result| result.is_err() || result.unwrap().is_close()));
-    let closed = tokio::time::timeout(Duration::from_secs(3), forward.next())
-        .await
-        .unwrap();
-    assert!(closed.is_none_or(|result| result.is_err() || result.unwrap().is_close()));
-    let mut reverse = reverse_connection(&reverse_listener).await;
     adapter.reconcile(&app, &record, None).await;
-    assert!(adapter.running.is_none());
+    assert!(Arc::ptr_eq(
+        &first,
+        &adapter.running.as_ref().unwrap().stats
+    ));
+    no_connection(&reverse_listener).await;
+    check_offline(&mut reverse).await;
+    check_offline(&mut forward).await;
+    // Explicit disabling still closes sockets and releases listeners.
+    adapter.stop().await;
     assert!(tokio::net::TcpStream::connect(http_addr).await.is_err());
     assert!(tokio::net::TcpStream::connect(ws_addr).await.is_err());
-    let closed = tokio::time::timeout(Duration::from_secs(3), reverse.next())
-        .await
-        .unwrap();
-    assert!(closed.is_none_or(|result| result.is_err() || result.unwrap().is_close()));
-    events.publish_onebot(&record.uin, json!({"post_type":"notice","offline":true}));
-    no_connection(&reverse_listener).await;
-    no_connection(&post_listener).await;
-    adapter.reconcile(&app, &record, Some(3)).await;
-    let _reverse = reverse_connection(&reverse_listener).await;
-    no_connection(&post_listener).await;
-    adapter.stop().await;
     app.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn watcher_closes_stale_connections_using_current_owner_state() {
+async fn watcher_preserves_enabled_connections_using_current_owner_state() {
     let (_temp, app, record) = fixture().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gate = app.connection_gate.lock().await;
@@ -186,20 +194,29 @@ async fn watcher_closes_stale_connections_using_current_owner_state() {
     .await
     .unwrap();
     let mut socket = reverse_connection(&listener).await;
-    // Model a connection surviving an offline transition. The watcher must
-    // close it even when the queued event describes the preceding online state.
+    // A stale online notification is just a wakeup. Current offline state must
+    // not disable an already enabled adapter or cause a new connection.
     app.events
         .scoped(&record.id.to_string())
         .publish("account", json!({"online":true,"generation":1}));
     drop(gate);
-    let closed = tokio::time::timeout(Duration::from_secs(3), socket.next())
+    socket
+        .send(WsMessage::Text(
+            json!({"action":"get_status"}).to_string().into(),
+        ))
         .await
         .unwrap();
-    assert!(closed.is_none_or(|result| result.is_err() || result.unwrap().is_close()));
+    let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply.into_text().unwrap()).unwrap();
+    assert_eq!(reply["data"]["online"], false);
     assert!(
         app.adapters.entries.lock().await[&record.id]["reverse"]
             .running
-            .is_none()
+            .is_some()
     );
     no_connection(&listener).await;
     // Shutdown must not wait forever for a concurrent configuration writer.
@@ -255,5 +272,57 @@ async fn offline_configuration_and_restore_do_not_bind_or_dial() {
     app.manager().unwrap().delete(record.id).await.unwrap();
     no_connection(&listener).await;
     assert!(app.adapters.entries.lock().await.is_empty());
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_listener_can_recover_and_identity_changes_revoke_old_sockets() {
+    let (_temp, app, record) = fixture().await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let mut adapter = Adapter {
+        settings: Settings {
+            ws: true,
+            ws_listen: Some(addr),
+            event_types: ["notice".into()].into(),
+            ..Settings::default()
+        },
+        running: None,
+    };
+    adapter.reconcile(&app, &record, Some(1)).await;
+    assert_eq!(
+        *adapter
+            .running
+            .as_ref()
+            .unwrap()
+            .stats
+            .last_error
+            .lock()
+            .unwrap(),
+        Some("ONEBOT_BIND_FAILED")
+    );
+    drop(occupied);
+    adapter.reconcile(&app, &record, Some(1)).await;
+    assert!(adapter.running.as_ref().unwrap().ws_addr.is_some());
+    for reason in ["pending", "transfer", "identity"] {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        check_offline(&mut socket).await;
+        let mut changed = record.clone();
+        match reason {
+            "pending" => changed.pending_login = true,
+            "transfer" => changed.transfer_suspended = true,
+            _ => changed.uin = "87654321".into(),
+        }
+        adapter.reconcile(&app, &changed, None).await;
+        assert!(adapter.running.is_none());
+        let closed = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap();
+        assert!(closed.is_none_or(|item| item.is_err() || item.unwrap().is_close()));
+        adapter.reconcile(&app, &record, Some(1)).await;
+    }
+    adapter.stop().await;
     app.close().await.unwrap();
 }

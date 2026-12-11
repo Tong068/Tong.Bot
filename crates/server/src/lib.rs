@@ -11,6 +11,14 @@ mod static_ui;
 pub fn onebot_catalog() -> Value {
     onebot::catalog()
 }
+/// Generated paging fixture; absent from normal production builds.
+#[cfg(feature = "synthetic-peer")]
+pub fn synthetic_history_profile(
+    count: u32,
+    text_bytes: usize,
+) -> impl std::future::Future<Output = Result<Value, Value>> {
+    onebot::profile_history(count, text_bytes)
+}
 use axum::{
     Json, Router,
     body::{Bytes, to_bytes},
@@ -84,6 +92,8 @@ impl From<Error> for ApiError {
                 | "SIGNING_SERVER_TIMEOUT" => 503,
                 "SESSION_STORE_BUSY"
                 | "ACCOUNT_ALREADY_RUNNING"
+                | "ACCOUNT_ALREADY_ONLINE"
+                | "ACCOUNT_LOGIN_IN_PROGRESS"
                 | "LOGIN_QR_REQUIRED"
                 | "ACCOUNT_ALREADY_EXISTS"
                 | "ACCOUNT_DEVICE_ALREADY_EXISTS"

@@ -22,6 +22,18 @@ describe('bounded live stream', () => {
     store.accept(event(2200)); store.flush(); expect(store.snapshot().droppedLogs).toBe(200);
     store.accept(event(2203)); expect(store.snapshot().gap).toContain('2201–2202'); store.stop();
   });
+  it('reaccepts a legacy log after its cached key leaves the bounded window', () => {
+    const store = new LiveStore();
+    for (let sequence = 1; sequence <= LOG_LIMIT; sequence++) store.accept(event(sequence));
+    store.flush();
+    const evicted = event(1).data as import('../src/types').QqLog;
+    store.accept(event(LOG_LIMIT + 1)); store.flush();
+    store.accept({ ...event(LOG_LIMIT + 2), data: evicted }); store.flush();
+    expect(store.snapshot().logs).toHaveLength(LOG_LIMIT);
+    expect(store.snapshot().droppedLogs).toBe(2);
+    expect(store.snapshot().logs.at(-1)?.summary).toBe(evicted.summary);
+    store.stop();
+  });
   it('resets the cursor on server restart and accepts new low sequence numbers', () => {
     const store = new LiveStore(); store.accept(event(200)); store.flush();
     store.accept({ ...event(0, 'stream_reset'), data: { code: 'invalid_cursor' } });
