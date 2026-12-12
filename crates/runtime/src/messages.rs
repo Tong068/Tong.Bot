@@ -218,6 +218,10 @@ fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Valu
     }
     if let Some(role) = m.sender_role {
         sender["role"] = role.into();
+        if let Some((is_owner, is_admin)) = crate::core::contacts::role_flags(role) {
+            sender["is_owner"] = is_owner.into();
+            sender["is_admin"] = is_admin.into();
+        }
     }
     let mut event = json!({"post_type":"message","message_type":m.kind,"sub_type":if m.kind=="group"{"normal"}else if m.temporary_group_uin.is_some(){"group"}else{"friend"},
         "self_id":owner,"user_id":user,"sender":sender,"time":number(&m.time_seconds)?,"font":0,

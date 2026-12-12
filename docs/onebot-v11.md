@@ -65,6 +65,9 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 
 - 群荣誉接受 `all/talkative/performer/legend/strong_newbie/emotion`，仍取决于真实 Web 会话及权限。
 - 成员输出补齐 `sex/age/area/unfriendly/card_changeable/title_expire_time`。未知字段使用兼容默认值并以扩展 `unknown_fields` 标记，不持久化为真实资料；单成员补充信息优先。
+- 成员 API 和已解析的群消息发送者额外提供 `is_owner` / `is_admin`，仅由真实 `role` 派生；群主同时具有管理员权限，角色未知时不伪造标志。上层框架仍需把成员 API 和消息中的角色正确写入自己的成员缓存。
+- 群详情兼容数字群主 QQ 与 `owner_uid`，优先使用已有真实身份或成员名单，必要时进行有界 UID 查询补出 `owner_id`。补充查询失败时保留群资料，并返回 `owner_id_available=false` 和 `owner_error`，不使用假群主账号。
+- 群人数上限优先采用 NT 群列表，旧群详情作为回退；`max_member_count_source` 和 `max_member_count_available` 标明来源及可用性。真实接口若报告现有人数超过上限，会保留原值并标记 `member_count_exceeds_max`，不猜测 1000/2000 等容量。群详情另提供头像 URL、群备注别名以及服务端实际返回的全群/本人禁言时间戳。
 - `set_restart.delay` 为毫秒（0–60000），立即返回 `status=async, retcode=1`，保留 `echo`。
 - `set_group_leave.is_dismiss=true` 明确返回 `GROUP_DISMISS_UNSUPPORTED`；`false` 走普通退群，不忽略解散参数、不冒充成功。
 - `get_image.file` / 未转换的 `get_record.file` 仍为资源 URL，而非标准本地路径；语音转换以 `converted_file` 上传句柄扩展返回。这三项动作标记为部分支持。媒体工具、旧匿名功能及部分发送段仍有限制，见矩阵。

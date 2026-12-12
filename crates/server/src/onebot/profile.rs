@@ -164,6 +164,14 @@ where
 /// profile/card enrichment. They are not persisted as observed QQ data.
 pub(super) fn member_defaults(mut member: Value) -> Value {
     if let Some(fields) = member.as_object_mut() {
+        if let Some((is_owner, is_admin)) = fields
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(super::core::contacts::role_flags)
+        {
+            fields.insert("is_owner".into(), is_owner.into());
+            fields.insert("is_admin".into(), is_admin.into());
+        }
         let mut unknown = Vec::new();
         for (name, value) in [
             ("sex", json!("unknown")),

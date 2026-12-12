@@ -285,7 +285,7 @@ pub fn profile_response(data: &[u8], uin: u32) -> Result<Value> {
     Ok(out)
 }
 pub fn group_detail_request(group: u32) -> Vec<u8> {
-    let mut flags: Vec<u8> = [1, 2, 5, 6, 7, 10, 21, 22, 23, 45, 56, 101, 82, 83]
+    let mut flags: Vec<u8> = [1, 2, 5, 6, 7, 10, 21, 22, 23, 45, 46, 56, 101, 82, 83]
         .into_iter()
         .flat_map(|n| uint(n, 1))
         .collect();
@@ -306,10 +306,33 @@ pub fn group_detail_request(group: u32) -> Vec<u8> {
 pub fn group_detail_response(data: &[u8], group: u32, now: u64) -> Result<Value> {
     let f = group_detail_fields(data, group)?;
     let mut out = json!({"group_id":group});
+    // D88DGroupInfo.1 is an unsigned UIN in the legacy schema, but NT
+    // responses can carry a UID string. Keep the two identity namespaces.
+    match codec::unique(&f, 1)? {
+        Some(codec::Value::UInt(value)) => {
+            let owner = u32::try_from(*value).map_err(|_| Error {
+                code: "CONTACT_NUMBER_INVALID",
+            })?;
+            if owner > 0 {
+                out["owner_id"] = owner.into();
+            }
+        }
+        Some(codec::Value::Bytes(_)) => {
+            let uid = text(&f, 1)?;
+            if !uid.is_empty() {
+                out["owner_uid"] = uid.into();
+            }
+        }
+        None => {}
+        _ => {
+            return Err(Error {
+                code: "PROTO_WIRE_MISMATCH",
+            });
+        }
+    }
     for (tag, name) in [
         (15, "group_name"),
         (16, "group_memo"),
-        (1, "owner_uid"),
         (24, "question"),
         (25, "answer"),
     ] {
@@ -327,6 +350,7 @@ pub fn group_detail_response(data: &[u8], group: u32, now: u64) -> Result<Value>
         (23, "last_message_time"),
         (29, "max_admin_count"),
         (45, "shut_up_timestamp"),
+        (46, "shut_up_me_timestamp"),
         (56, "privilege_flag"),
         (101, "group_flag_ext4"),
         (82, "no_finger_open"),
@@ -337,6 +361,7 @@ pub fn group_detail_response(data: &[u8], group: u32, now: u64) -> Result<Value>
         }
     }
     if let Some(timestamp) = codec::scalar(&f, 45)? {
+        out["shut_up_all_timestamp"] = timestamp.into();
         out["group_all_shut"] = if timestamp > now { -1 } else { 0 }.into();
     }
     Ok(out)

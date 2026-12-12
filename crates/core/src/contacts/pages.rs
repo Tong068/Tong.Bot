@@ -316,7 +316,10 @@ pub fn members_page(data: &[u8], group: u32) -> Result<(Vec<Member>, Vec<u8>)> {
             shut_up_timestamp: number(&row, 102)?,
         });
     }
-    Ok((members, text(&page, 15)?.into_bytes()))
+    Ok((
+        members,
+        codec::blob(&page, 15)?.unwrap_or_default().to_vec(),
+    ))
 }
 
 pub fn robot_ranges_request() -> Vec<u8> {

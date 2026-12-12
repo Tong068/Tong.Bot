@@ -131,3 +131,88 @@ fn transcription_replies_require_scene_nonce_and_bounded_business_code() {
         assert!(interactions::transcription_reply(&[], group, 7).is_err());
     }
 }
+
+#[test]
+fn group_owner_accepts_legacy_uin_and_nt_uid_without_mixing_namespaces() {
+    let reply = |fields| b(4, b(1, [u(1, 678084844), b(3, fields)].concat()));
+    let numeric =
+        contacts::group_detail_response(&reply(u(1, 2339890945)), 678084844, 100).unwrap();
+    assert_eq!(numeric["owner_id"], 2339890945u64);
+    assert!(numeric.get("owner_uid").is_none());
+    let uid = contacts::group_detail_response(&reply(b(1, "u_owner")), 678084844, 100).unwrap();
+    assert_eq!(uid["owner_uid"], "u_owner");
+    assert!(uid.get("owner_id").is_none());
+    for fields in [u(1, 0), b(1, "")] {
+        let unknown = contacts::group_detail_response(&reply(fields), 678084844, 100).unwrap();
+        assert!(unknown.get("owner_id").is_none());
+        assert!(unknown.get("owner_uid").is_none());
+    }
+    for fields in [
+        u(1, u32::MAX as u64 + 1),
+        b(1, [0xff]),
+        [u(1, 42), b(1, "u_other")].concat(),
+    ] {
+        assert!(contacts::group_detail_response(&reply(fields), 678084844, 100).is_err());
+    }
+}
+
+#[test]
+fn group_detail_requests_and_exposes_both_real_mute_timestamps() {
+    use tong_core::codec;
+    let request = contacts::group_detail_request(42);
+    let envelope = codec::decode(&request, 16).unwrap();
+    let body = codec::decode(codec::blob(&envelope, 4).unwrap().unwrap(), 16).unwrap();
+    let item = codec::decode(codec::blob(&body, 2).unwrap().unwrap(), 16).unwrap();
+    let flags = codec::decode(codec::blob(&item, 2).unwrap().unwrap(), 64).unwrap();
+    for tag in [1, 5, 6, 45, 46] {
+        assert_eq!(codec::scalar(&flags, tag).unwrap(), Some(1));
+    }
+    let reply = b(
+        4,
+        b(
+            1,
+            [u(1, 42), b(3, [u(45, 110), u(46, 120)].concat())].concat(),
+        ),
+    );
+    let info = contacts::group_detail_response(&reply, 42, 100).unwrap();
+    assert_eq!(info["shut_up_timestamp"], 110);
+    assert_eq!(info["shut_up_all_timestamp"], 110);
+    assert_eq!(info["shut_up_me_timestamp"], 120);
+    assert_eq!(info["group_all_shut"], -1);
+}
+
+#[test]
+fn compatibility_permission_flags_require_a_known_role() {
+    for (role, expected) in [
+        ("owner", (true, true)),
+        ("admin", (false, true)),
+        ("member", (false, false)),
+    ] {
+        assert_eq!(contacts::role_flags(role), Some(expected));
+    }
+    for role in ["", "unknown", "administrator"] {
+        assert_eq!(contacts::role_flags(role), None);
+    }
+}
+
+#[test]
+fn group_member_cookie_round_trips_opaque_non_utf8_bytes() {
+    use tong_core::codec;
+    let cookie = [0xff, 0, 0x80, 1, 0xa0];
+    let body = b(
+        4,
+        [
+            u(1, 42),
+            b(2, [b(1, u(4, 2339890945)), u(107, 2)].concat()),
+            b(15, cookie),
+        ]
+        .concat(),
+    );
+    let (members, next) = contacts::members_page(&body, 42).unwrap();
+    assert_eq!(members[0].role, "admin");
+    assert_eq!(next, cookie);
+    let request = contacts::members_request(42, &next);
+    let envelope = codec::decode(&request, 16).unwrap();
+    let payload = codec::decode(codec::blob(&envelope, 4).unwrap().unwrap(), 16).unwrap();
+    assert_eq!(codec::blob(&payload, 15).unwrap().unwrap(), cookie);
+}

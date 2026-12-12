@@ -701,6 +701,15 @@ fn member_row(group: u32, m: &core::contacts::Member, ranges: &[(u32, u32)]) -> 
     value
 }
 
+fn member_list(group: u32, members: &[core::contacts::Member], ranges: &[(u32, u32)]) -> Value {
+    Value::Array(
+        members
+            .iter()
+            .map(|member| profile::member_defaults(member_row(group, member, ranges)))
+            .collect(),
+    )
+}
+
 /// The same real, bounded roster lookup used for incoming group messages.
 /// Cache misses do not silently omit a readable role on self-sent events.
 pub(super) struct MemberIdentity {
@@ -746,6 +755,9 @@ pub(super) async fn local_sender(account: &Account, uin: u32) -> Value {
     sender
 }
 fn merge_group_detail(detail: &Value, base: Option<Value>) -> Result<Value, Value> {
+    let nt_max = base
+        .as_ref()
+        .and_then(|value| value["max_member_count"].as_u64());
     let mut result = base.unwrap_or_else(|| json!({}));
     for (key, value) in detail.as_object().ok_or_else(bad)? {
         result[key] = value.clone();
@@ -757,6 +769,27 @@ fn merge_group_detail(detail: &Value, base: Option<Value>) -> Result<Value, Valu
         || result["max_member_count"].as_u64().is_none()
     {
         return Err(failed(100, "GROUP_DETAIL_FIELDS_UNAVAILABLE"));
+    }
+    let count = result["member_count"].as_u64().unwrap();
+    let detail_max = result["max_member_count"].as_u64().unwrap();
+    // Prefer the NT list's current tier; do not infer a limit from population.
+    let capacity = nt_max
+        .filter(|max| *max > 0)
+        .map(|max| (max, "nt_group_list"))
+        .or_else(|| (detail_max > 0).then_some((detail_max, "group_detail")));
+    if let Some((max, source)) = capacity {
+        result["max_member_count"] = max.into();
+        result["max_member_count_available"] = true.into();
+        result["max_member_count_source"] = source.into();
+        result["member_count_exceeds_max"] = (count > max).into();
+    } else {
+        result["max_member_count_available"] = false.into();
+    }
+    if let Some(group) = result["group_id"].as_u64() {
+        result["avatar_url"] = format!("https://p.qlogo.cn/gh/{group}/{group}/0").into();
+    }
+    if let Some(remark) = result["group_remark"].as_str() {
+        result["remark_name"] = remark.to_owned().into();
     }
     Ok(result)
 }
@@ -1282,12 +1315,7 @@ async fn execute(
                 .await
                 .map(profile::member_defaults)
             } else {
-                Ok(Value::Array(
-                    members
-                        .iter()
-                        .map(|m| profile::member_defaults(member_row(group, m, robot_ranges)))
-                        .collect(),
-                ))
+                Ok(member_list(group, members, robot_ranges))
             }
         }
         Handler::ObservedUser => {
@@ -1487,6 +1515,10 @@ async fn execute(
                 }
                 sender["card"] = identity.card.into();
                 sender["role"] = identity.role.into();
+                if let Some((is_owner, is_admin)) = core::contacts::role_flags(identity.role) {
+                    sender["is_owner"] = is_owner.into();
+                    sender["is_admin"] = is_admin.into();
+                }
             } else if !private {
                 sender["card"] = String::new().into();
             }
@@ -1967,3 +1999,6 @@ mod tests {
 
 #[cfg(test)]
 mod standard_tests;
+
+#[cfg(test)]
+mod group_compat_tests;
