@@ -1,0 +1,416 @@
+//! Real SSO/roster/message pipeline regressions. No external QQ or Sign service.
+use super::synthetic_peer::{request, response};
+use super::*;
+use crate::core::codec::{bytes as b, uint as u};
+use crate::roster::Snapshot;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+
+const OWNER: &str = "12345678";
+const GROUP: u32 = 123456;
+const ADMIN: u32 = 2339890945;
+const GROUP_OWNER: u32 = 2339890946;
+const MEMBER: u32 = 2339890947;
+
+async fn start_account(
+    address: std::net::SocketAddr,
+    events: Events,
+) -> (
+    tempfile::TempDir,
+    Arc<Account>,
+    CancellationToken,
+    JoinHandle<Result<()>>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/account");
+    let store = Store::acquire(&root).unwrap();
+    let mut value = super::session_tests::session_fixture();
+    value["d2Key"] = hex::encode([9u8; 16]).into();
+    value["ticketTlvs"]["773"] = value["d2Key"].clone();
+    value["signingMode"] = 0.into();
+    let session = Session::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut device = crate::device::Device::generate("synthetic-kernel").unwrap();
+    device.device_id = session.device_id.clone();
+    device.device_name = session.device_name.clone();
+    store
+        .write("device.json", &serde_json::to_vec(&device).unwrap())
+        .unwrap();
+    drop(store);
+    let mut account = Account::new(root, events, true);
+    Arc::get_mut(&mut account).unwrap().address = address.to_string();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let this = account.clone();
+    let running = tokio::spawn(async move {
+        let store = Store::acquire(&this.root).unwrap();
+        this.status.lock().await.running = true;
+        this.run(session, &store, &cancel, None, None).await
+    });
+    timeout(Duration::from_secs(5), async {
+        while !account.status().await.online {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (temp, account, stop, running)
+}
+
+async fn handshake(listener: TcpListener) -> TcpStream {
+    let (mut peer, _) = listener.accept().await.unwrap();
+    for command in [sso::ALIVE, sso::REGISTER, sso::D2_HEARTBEAT] {
+        let (seq, actual) = request(&mut peer).await;
+        assert_eq!(actual, command);
+        let body = match command {
+            sso::ALIVE => 4u32.to_be_bytes().to_vec(),
+            sso::REGISTER => [u(1, 0), u(4, 120)].concat(),
+            _ => u(3, 120),
+        };
+        reply(&mut peer, command, seq, body).await;
+    }
+    peer
+}
+
+async fn reply(peer: &mut TcpStream, command: &str, seq: u32, body: Vec<u8>) {
+    peer.write_all(&response(command, seq, body, OWNER))
+        .await
+        .unwrap();
+}
+
+fn roster(admin_role: u64) -> Vec<u8> {
+    let mut page = u(1, GROUP.into());
+    for (user, uid, role) in [
+        (ADMIN, "u_admin", admin_role),
+        (GROUP_OWNER, "u_group_owner", 1),
+        (MEMBER, "u_member", 0),
+    ] {
+        page.extend(b(
+            2,
+            [
+                b(1, [u(4, user.into()), b(2, uid)].concat()),
+                b(10, "真实昵称"),
+                b(11, b(2, "名单名片")),
+                u(107, role),
+                u(100, 100),
+                u(101, 101),
+            ]
+            .concat(),
+        ));
+    }
+    b(4, page)
+}
+
+fn robots() -> Vec<u8> {
+    b(
+        4,
+        b(
+            5,
+            [u(1, 1), b(2, [u(1, 10000), u(2, 10001)].concat())].concat(),
+        ),
+    )
+}
+
+fn push(sequence: u64, user: u32, uid: &str) -> Vec<u8> {
+    let raw = [
+        b(
+            1,
+            [
+                u(1, user.into()),
+                b(2, uid),
+                b(8, [u(1, GROUP.into()), b(4, "推送名片")].concat()),
+            ]
+            .concat(),
+        ),
+        b(
+            2,
+            [u(1, 82), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
+        ),
+        b(3, b(1, b(2, b(1, b(1, "权限测试"))))),
+    ]
+    .concat();
+    [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat()
+}
+
+fn demotion() -> Vec<u8> {
+    let raw = [
+        b(2, [u(1, 44), u(6, 100)].concat()),
+        b(
+            3,
+            b(
+                2,
+                [u(1, GROUP.into()), b(4, b(1, b(1, "u_admin")))].concat(),
+            ),
+        ),
+    ]
+    .concat();
+    [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_sender_roles_survive_bursts_member_info_and_admin_demotion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let events = Events::new();
+    let mut output = events.onebot_events(OWNER);
+    let (demote_tx, demote_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut peer = handshake(listener).await;
+        // More than the former 32-waiter limit; the duplicate also needs an ACK.
+        let mut frames = Vec::new();
+        for sequence in 1..=40 {
+            frames.extend(response(
+                sso::PUSH,
+                sequence as u32 + 100,
+                push(sequence, ADMIN, "u_admin"),
+                OWNER,
+            ));
+        }
+        frames.extend(response(
+            sso::PUSH,
+            141,
+            push(41, GROUP_OWNER, "u_group_owner"),
+            OWNER,
+        ));
+        frames.extend(response(
+            sso::PUSH,
+            142,
+            push(42, MEMBER, "u_member"),
+            OWNER,
+        ));
+        frames.extend(response(sso::PUSH, 101, push(1, ADMIN, "u_admin"), OWNER));
+        peer.write_all(&frames).await.unwrap();
+        let mut acks = 0;
+        let mut members = None;
+        let mut ranges = false;
+        while acks < 43 || members.is_none() || !ranges {
+            let (seq, command) = request(&mut peer).await;
+            match command.as_str() {
+                sso::ACK => {
+                    acks += 1;
+                    reply(&mut peer, sso::ACK, seq, vec![]).await;
+                }
+                core::contacts::MEMBERS => assert!(
+                    members.replace(seq).is_none(),
+                    "same-group reads must coalesce"
+                ),
+                core::contacts::ROBOT_RANGES => {
+                    assert!(!ranges);
+                    ranges = true;
+                    reply(&mut peer, &command, seq, robots()).await;
+                }
+                _ => panic!("unexpected request: {command}"),
+            }
+        }
+        // Waiting for roles must not prevent any push ACK from being written.
+        reply(
+            &mut peer,
+            core::contacts::MEMBERS,
+            members.unwrap(),
+            roster(2),
+        )
+        .await;
+        let (seq, command) = request(&mut peer).await;
+        assert_eq!(command, core::contacts::MEMBER_CARD);
+        reply(
+            &mut peer,
+            &command,
+            seq,
+            b(3, [u(1, ADMIN.into()), u(27, 1)].concat()),
+        )
+        .await;
+        reply(&mut peer, sso::PUSH, 143, push(43, ADMIN, "u_admin")).await;
+        let (seq, command) = request(&mut peer).await;
+        assert_eq!(
+            command,
+            sso::ACK,
+            "member-info query must leave the roster cached"
+        );
+        reply(&mut peer, &command, seq, vec![]).await;
+        demote_rx.await.unwrap();
+        reply(&mut peer, sso::PUSH, 200, demotion()).await;
+        reply(&mut peer, sso::PUSH, 144, push(44, ADMIN, "u_admin")).await;
+        let mut acks = 0;
+        let mut refreshed = false;
+        while acks < 2 || !refreshed {
+            let (seq, command) = request(&mut peer).await;
+            match command.as_str() {
+                sso::ACK => {
+                    acks += 1;
+                    reply(&mut peer, &command, seq, vec![]).await;
+                }
+                core::contacts::MEMBERS => {
+                    assert!(!refreshed, "one fresh read after demotion");
+                    refreshed = true;
+                    reply(&mut peer, &command, seq, roster(0)).await;
+                }
+                _ => panic!("unexpected request after demotion: {command}"),
+            }
+        }
+        done_rx.await.unwrap();
+    });
+    let (_temp, account, stop, running) = start_account(address, events).await;
+    let _cancel_on_drop = stop.clone().drop_guard();
+    for sequence in 1..=42 {
+        let event = timeout(Duration::from_secs(8), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["message_seq"], sequence);
+        assert_eq!(
+            event["sender"]["role"],
+            match sequence {
+                41 => "owner",
+                42 => "member",
+                _ => "admin",
+            }
+        );
+        assert_eq!(event["sender"]["card"], "推送名片");
+        assert_eq!(event["sender"]["nickname"], "真实昵称");
+        let stored =
+            crate::messages::get(&account.root, event["message_id"].as_i64().unwrap()).unwrap();
+        assert_eq!(stored["sender"], event["sender"]);
+    }
+    let epoch = account
+        .cache_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let response = account
+        .request(
+            core::contacts::MEMBER_CARD.into(),
+            core::contacts::member_card_request(GROUP, ADMIN).unwrap(),
+        )
+        .await
+        .unwrap();
+    core::contacts::member_card_response(&response.body, ADMIN).unwrap();
+    assert_eq!(
+        account
+            .cache_epoch
+            .load(std::sync::atomic::Ordering::SeqCst),
+        epoch
+    );
+    let event = timeout(Duration::from_secs(5), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["message_seq"], 43);
+    assert_eq!(event["sender"]["role"], "admin");
+    demote_tx.send(()).unwrap();
+    let notice = timeout(Duration::from_secs(5), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice["notice_type"], "group_admin");
+    assert_eq!(notice["sub_type"], "unset");
+    let event = timeout(Duration::from_secs(5), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["message_seq"], 44);
+    assert_eq!(
+        event["sender"]["role"], "member",
+        "a revoked admin must not retain admin permissions"
+    );
+    let stored =
+        crate::messages::get(&account.root, event["message_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(stored["sender"]["role"], "member");
+    assert!(
+        output.try_recv().is_err(),
+        "duplicate push must not republish"
+    );
+    done_tx.send(()).unwrap();
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_sender_retries_a_roster_invalidated_during_the_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (reading_tx, reading_rx) = tokio::sync::oneshot::channel();
+    let (changed_tx, changed_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut peer = handshake(listener).await;
+        let mut members = None;
+        let mut ranges = false;
+        while members.is_none() || !ranges {
+            let (seq, command) = request(&mut peer).await;
+            match command.as_str() {
+                core::contacts::MEMBERS => {
+                    assert!(members.replace(seq).is_none());
+                }
+                core::contacts::ROBOT_RANGES => {
+                    ranges = true;
+                    reply(&mut peer, &command, seq, robots()).await;
+                }
+                _ => panic!("unexpected request: {command}"),
+            }
+        }
+        reading_tx.send(()).unwrap();
+        changed_rx.await.unwrap();
+        reply(
+            &mut peer,
+            core::contacts::MEMBERS,
+            members.unwrap(),
+            roster(2),
+        )
+        .await;
+        let (seq, command) = request(&mut peer).await;
+        assert_eq!(
+            command,
+            core::contacts::MEMBERS,
+            "stale result must be discarded and retried"
+        );
+        reply(&mut peer, &command, seq, roster(0)).await;
+        tokio::select! { biased;
+            _ = done_rx => {},
+            (_, command) = request(&mut peer) => panic!("unexpected repeated roster query: {command}"),
+        }
+    });
+    let (_temp, account, stop, running) = start_account(address, Events::new()).await;
+    let _cancel_on_drop = stop.clone().drop_guard();
+    let lookup = account.member_roster(GROUP, ADMIN);
+    tokio::pin!(lookup);
+    tokio::select! {
+        _ = reading_rx => {},
+        result = &mut lookup => panic!("lookup returned before response: {}", result.is_ok()),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("lookup did not start"),
+    }
+    account
+        .cache_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    changed_tx.send(()).unwrap();
+    let snapshot = timeout(Duration::from_secs(5), &mut lookup)
+        .await
+        .unwrap()
+        .unwrap();
+    let Snapshot::Members { members, .. } = snapshot.as_ref() else {
+        panic!("wrong snapshot")
+    };
+    assert_eq!(
+        members.iter().find(|m| m.user_id == ADMIN).unwrap().role,
+        "member"
+    );
+    let cached = account
+        .cached_roster(crate::roster::Kind::Members(GROUP), Some(ADMIN))
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&snapshot, &cached),
+        "fresh snapshot must survive the epoch transition"
+    );
+    for _ in 0..3 {
+        let result = timeout(
+            Duration::from_secs(1),
+            account.member_roster(GROUP, MEMBER + 1),
+        )
+        .await
+        .expect("a complete cached list must also preserve member absence");
+        assert_eq!(result.err().unwrap().code, "MEMBER_NOT_IN_ROSTER");
+    }
+    done_tx.send(()).unwrap();
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    peer.await.unwrap();
+}

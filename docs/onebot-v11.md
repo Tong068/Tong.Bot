@@ -47,7 +47,7 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 | `request` | `friend`、`group`(add/invite) | `flag` 可用于申请处理；好友附言保留推送值，群申请 `comment` 暂为空 |
 | `meta_event` | HTTP POST：`lifecycle/enable`、`disable`；正/反向 WS：`lifecycle/connect`；两者都有 `heartbeat` | `status` 与 `get_status` 同源，`interval` 为毫秒 |
 
-`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认只读缓存，名单未命中时消息照常入库投递——`card` 保留推送中的群名片，`nickname` 回退为该群名片，`role` 缺省而不猜测，消息投递不会为补全字段等待 QQ。可在账号配置中关闭“群消息 sender 优先使用缓存”；关闭后名单未命中会实时读取一次，最多等待 2 秒。名单命中后缓存 60 秒。
+`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认优先复用有效缓存；首次消息、缓存过期、重连或权限变更导致名单未命中时，会自动读取真实名单，在补全 `sender.role` 后入库投递。同一群的并发读取合并，整体最多等待 20 秒，期间 QQ 心跳、消息 ACK 和控制推送继续处理。成员/历史等只读查询不会误清名单缓存；管理员升降、成员进出和可能修改名单的请求仍使旧缓存失效，不用过期权限填充角色。可在账号配置中关闭“群消息 sender 优先使用缓存”，关闭后每次补全都请求新名单。有效名单仍缓存 60 秒；无法读取、成员缺失或连接中断时保留消息、记录警告，`role` 缺省而不猜测，`card` 保留推送值，`nickname` 回退为该群名片。
 
 当前不产生的标准事件：`group_upload`（群文件上传）、`group_ban`（群禁言）、`friend_add`、`notify/honor`、`notify/lucky_king`。这些通知尚缺 QQ 推送解码，未实现前不伪造。目标 UID 无法解析为数字 QQ 时不产生对应通知/请求；操作者未知不再丢弃已识别目标的事件。匿名群消息未解码，`anonymous` 为 `null`。
 

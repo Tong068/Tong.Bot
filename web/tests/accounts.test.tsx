@@ -43,6 +43,8 @@ describe('account login and deletion', () => {
     const checkbox = screen.getByRole('checkbox', { name: 'Debug：记录此账号完整收发包' });
     expect(checkbox).not.toBeChecked(); expect(checkbox).toBeEnabled();
     expect(screen.getByRole('checkbox', { name: '群消息 sender 优先使用缓存' })).toBeChecked();
+    expect(screen.getByRole('dialog')).toHaveTextContent('补全 sender.role 后再推送');
+    expect(screen.getByRole('dialog')).toHaveTextContent('不猜测角色');
     checkbox.focus(); await user.keyboard(' ');
     expect(checkbox).toBeChecked(); expect(update).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '保存配置' }));
