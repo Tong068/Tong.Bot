@@ -1,0 +1,97 @@
+{
+  "date": "2026-12-11",
+  "command": "cargo build --locked --release -p tong-server -p tong-media-tool",
+  "environment": {
+    "os": "WSL/Linux",
+    "arch": "x86_64",
+    "rust": "1.97.1",
+    "logical_cpus": 16,
+    "source_filesystem": "Windows drive mounted at /mnt/d (9p)",
+    "new_intermediate_filesystem": "Linux native ext4 under CARGO_HOME"
+  },
+  "method": {
+    "runs": 5,
+    "warmup_per_variant": 1,
+    "baseline_override": "cargo --config 'build.build-dir=\"{workspace-root}/target\"' build --locked --release -p tong-server -p tong-media-tool",
+    "optimized_command_unchanged": true,
+    "all_measured_warm_runs_recompiled": false,
+    "wall_clock": "Python time.perf_counter inside WSL; process startup included, wsl.exe startup excluded"
+  },
+  "prewarmed_repeat": {
+    "before_seconds": [
+      5.471547003000001,
+      5.484190817000002,
+      5.473308484,
+      5.8154550050000005,
+      6.115921995000001
+    ],
+    "after_seconds": [
+      1.9222914349999982,
+      1.9069057940000036,
+      1.9260608490000024,
+      1.8990076540000018,
+      1.9430388049999934
+    ],
+    "before_median_seconds": 5.484190817000002,
+    "after_median_seconds": 1.9222914349999982,
+    "speedup": 2.8529445208707425
+  },
+  "first_intermediate_cache_fill": {
+    "samples_per_variant": 1,
+    "before_seconds": 123.863,
+    "after_seconds": 103.0010957,
+    "speedup": 1.2025406055947423,
+    "extra_flag": "--timings",
+    "note": "Not a cold-machine benchmark; existing registry and OS file caches were retained."
+  },
+  "exploratory": {
+    "original_repeat_seconds": [
+      57.74955932900002,
+      3.235372742000038,
+      2.9723587780000003
+    ],
+    "original_first_repeat_recompiled": true,
+    "native_repeat_seconds": [
+      0.989954429000008,
+      1.0814057019999979,
+      0.9825950360000064,
+      0.900900424999989,
+      0.9999077840000012
+    ],
+    "note": "Not the primary equal-sample comparison; timings varied between runs. The first original repeat recompiled unchanged build-script dependents."
+  },
+  "release_profile": {
+    "lto": "thin",
+    "strip": true,
+    "changed": false
+  },
+  "binaries": [
+    {
+      "name": "tong-server",
+      "bytes": 25963048,
+      "sha256": "df2be0ba03da36f9034edf8a2b4bd44a701ef3c2ecfe2933cf562ea4c90f3fa4",
+      "identical_to_baseline": true
+    },
+    {
+      "name": "tong-media-tool",
+      "bytes": 635672,
+      "sha256": "a1c37c22782620f4f1748bfea77d2ee00a1054fa517a7841db38921f3f470782",
+      "identical_to_baseline": true
+    }
+  ],
+  "checks": {
+    "release_build": true,
+    "server_help": true,
+    "codec_encode_decode": true,
+    "codec_input_pcm_bytes": 962,
+    "codec_decoded_pcm_bytes": 1920,
+    "cache_hit_then_changed_source_recompile": true,
+    "ci_build_directory_override": true
+  },
+  "limits": {
+    "achieved_100x": false,
+    "real_source_change_speedup_not_measured": true,
+    "production_deployed": false,
+    "real_qq_used": false
+  }
+}
