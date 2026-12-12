@@ -23,12 +23,47 @@ impl Account {
         message
     }
 
-    /// OneBot 11 requires `sender.nickname`, `sender.card` and `sender.role` on
-    /// group messages, while a group push only carries the displayed card.
-    /// Nickname and role come from the owner's member roster. Cache-first is
-    /// the default so message delivery never waits for QQ; accounts that opt
-    /// out may perform one bounded read when the snapshot is missing. An
-    /// unavailable roster leaves the fields absent rather than inventing a role.
+    /// Resolve a real membership role, including the first message after login,
+    /// expiry or invalidation. The roster worker coalesces concurrent readers;
+    /// its 18-second network budget fits inside this overall 20-second wait.
+    pub async fn member_roster(&self, group: u32, user: u32) -> Result<Arc<Snapshot>> {
+        let snapshot = timeout(Duration::from_secs(20), async {
+            loop {
+                match self
+                    // A complete cached list also proves absence until it
+                    // expires or a member-change notice invalidates it.
+                    .roster(Kind::Members(group), !self.roster_cache(), None)
+                    .await
+                {
+                    Err(error) if matches!(error.code, "ROSTER_BUSY" | "ROSTER_CHANGED") => {
+                        // A burst or a concurrent membership change must not
+                        // make otherwise readable roles disappear.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error {
+            code: "REQUEST_TIMEOUT",
+        })??;
+        let Snapshot::Members { members, .. } = snapshot.as_ref() else {
+            return Err(Error {
+                code: "ROSTER_MEMBER_INVALID",
+            });
+        };
+        check(
+            members.iter().any(|member| member.user_id == user),
+            "MEMBER_NOT_IN_ROSTER",
+        )?;
+        Ok(snapshot)
+    }
+
+    /// QQ group pushes carry the displayed card, not the membership role.
+    /// Cache misses perform a bounded real lookup before storage/publication.
+    /// This future is polled alongside ACKs, heartbeats and control pushes.
+    /// A failed lookup never invents a role or reuses an invalidated snapshot.
     async fn resolve_group_sender(&self, message: &mut Message) {
         let parse = |value: Option<&str>| value.and_then(|value| value.parse::<u32>().ok());
         let group = parse(message.group_uin.as_deref());
@@ -36,19 +71,18 @@ impl Account {
         let (Some(group), Some(sender)) = (group, sender) else {
             return;
         };
-        let snapshot = if self.roster_cache() {
-            self.cached_roster(Kind::Members(group), Some(sender)).await
-        } else {
-            timeout(
-                Duration::from_secs(2),
-                self.roster(Kind::Members(group), false, Some(sender)),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-        };
-        let Some(snapshot) = snapshot else {
-            return;
+        let snapshot = match self.member_roster(group, sender).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(
+                    operation = "group-sender",
+                    group_id = group,
+                    user_id = sender,
+                    code = error.code,
+                    "群消息发送者权限补全失败，保留消息但不猜测角色"
+                );
+                return;
+            }
         };
         let Snapshot::Members { members, .. } = snapshot.as_ref() else {
             return;

@@ -47,7 +47,7 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 | `request` | `friend`、`group`(add/invite) | `flag` 可用于申请处理；好友附言保留推送值，群申请 `comment` 暂为空 |
 | `meta_event` | HTTP POST：`lifecycle/enable`、`disable`；正/反向 WS：`lifecycle/connect`；两者都有 `heartbeat` | `status` 与 `get_status` 同源，`interval` 为毫秒 |
 
-`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认只读缓存，名单未命中时消息照常入库投递——`card` 保留推送中的群名片，`nickname` 回退为该群名片，`role` 缺省而不猜测，消息投递不会为补全字段等待 QQ。可在账号配置中关闭“群消息 sender 优先使用缓存”；关闭后名单未命中会实时读取一次，最多等待 2 秒。名单命中后缓存 60 秒。
+`sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认优先复用有效缓存；首次消息、缓存过期、重连或权限变更导致名单未命中时，会自动读取真实名单，在补全 `sender.role` 后入库投递。同一群的并发读取合并，整体最多等待 20 秒，期间 QQ 心跳、消息 ACK 和控制推送继续处理。成员/历史等只读查询不会误清名单缓存；管理员升降、成员进出和可能修改名单的请求仍使旧缓存失效，不用过期权限填充角色。可在账号配置中关闭“群消息 sender 优先使用缓存”，关闭后每次补全都请求新名单。有效名单仍缓存 60 秒；无法读取、成员缺失或连接中断时保留消息、记录警告，`role` 缺省而不猜测，`card` 保留推送值，`nickname` 回退为该群名片。
 
 当前不产生的标准事件：`group_upload`（群文件上传）、`group_ban`（群禁言）、`friend_add`、`notify/honor`、`notify/lucky_king`。这些通知尚缺 QQ 推送解码，未实现前不伪造。目标 UID 无法解析为数字 QQ 时不产生对应通知/请求；操作者未知不再丢弃已识别目标的事件。匿名群消息未解码，`anonymous` 为 `null`。
 
@@ -65,6 +65,9 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 
 - 群荣誉接受 `all/talkative/performer/legend/strong_newbie/emotion`，仍取决于真实 Web 会话及权限。
 - 成员输出补齐 `sex/age/area/unfriendly/card_changeable/title_expire_time`。未知字段使用兼容默认值并以扩展 `unknown_fields` 标记，不持久化为真实资料；单成员补充信息优先。
+- 成员 API 和已解析的群消息发送者额外提供 `is_owner` / `is_admin`，仅由真实 `role` 派生；群主同时具有管理员权限，角色未知时不伪造标志。上层框架仍需把成员 API 和消息中的角色正确写入自己的成员缓存。
+- 群详情兼容数字群主 QQ 与 `owner_uid`，优先使用已有真实身份或成员名单，必要时进行有界 UID 查询补出 `owner_id`。补充查询失败时保留群资料，并返回 `owner_id_available=false` 和 `owner_error`，不使用假群主账号。
+- 群人数上限优先采用 NT 群列表，旧群详情作为回退；`max_member_count_source` 和 `max_member_count_available` 标明来源及可用性。真实接口若报告现有人数超过上限，会保留原值并标记 `member_count_exceeds_max`，不猜测 1000/2000 等容量。群详情另提供头像 URL、群备注别名以及服务端实际返回的全群/本人禁言时间戳。
 - `set_restart.delay` 为毫秒（0–60000），立即返回 `status=async, retcode=1`，保留 `echo`。
 - `set_group_leave.is_dismiss=true` 明确返回 `GROUP_DISMISS_UNSUPPORTED`；`false` 走普通退群，不忽略解散参数、不冒充成功。
 - `get_image.file` / 未转换的 `get_record.file` 仍为资源 URL，而非标准本地路径；语音转换以 `converted_file` 上传句柄扩展返回。这三项动作标记为部分支持。媒体工具、旧匿名功能及部分发送段仍有限制，见矩阵。

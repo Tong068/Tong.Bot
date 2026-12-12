@@ -1,0 +1,6 @@
+[build]
+# Keep fingerprints, generated sources and object files on Cargo's native cache
+# filesystem (particularly important for WSL workspaces on /mnt/c or /mnt/d).
+# The workspace hash isolates repositories; final binaries remain in target/.
+# Do not weaken release optimization, ThinLTO, or cache invalidation checks.
+build-dir = "{cargo-cache-home}/tong-bot-build/{workspace-path-hash}"

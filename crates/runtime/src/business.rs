@@ -516,6 +516,27 @@ pub struct RawJob {
     pub reply: oneshot::Sender<Result<sso::Response, RequestError>>,
     pub(crate) owner_sync: bool,
 }
+/// These read-only requests cannot change a roster. In particular, the
+/// supplemental member-card query must not invalidate the NT member list
+/// that get_group_member_info has just populated. Unknown/write commands
+/// remain conservative, including errors with an uncertain remote outcome.
+fn invalidates_roster(command: &str) -> bool {
+    !matches!(
+        command,
+        core::contacts::MEMBER_CARD
+            | core::contacts::MEMBERS
+            | core::contacts::GROUP_DETAIL
+            | core::contacts::JOINED_GROUPS
+            | core::contacts::PROFILE
+            | core::contacts::FRIENDS
+            | core::contacts::ROBOT_RANGES
+            | core::contacts::QIDIAN_CORP
+            | core::history::GROUP
+            | core::history::PRIVATE
+            | core::history::ROAM
+    )
+}
+
 pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Receiver<RawJob>) {
     use futures_util::{StreamExt, stream::FuturesUnordered};
     let mut pending = FuturesUnordered::new();
@@ -528,7 +549,9 @@ pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Rec
                     let result=if job.owner_sync && job.command==sso::sync::REQUEST {
                         c.dispatch_inner(&job.command,&job.body,&job.cancel,&id).await
                     } else {c.dispatch(&job.command, &job.body, &job.cancel, &id).await};
-                    c.cache_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if invalidates_roster(&job.command) {
+                        c.cache_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     let _=job.reply.send(result);
                 });
             }
@@ -542,6 +565,28 @@ pub(crate) async fn serve(channel: Channel<'_>, mut jobs: tokio::sync::mpsc::Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn read_only_member_and_history_requests_do_not_invalidate_rosters() {
+        for command in [
+            core::contacts::MEMBER_CARD,
+            core::contacts::MEMBERS,
+            core::contacts::PROFILE,
+            core::contacts::GROUP_DETAIL,
+            core::history::GROUP,
+            core::history::PRIVATE,
+            core::history::ROAM,
+        ] {
+            assert!(!invalidates_roster(command), "{command}");
+        }
+        for command in [
+            "OidbSvcTrpcTcp.0x1096_1",
+            "OidbSvcTrpcTcp.0x89a_0",
+            "unknown.write",
+        ] {
+            assert!(invalidates_roster(command), "{command}");
+        }
+    }
+
     fn response(order: u64, mode: Option<u64>) -> sso::Response {
         sso::Response {
             received_order: order,

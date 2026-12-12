@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     sync::{OnceCell, mpsc, oneshot},
-    time::{Instant, timeout},
+    time::Instant,
 };
 mod cache;
 
@@ -227,25 +227,33 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
     let mut epoch = channel
         .cache_epoch
         .load(std::sync::atomic::Ordering::SeqCst);
-    let fetch = |kind| {
-        let version = channel
-            .cache_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let operation = load(&channel, kind, &ranges);
+    let fetch = |kind, deadline| {
+        let channel = &channel;
+        let ranges = &ranges;
+        let operation = async move {
+            loop {
+                let version = channel
+                    .cache_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let snapshot = load(channel, kind, ranges).await?;
+                if version
+                    == channel
+                        .cache_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok((version, Arc::new(snapshot)));
+                }
+                // Never deliver a pre-change admin role to a waiter. Retry
+                // inside the original deadline instead of caching stale data.
+            }
+        };
         async move {
-            // Enriching a large friend roster requires multiple bounded profile
-            // exchanges. It shares the action's five minute cancellation budget.
-            let seconds = if kind == Kind::FriendsProfiles {
-                240
-            } else {
-                18
-            };
-            let result = timeout(Duration::from_secs(seconds), operation)
+            let result: Result<_> = tokio::time::timeout_at(deadline, operation)
                 .await
                 .unwrap_or(Err(Error {
                     code: "REQUEST_TIMEOUT",
                 }));
-            (kind, version, result.map(Arc::new))
+            (kind, deadline, result)
         }
     };
     loop {
@@ -271,7 +279,7 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
                     });
                 } else if let Some(readers) = waiters.get_mut(&query.kind) {
                     readers.retain(|r| !r.is_closed());
-                    if readers.len() < 32 {
+                    if readers.len() < 64 {
                         readers.push(query.reply);
                     } else {
                         let _ = query.reply.send(Err(Error { code: "ROSTER_BUSY" }));
@@ -281,15 +289,27 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
                     let _ = query.reply.send(Ok(snapshot.clone()));
                 } else if waiters.len() < 4 {
                     waiters.insert(query.kind, vec![query.reply]);
-                    pending.push(fetch(query.kind));
+                    let seconds = if query.kind == Kind::FriendsProfiles { 240 } else { 18 };
+                    pending.push(fetch(query.kind, Instant::now() + Duration::from_secs(seconds)));
                 } else {
                     let _ = query.reply.send(Err(Error { code: "ROSTER_BUSY" }));
                 }
             }
-            Some((kind, version, result)) = pending.next(), if !pending.is_empty() => {
-                if let Ok(snapshot) = &result && version==channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst) {
-                    cache.insert(kind, (Instant::now(), snapshot.clone()));
+            Some((kind, deadline, result)) = pending.next(), if !pending.is_empty() => {
+                let current = channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+                if current != epoch { cache.clear(); epoch = current; }
+                if result.as_ref().is_ok_and(|(version, _)| *version != current)
+                    && Instant::now() < deadline {
+                    // Cover the final completion race for every API waiter,
+                    // without resetting the original network deadline.
+                    pending.push(fetch(kind, deadline));
+                    continue;
                 }
+                let result = result.and_then(|(version, snapshot)| {
+                    check(version == current, "REQUEST_TIMEOUT")?;
+                    cache.insert(kind, (Instant::now(), snapshot.clone()));
+                    Ok(snapshot)
+                });
                 for reader in waiters.remove(&kind).unwrap_or_default() {
                     let _ = reader.send(result.clone());
                 }

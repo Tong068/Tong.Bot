@@ -78,6 +78,9 @@ jobs:
             rustflags: ''
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # Native runners already use their own filesystem; keep rust-cache's
+      # existing target-directory cache and release packaging paths intact.
+      CARGO_BUILD_BUILD_DIR: target
     steps:
       - uses: actions/checkout@v6
         with:

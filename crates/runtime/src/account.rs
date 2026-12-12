@@ -13,6 +13,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+#[cfg(test)]
+mod group_sender_tests;
 mod incoming;
 mod incoming_memory;
 #[cfg(test)]
@@ -388,8 +390,8 @@ impl Account {
     pub fn packet_debug(&self) -> Arc<crate::packet_debug::Recorder> {
         self.packet_debug.clone()
     }
-    /// Read-only roster behavior for message enrichment. Enabled accounts use
-    /// only the connection snapshot so delivering a message never waits on QQ.
+    /// Enabled accounts reuse a valid roster and fetch on misses. Disabled
+    /// accounts request a fresh roster when enriching a group sender.
     pub fn roster_cache(&self) -> bool {
         self.roster_cache.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -637,8 +639,8 @@ impl Account {
             code: "CONNECTION_CLOSED",
         })?
     }
-    /// Resolve a roster snapshot without issuing a QQ request. This is the
-    /// message-ingest path: a miss is ordinary and must never stall delivery.
+    /// Resolve a roster snapshot without issuing a QQ request. For callers
+    /// that explicitly accept a cache miss; sender roles use member_roster.
     pub async fn cached_roster(
         &self,
         kind: crate::roster::Kind,
@@ -1342,7 +1344,12 @@ impl Account {
                                 }
                                 Ok(Some(PushNotification::FriendRequest(request))) =>
                                     crate::messages::friend_request(&store.root, s.uin.parse().expect("validated account UIN"), &uid, request),
-                                Ok(Some(PushNotification::Group(n))) => crate::messages::notify(&store.root,&s.uin,&uid,n),
+                                Ok(Some(PushNotification::Group(n))) => {
+                                    if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease") {
+                                        self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    crate::messages::notify(&store.root,&s.uin,&uid,n)
+                                },
                                 Ok(Some(PushNotification::RosterChanged(operations))) => {
                                     self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
                                     self.events.publish("message-status",json!({"state":"roster-cache-invalidated","operations":operations}));
@@ -1694,6 +1701,45 @@ mod synthetic_peer {
             String::from_utf8(h.sized32().unwrap().to_vec()).unwrap(),
         )
     }
+    async fn roster_reply(peer: &mut tokio::net::TcpStream, seq: u32, command: &str) -> bool {
+        let body = match command {
+            core::contacts::MEMBERS => codec::bytes(
+                4,
+                [
+                    codec::uint(1, 123456),
+                    codec::bytes(
+                        2,
+                        [
+                            codec::bytes(
+                                1,
+                                [codec::uint(4, 12345679), codec::bytes(2, "u_sender")].concat(),
+                            ),
+                            codec::uint(107, 2),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+            core::contacts::ROBOT_RANGES => codec::bytes(
+                4,
+                codec::bytes(
+                    5,
+                    [
+                        codec::uint(1, 1),
+                        codec::bytes(2, [codec::uint(1, 10000), codec::uint(2, 10001)].concat()),
+                    ]
+                    .concat(),
+                ),
+            ),
+            _ => return false,
+        };
+        peer.write_all(&response(command, seq, body, UIN))
+            .await
+            .unwrap();
+        true
+    }
+
     fn message() -> Vec<u8> {
         let raw = [
             codec::bytes(
@@ -1817,6 +1863,8 @@ mod synthetic_peer {
         Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
         let mut owner = account.owner_pushes();
         let (start, started) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let peer_stop = cancel.clone();
         let peer = tokio::spawn(async move {
             let (mut p, _) = listener.accept().await.unwrap();
             for command in [sso::ALIVE, sso::REGISTER, sso::D2_HEARTBEAT] {
@@ -1882,10 +1930,16 @@ mod synthetic_peer {
             p.write_all(&response(sso::sync::PUSH, 200, CONTROL.to_vec(), UIN))
                 .await
                 .unwrap();
-            let mut bytes = [0; 128];
-            while p.read(&mut bytes).await.unwrap() != 0 {}
+            loop {
+                let (seq, command) = tokio::select! { biased;
+                    _ = peer_stop.cancelled() => break,
+                    request = request(&mut p) => request,
+                };
+                if !roster_reply(&mut p, seq, &command).await {
+                    assert_eq!(command, sso::ACK);
+                }
+            }
         });
-        let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let this = account.clone();
         let running = tokio::spawn(async move {
@@ -2015,8 +2069,18 @@ mod synthetic_peer {
             }
             let push = response(sso::PUSH, 100, message(), UIN);
             p.write_all(&[push.clone(), push].concat()).await.unwrap();
-            for _ in 0..2 {
-                assert_eq!(request(&mut p).await.1, sso::ACK)
+            let mut acks = 0;
+            let mut members = false;
+            let mut ranges = false;
+            while acks < 2 || !members || !ranges {
+                let (seq, command) = request(&mut p).await;
+                if command == sso::ACK {
+                    acks += 1;
+                } else {
+                    assert!(roster_reply(&mut p, seq, &command).await, "{command}");
+                    members |= command == core::contacts::MEMBERS;
+                    ranges |= command == core::contacts::ROBOT_RANGES;
+                }
             }
             let _ = bad_rx.await;
             p.write_all(&response(sso::PUSH, 101, message(), "12345677"))

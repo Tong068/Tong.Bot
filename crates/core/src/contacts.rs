@@ -54,6 +54,17 @@ pub struct JoinedGroup {
     pub group_all_shut: i32,
 }
 
+/// Compatibility flags from a verified OneBot membership role. Unknown is not
+/// a regular member, and group owners also have administrator privileges.
+pub fn role_flags(role: &str) -> Option<(bool, bool)> {
+    match role {
+        "owner" => Some((true, true)),
+        "admin" => Some((false, true)),
+        "member" => Some((false, false)),
+        _ => None,
+    }
+}
+
 fn invalid() -> Error {
     Error {
         code: "GROUP_LIST_INVALID",

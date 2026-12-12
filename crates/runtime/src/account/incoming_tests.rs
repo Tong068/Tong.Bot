@@ -265,7 +265,7 @@ fn group_message(sequence: u64) -> Message {
 }
 
 #[tokio::test]
-async fn group_sender_uses_the_cache_first_and_can_opt_into_a_live_read() {
+async fn group_sender_fetches_on_cache_miss_and_can_opt_out_of_reuse() {
     let temp = tempfile::tempdir().unwrap();
     let account = Account::new(temp.path().join(".private"), Events::new(), true);
     mark_online(&account).await;
@@ -278,10 +278,13 @@ async fn group_sender_uses_the_cache_first_and_can_opt_into_a_live_read() {
             .unwrap()
             .unwrap();
         assert!(matches!(query.kind, Kind::Members(123456)));
-        assert_eq!(query.lookup, Some(SENDER));
+        assert_eq!(
+            query.lookup, None,
+            "validate the sender against the full snapshot"
+        );
         assert!(
-            query.cache_only,
-            "the default must never issue a QQ request"
+            !query.cache_only,
+            "the default must fetch a missing real role"
         );
         assert!(!query.refresh);
         let member = crate::core::contacts::Member {
@@ -320,6 +323,7 @@ async fn group_sender_uses_the_cache_first_and_can_opt_into_a_live_read() {
             .unwrap()
             .unwrap();
         assert!(!query.cache_only, "opting out allows one live roster read");
+        assert!(query.refresh, "opting out must request a fresh snapshot");
         assert!(
             query
                 .reply
@@ -514,4 +518,104 @@ async fn private_push_resolves_nickname_before_log_storage_and_onebot_without_bl
     stop.cancel();
     running.await.unwrap().unwrap();
     peer.await.unwrap();
+}
+fn sender_snapshot(user: u32, role: &'static str) -> Arc<Snapshot> {
+    Arc::new(Snapshot::Members {
+        members: vec![crate::core::contacts::Member {
+            user_id: user,
+            uid: "u_test".into(),
+            nickname: "群昵称".into(),
+            card: "群名片".into(),
+            title: String::new(),
+            title_expire_time: None,
+            role,
+            level: 1,
+            join_time: 0,
+            last_sent_time: 0,
+            shut_up_timestamp: 0,
+        }],
+        robot_ranges: Arc::new([]),
+    })
+}
+
+#[tokio::test]
+async fn failed_or_mismatched_group_lookups_preserve_messages_without_inventing_roles() {
+    let temp = tempfile::tempdir().unwrap();
+    let events = Events::new();
+    let account = Account::new(temp.path().join(".private"), events.clone(), true);
+    mark_online(&account).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
+    *account.roster_queries.lock().await = Some(tx);
+    let mut output = events.onebot_events(OWNER);
+    let mut seen = RecentIds::default();
+    for (index, result) in [
+        Err(Error {
+            code: "REQUEST_TIMEOUT",
+        }),
+        Ok(Arc::new(Snapshot::Detail(
+            json!({"user_id": SENDER, "role": "admin"}),
+        ))),
+        Ok(Arc::new(Snapshot::Members {
+            members: vec![],
+            robot_ranges: Arc::new([]),
+        })),
+        Ok(sender_snapshot(SENDER + 1, "admin")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut message = group_message(index as u64 + 1);
+        message.sender_name = Some("推送名片".into());
+        let resolve = account.resolve_message_sender(message, OWNER);
+        let respond = async {
+            let query = timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(query.lookup, None);
+            assert!(query.reply.send(result).is_ok());
+        };
+        let (message, ()) = tokio::join!(resolve, respond);
+        assert!(message.sender_role.is_none());
+        account
+            .receive_message(&account.root, OWNER, 1, message, &mut seen)
+            .await;
+        let event = output.try_recv().unwrap();
+        assert_eq!(event["raw_message"], "测试消息");
+        assert_eq!(event["sender"]["card"], "推送名片");
+        assert!(event["sender"].get("role").is_none());
+    }
+}
+
+#[tokio::test]
+async fn group_sender_retries_busy_and_changed_rosters_instead_of_omitting_a_readable_role() {
+    let temp = tempfile::tempdir().unwrap();
+    let account = Account::new(temp.path().join(".private"), Events::new(), true);
+    mark_online(&account).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::roster::Query>(16);
+    *account.roster_queries.lock().await = Some(tx);
+    let resolve = account.resolve_message_sender(group_message(1), OWNER);
+    let respond = async {
+        for result in [
+            Err(Error {
+                code: "ROSTER_BUSY",
+            }),
+            Err(Error {
+                code: "ROSTER_CHANGED",
+            }),
+            Ok(sender_snapshot(SENDER, "admin")),
+        ] {
+            let query = timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(query.lookup, None);
+            assert!(!query.cache_only);
+            assert!(!query.refresh);
+            assert!(query.reply.send(result).is_ok());
+        }
+    };
+    let (message, ()) = tokio::join!(resolve, respond);
+    assert_eq!(message.sender_role, Some("admin"));
+    assert!(rx.try_recv().is_err());
 }

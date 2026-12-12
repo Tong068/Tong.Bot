@@ -58,6 +58,8 @@ fn group_message_events_carry_nickname_card_and_the_resolved_role() {
     assert_eq!(event["sender"]["nickname"], "昵称");
     assert_eq!(event["sender"]["card"], "群名片");
     assert_eq!(event["sender"]["role"], "owner");
+    assert_eq!(event["sender"]["is_owner"], true);
+    assert_eq!(event["sender"]["is_admin"], true);
     assert!(event["anonymous"].is_null());
     // The index keeps the same sender: `get_msg` and history replay the row.
     let stored = messages::get(&root, event["message_id"].as_i64().unwrap()).unwrap();
@@ -77,6 +79,8 @@ fn an_unresolved_group_role_is_absent_instead_of_guessed() {
     assert_eq!(event["sender"]["nickname"], "群名片");
     assert_eq!(event["sender"]["card"], "群名片");
     assert!(event["sender"].get("role").is_none());
+    assert!(event["sender"].get("is_owner").is_none());
+    assert!(event["sender"].get("is_admin").is_none());
 }
 
 #[test]
@@ -92,4 +96,27 @@ fn private_message_senders_keep_only_their_nickname() {
     );
     assert!(event.get("anonymous").is_none());
     assert!(event.get("group_id").is_none());
+}
+
+#[test]
+fn group_role_and_permission_flags_stay_consistent_in_live_and_stored_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    for (index, (role, owner, admin)) in [
+        ("owner", true, true),
+        ("admin", false, true),
+        ("member", false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut message = group_message(index as u64 + 10, "名片");
+        message.sender_role = Some(role);
+        let event = messages::receive(&root, OWNER, &message).unwrap().unwrap();
+        assert_eq!(event["sender"]["role"], role);
+        assert_eq!(event["sender"]["is_owner"], owner);
+        assert_eq!(event["sender"]["is_admin"], admin);
+        let stored = messages::get(&root, event["message_id"].as_i64().unwrap()).unwrap();
+        assert_eq!(stored["sender"], event["sender"]);
+    }
 }
