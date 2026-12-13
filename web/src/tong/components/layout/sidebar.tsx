@@ -34,7 +34,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
     { to: 'overview', label: '运行概览', icon: LayoutDashboard, description: '账号与服务状态' },
-    { to: 'accounts', label: '账号与实例', icon: PlugZap, description: '扫码登录与设备' },
+    { to: 'accounts', label: '账号与实例', icon: PlugZap, description: 'QQ 登录与设备' },
     { to: 'nodes', label: 'OneBot 连接', icon: Settings, description: 'HTTP 与 WebSocket' },
     { to: 'logs', label: 'QQ 日志', icon: Terminal, description: '消息与实时活动' },
     { to: 'debug', label: '调试工作台', icon: Bug, description: '测试台与实时活动' },

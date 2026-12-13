@@ -17,6 +17,9 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线实例；最多 3000 个，创建和迁移导入共用此上限 |
 | `/instances/{id}` | PATCH `{displayName?,deviceName?,packetDebug?}`；绑定后禁止修改设备；`packetDebug` 为本账号独立的完整收发包记录开关，默认 `false`，在线修改不重连 |
 | `/instances/{id}/start` | POST 发起真实登录/票据恢复 |
+| `/instances/{id}/password-login` | POST `{"uin":"12345678","password":"..."}`，为离线实例启动 QQ 密码登录。已绑定实例只接受原账号 |
+| `/instances/{id}/verification` | GET 返回 `{challenge}`。没有待处理验证时 `challenge` 为 `null` |
+| `/instances/{id}/verification` | POST `{id,answer}` 提交当前实例的单次验证结果 |
 | `/instances/{id}/renew-qr` | POST 为已停止的实例重新发起扫码登录；保留原账号、设备与旧票据，新登录成功后更新票据 |
 | `/instances/{id}/stop` | POST 停止连接并保留恢复票据 |
 | `/instances/{id}/logout` | POST 退出本客户端账号并清理票据 |
@@ -41,6 +44,34 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/migration/import` | POST `{previewId}`；只创建新实例，QQ 或设备冲突会拒绝，不覆盖 |
 
 响应失败包含稳定错误码，不回显异常消息、请求正文或签名返回秘密。未知 JSON 顶层字段及重复字段被拒绝。迁移文件最大 2 MiB，账号数据、加密方式与错误码见[登录态迁移](migration.md)。上传不接收路径，不读取客户端指定主机文件。
+
+QQ 密码登录和验证均要求有效管理会话，写操作还需同源、管理标头和 CSRF 令牌。`password-login` 返回 `{ok:true}` 表示任务已启动。通过实例状态或事件观察进度，`online` 为 `true` 时才完成上线。密码长度为 1 至 256 个 UTF-8 字节。密码、短信码和人机验证结果只在本次流程中使用，避免在浏览器存储和代理日志中保存。
+
+密码登录时，`LOGIN_ACCOUNT_MISMATCH` 表示与实例或已有会话的身份冲突。`LOGIN_VERIFICATION_ACCOUNT_MISMATCH` 表示验证链接中的账号不匹配。登录回包的外层、认证响应头、登录结果分别使用 `LOGIN_SSO_ACCOUNT_*`、`LOGIN_HEADER_ACCOUNT_*`、`LOGIN_RESULT_ACCOUNT_*`，其中 `MISSING` 表示缺少有效账号，`MISMATCH` 表示账号冲突。`LOGIN_SSO_ENCRYPTION_INVALID` 表示响应加密方式异常。`login-response-invalid` 日志记录本地校验失败的阶段和错误码，`login-rejected` 记录 QQ 的拒绝结果。
+
+验证对象包含 `id`（随机 UUID）、`expiresAt`（Unix 毫秒）和 `kind`。请求路径使用实例 ID，提交正文的 `id` 使用本次验证 ID。每次步骤变化后重新读取。链接与验证码参数只通过受保护的验证接口提供。
+
+| 实例状态 | `kind` 与附加字段 | `answer` |
+| --- | --- | --- |
+| `waiting-for-captcha` | `captcha`，含 `url`、`uin` | 用户完成腾讯验证后提交 `{"kind":"captcha","ticket":"...","randstr":"..."}`。服务端从原始链接读取 `sid` |
+| `waiting-for-device-choice` | `device_choice`，含 `sms` | `{"kind":"device"}` 申请新设备确认二维码。`{"kind":"phone"}` 进入安全验证，`sms` 为真时先查询可用短信方式 |
+| `waiting-for-sms-request` | `sms_request`，含 `phoneNum`、`uplink`、`receive` | `uplink` 为真时可提交 `{"kind":"request_uplink"}`。`receive` 为真时可提交 `{"kind":"send_sms"}` 请求下发短信 |
+| `waiting-for-sms-action` | `sms_issue`，含 `stage`、`method`、`remoteCode` 和可选的 `message`、`retryAt` | 提交 `{"kind":"phone"}` 查看手机 QQ 安全页二维码。仅在提供 `retryAt` 且已到该时间时，才可提交 `{"kind":"retry_sms"}` 重试原方式 |
+| `waiting-for-verify-uin` | `verify_uin` | 仅在 QQ 要求核对账号时再次输入登录 QQ 号，提交 `{"kind":"verify_uin","uin":"12345678"}`。服务端先核对当前账号 |
+| `waiting-for-uplink-sms` | `uplink_sms`，含 `phoneNum`、`sendTo`、`sms`、`retryAt` | 用户按原样发送后提交 `{"kind":"check_uplink"}`。`retryAt` 为 0 时可立即检查，否则等到该时间再手动检查 |
+| `waiting-for-sms` | `sms`，含 `phoneNum`、`invalid`、`resendAt` | 提交 `{"kind":"sms","code":"012345"}`，保留前导零。到重发时间后可再次提交 `{"kind":"send_sms"}` |
+| `waiting-for-phone` | `phone`，含 `url`、`device` 和可选的 `smsError` | 本地生成安全页二维码。用户在手机 QQ 完成后提交 `{"kind":"continue"}` 重新认证。`device` 为真时可提交 `{"kind":"device"}` 切换至新设备确认 |
+| `waiting-for-device` | `device`，含 `url` | 管理台在本地将完整的 QQ 验证链接生成二维码。用户用手机 QQ 扫码确认，服务端自动查询结果，无需再 POST |
+
+短信选择、核对 QQ 号、主动发送和接收验证码步骤均支持 `{"kind":"phone"}` 切换到手机 QQ 验证。`phoneNum` 为脱敏提示或 `null`。`sendTo`、`sms` 均为字符串，保留前导零和空格。只在当前弹窗展示，禁止写入日志或持久化。`resendAt` 和 `retryAt` 均为 Unix 毫秒。
+
+`sms_issue` 的 `stage` 在桌面新设备流程中可为 `query_verify_method`（查询方式）或 `check_verify_type`（初始化所选方式），手机安全页流程中可为 `query_verify_list` 或 `submit_verify_uin`。两条流程共用 `get_security_sms` 和 `check_security_sms`。
+
+桌面新设备流程只有一种短信方式时，服务端先初始化，再展示 `sms_request`。有多种方式时，服务端先展示 `sms_request`，收到用户选择后再初始化所选方式。两种情况下都需要初始化成功且用户已提交 `send_sms` 才会申请下发验证码。选择 `request_uplink` 后由用户自行发送短信，提交 `check_uplink` 才会查询送达结果。
+
+`sms_issue` 的 `method` 是 `receive`（接收验证码）、`uplink`（主动发送）、`uin_uplink`（先核对账号再主动发送）或 `null`（尚未选择）。`remoteCode` 是 QQ 的结果码。`sms_issue`、`sms`、`uplink_sms` 的可选 `message` 为脱敏后的 QQ 提示，仅在当前验证弹窗展示。提交验证返回 HTTP 200 只表示本次回答已受理，后续步骤以新的验证对象为准。
+
+同一验证 ID 最多接受一次提交。身份验证最多 180 秒，各步骤使用同一截止时间，QQ 通道可能提前过期。过期、重复、实例或步骤不匹配返回 409，短信重发或再次检查冷却中返回 429，输入格式错误或核对账号不符返回 422。`/stop` 会取消当前登录并使验证失效。异常设备扫码确认沿用 `/qr`。
 
 恢复登录返回 `SSO_AUTHENTICATION_MISMATCH`、`LOGIN_QR_REQUIRED` 或 `TONG_SIGN_FRESH_QR_REQUIRED` 时，账号页提供“重新扫码登录”，调用 `/instances/{id}/renew-qr`，不再重复恢复旧登录态。该接口沿用管理会话、同源和 CSRF 校验，不接受正在运行或已迁移挂起的实例。扫码必须使用原绑定账号；取消、过期或登录失败不会删除旧票据，也不会重置设备或 OneBot 连接。认证错误仍保留原错误码，不放宽 SSO 响应校验。
 

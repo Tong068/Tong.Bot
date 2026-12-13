@@ -5,6 +5,23 @@ export interface SignSettings { url: string; hasToken: boolean; configured: bool
 export interface SignInput { url: string; token?: string; revision: number }
 export interface MusicSettings { musicSignUrl: string; defaultUrl: string; revision: number }
 export interface AuthSession { csrf: string; username: string }
+export type LoginChallenge = { id: string; expiresAt: number } & (
+  | { kind: 'captcha'; url: string; uin: number }
+  | { kind: 'sms_request'; phoneNum: string | null; uplink: boolean; receive: boolean }
+  | { kind: 'sms_issue'; stage: 'query_verify_list' | 'query_verify_method' | 'check_verify_type' | 'submit_verify_uin' | 'get_security_sms' | 'check_security_sms';
+      method: 'receive' | 'uplink' | 'uin_uplink' | null; remoteCode: number; message?: string; retryAt?: number }
+  | { kind: 'verify_uin' }
+  | { kind: 'sms'; phoneNum: string | null; resendAt: number; invalid: boolean; message?: string }
+  | { kind: 'uplink_sms'; phoneNum: string | null; sendTo: string; sms: string; retryAt: number; message?: string }
+  | { kind: 'device_choice'; sms: boolean }
+  | { kind: 'phone'; url: string; device: boolean; smsError?: string }
+  | { kind: 'device'; url: string }
+);
+export type LoginAnswer =
+  | { kind: 'send_sms' | 'request_uplink' | 'retry_sms' | 'check_uplink' | 'device' | 'phone' | 'continue' }
+  | { kind: 'sms'; code: string }
+  | { kind: 'verify_uin'; uin: string }
+  | { kind: 'captcha'; ticket: string; randstr: string };
 let csrf: string | undefined;
 export function setCsrf(value?: string) { csrf = value; }
 export class ApiError extends Error {
@@ -97,6 +114,12 @@ export const api = {
   update: (id: string, value: { displayName?: string; deviceName?: string; packetDebug?: boolean; rosterCache?: boolean }) => request<InstanceStatus>(instancePath(id), { method: 'PATCH', body: JSON.stringify(value) }),
   deleteInstance: (id: string) => request<void>(instancePath(id), { method: 'DELETE' }),
   command: (id: string, command: 'start' | 'renew-qr' | 'stop' | 'logout') => post<void>(`${instancePath(id)}/${command}`),
+  passwordLogin: (id: string, uin: string, password: string) =>
+    post<void>(`${instancePath(id)}/password-login`, { uin, password }),
+  verification: (id: string, signal?: AbortSignal) =>
+    request<{ challenge: LoginChallenge | null }>(`${instancePath(id)}/verification`, { signal }),
+  verify: (instance: string, id: string, answer: LoginAnswer) =>
+    post<void>(`${instancePath(instance)}/verification`, { id, answer }),
   qr: async (id: string, signal?: AbortSignal): Promise<Blob | null> => {
     const response = await requestResponse(`${instancePath(id)}/qr`, { signal });
     if (response.status === 202 || response.status === 204) return null;
@@ -203,7 +226,7 @@ const statusErrors: Record<string, string> = {
   tong_sign_fresh_qr_required: '需要重新建立登录态，请选择“重新扫码登录”，使用原 QQ 账号扫码确认',
   account_not_found: '实例已不存在，请刷新列表', session_store_busy: '实例数据正被其他进程使用，请停止该进程后重试',
   account_already_exists: '此 QQ 已有登录态，不能重复导入',
-  account_already_online: '此 QQ 已在其他实例在线，请先停止在线实例后再扫码',
+  account_already_online: '此 QQ 已在其他实例在线，请先停止在线实例再登录',
   account_login_in_progress: '此 QQ 正在另一实例登录，请等待该次登录完成或停止后重试',
   account_already_running: '此实例正在登录或运行，请等待当前登录完成，或停止后重新扫码',
   account_login_state_invalid: '首次登录成功记录损坏，请保留实例数据并检查服务器存储',
@@ -211,7 +234,48 @@ const statusErrors: Record<string, string> = {
   easy_login_a1_missing: '保存的登录态缺少恢复凭证，请选择“重新扫码登录”',
   qr_expired: '二维码已过期，请重新获取二维码', qr_cancelled: '手机已取消登录，请重新获取二维码',
   qr_response_invalid: '二维码响应格式无效，请检查服务地址',
-  login_sso_rejected: 'QQ 拒绝了登录请求，请重新尝试', login_account_mismatch: '扫码账号与此实例绑定的 QQ 不一致',
+  login_sso_rejected: 'QQ 拒绝了登录请求，请重新尝试',
+  login_account_mismatch: '登录账号与此实例绑定的 QQ 不一致',
+  login_sso_encryption_invalid: 'QQ 登录响应的加密方式异常，已停止登录',
+  login_sso_account_missing: 'QQ 登录响应的外层缺少账号信息，无法确认登录身份',
+  login_sso_account_mismatch: 'QQ 登录响应的外层账号与本次登录的 QQ 号不一致，已停止登录',
+  login_header_account_missing: 'QQ 登录响应头中的账号信息不完整，无法确认登录身份',
+  login_header_account_mismatch: 'QQ 登录响应头中的账号与本次登录的 QQ 号不一致，已停止登录',
+  login_result_account_missing: 'QQ 登录结果中缺少有效的 QQ 号，无法确认登录身份',
+  login_result_account_mismatch: 'QQ 登录结果中的账号与本次登录的 QQ 号不一致，已停止登录',
+  login_verification_account_mismatch: '安全验证页面的账号与本次登录的 QQ 号不一致，已停止登录',
+  account_uin_invalid: '请输入有效的 QQ 号',
+  login_password_required: '请输入有效的 QQ 密码',
+  login_password_invalid: 'QQ 号或密码错误，请核对后重试',
+  login_password_refused: 'QQ 暂不允许此账号使用密码登录，请尝试扫码登录',
+  login_password_rejected: 'QQ 拒绝了密码登录，请在手机 QQ 检查账号状态或使用扫码登录',
+  login_system_failed: 'QQ 登录返回系统错误（140022002），请稍后重试或改用扫码登录',
+  login_new_device_system_failed: '设备验证后，QQ 在新设备登录阶段返回系统错误（140022002）。请稍后重试或改用扫码登录',
+  login_account_protected: '请先在手机 QQ 完成账号安全检查',
+  login_rate_limited: '验证次数过多，请稍后再试',
+  login_challenge_expired: '本次验证已失效，请查看最新验证或重新登录',
+  login_challenge_limit: '本次登录的验证步骤过多，请重新登录',
+  login_cookie_invalid: 'QQ 未接受本次验证凭据，请改用扫码登录',
+  login_challenge_cookie_expired: 'QQ 提示本次身份验证凭据已失效，请重新登录',
+  login_cookie_expired: 'QQ 提示登录凭据已过期，请重新登录',
+  login_cookie_limit: '本次验证凭据已达到 QQ 的使用次数上限，请稍后重新登录',
+  login_challenge_invalid: 'QQ 返回的验证信息不完整，请重新登录',
+  login_challenge_unsupported: '暂不支持 QQ 要求的验证方式，请尝试扫码登录',
+  login_verify_uin_mismatch: 'QQ 号与本次登录的账号不一致，请核对后重新输入',
+  login_sms_unavailable: '本次登录暂不能直接使用短信验证，请改用手机 QQ 验证',
+  login_challenge_mismatch: '验证步骤已变化，请刷新后重试',
+  login_captcha_invalid: '请填写完整的人机验证结果',
+  login_captcha_rejected: '人机验证未通过，请重新登录',
+  login_sms_format: '短信验证码应为 6 位数字',
+  login_sms_invalid: '短信验证码错误，请核对后重试',
+  login_sms_expired: '短信验证码已失效，请重新登录',
+  login_sms_refused: 'QQ 暂未允许发送短信，请使用手机 QQ 验证或扫码登录',
+  login_sms_cooldown: '请等倒计时结束后再试',
+  login_sms_response_invalid: '无法确认 QQ 返回的短信验证信息，请重新登录或改用扫码登录',
+  login_uplink_sms_pending: 'QQ 尚未收到短信，请稍后再次检查',
+  login_uplink_sms_cooldown: '请等倒计时结束后再检查短信',
+  login_uplink_sms_rejected: 'QQ 未通过短信验证，请核对发送手机号、收件号码和短信内容',
+  login_device_failed: '无法取得 QQ 新设备验证结果，请重新登录',
   qr_unavailable: '二维码不可用', qr_not_ready: '二维码尚未就绪', qr_codeexpired: '二维码已过期',
   qr_canceled: '已取消扫码登录', qr_invalid: '二维码已失效',
   device_utf8_limit: '设备名称或型号超过 UTF-8 字节限制',

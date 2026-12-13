@@ -189,9 +189,16 @@ pub(super) fn decode_poll(data: &[u8]) -> Result<Poll> {
     }
 }
 
-pub(super) fn decode_device_poll(data: &[u8], expected_uin: u32) -> Result<MacDevicePoll> {
+pub(super) fn decode_device_poll(
+    profile: Profile,
+    data: &[u8],
+    expected_uin: u32,
+) -> Result<MacDevicePoll> {
     check(expected_uin > 0, "LOGIN_ACCOUNT_MISMATCH")?;
-    let mut r = qr_body(data, 0x12)?;
+    let mut r = match profile {
+        Profile::Linux => qr_response(profile, data, 0x12)?,
+        Profile::Mac => qr_body(data, 0x12)?,
+    };
     Ok(match r.u8()? {
         0 => {
             check(

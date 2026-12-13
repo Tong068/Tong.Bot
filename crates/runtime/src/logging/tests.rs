@@ -140,6 +140,43 @@ impl std::io::Write for Buffer {
 }
 
 #[test]
+fn sms_interruption_prints_only_allowlisted_diagnostics() {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .event_format(super::text::Readable)
+        .with_writer(buffer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let events = Events::new();
+        events.publish(
+            "login-rejected",
+            json!({"code":"LOGIN_SMS_INTERRUPTED","stage":"get_security_sms",
+                "smsFlow":"nt","smsMethod":"receive","remoteCode":4,"prompt":"private-message",
+                "remoteState":2,"smsPrompt":"request_failed","smsUrlEscaped":false,
+                "title":"private-title","sign":"private-sign","sms":"private-sms"}),
+        );
+        events.publish(
+            "login-rejected",
+            json!({"code":"LOGIN_SMS_INTERRUPTED","stage":"get_security_sms",
+                "smsFlow":"private-flow","remoteState":123456,"smsPrompt":"private-message","smsUrlEscaped":"private-url"}),
+        );
+        let logs = json!(events.recent_logs()).to_string();
+        assert!(!logs.contains("private-"));
+        assert!(!logs.contains("\"remoteState\":123456"));
+    });
+    let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(output.contains("stage=get_security_sms"), "{output}");
+    assert!(output.contains("sms_flow=nt"), "{output}");
+    assert!(output.contains("sms_method=receive"), "{output}");
+    assert!(output.contains("remote_code=4"), "{output}");
+    assert!(output.contains("remote_state=2"), "{output}");
+    assert!(output.contains("sms_prompt=request_failed"), "{output}");
+    assert!(output.contains("sms_url_escaped=false"), "{output}");
+    assert!(!output.contains("private-"));
+}
+
+#[test]
 fn cookie_failure_logs_domain_and_remote_code_without_credentials() {
     let buffer = Buffer::default();
     let subscriber = tracing_subscriber::fmt()

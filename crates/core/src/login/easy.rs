@@ -19,6 +19,18 @@ const VERIFY: &str = "e2733bf403149913cbf80c7a95168bd4ca6935ee53cd39764beebe2e00
 pub struct Exchange {
     secret: SecretKey,
 }
+pub(super) struct LoginResponse {
+    pub fields: Vec<codec::Field>,
+    pub head: Vec<codec::Field>,
+    pub verified_header_uin: Option<u32>,
+}
+#[derive(Default)]
+pub(super) struct LoginHeader<'a> {
+    pub linux_password_version: Option<&'a str>,
+    pub country_code: Option<u32>,
+    pub cookie: &'a [u8],
+    pub long_cookie: &'a [u8],
+}
 pub struct SessionKey {
     key: Zeroizing<[u8; 32]>,
     ticket: Zeroizing<Vec<u8>>,
@@ -142,41 +154,67 @@ impl SessionKey {
         a1: &[u8],
         proof: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        check(
-            uin > 0 && !a1.is_empty() && a1.len() <= 32768 && !name.is_empty() && name.len() <= 255,
-            "EASY_LOGIN_INPUT",
-        )?;
-        let head = [
-            b(1, b(1, uin.to_string())),
-            b(
-                2,
-                [
-                    b(1, profile.os()),
-                    b(2, name),
-                    u(3, profile.nt_platform()),
-                    b(4, guid),
-                ]
-                .concat(),
-            ),
-            b(
-                3,
-                [
-                    b(1, profile.kernel()),
-                    u(2, profile.app_id().into()),
-                    b(3, "com.tencent.qq"),
-                    b(5, profile.qua()),
-                ]
-                .concat(),
-            ),
-            b(5, []),
-            b(7, u(1, 1)),
-        ]
-        .concat();
+        check(!a1.is_empty() && a1.len() <= 32768, "EASY_LOGIN_INPUT")?;
         let mut body = Zeroizing::new(b(1, a1));
         if let Some(proof) = proof {
             body.extend(b(2, proof));
         }
-        let plain = Zeroizing::new([b(1, head), b(2, &*body)].concat());
+        self.encode(profile, uin, guid, name, &body, LoginHeader::default())
+    }
+    pub(super) fn encode(
+        &self,
+        profile: crate::profile::Profile,
+        uin: u32,
+        guid: &[u8; 16],
+        name: &str,
+        body: &[u8],
+        header: LoginHeader<'_>,
+    ) -> Result<Vec<u8>> {
+        check(
+            uin > 0 && !name.is_empty() && name.len() <= 255,
+            "EASY_LOGIN_INPUT",
+        )?;
+        let mut account = b(1, uin.to_string());
+        if let Some(country_code) = header.country_code {
+            account.extend(u(2, country_code.into()));
+        }
+        let mut app = [
+            b(1, header.linux_password_version.unwrap_or(profile.kernel())),
+            u(2, profile.app_id().into()),
+            b(3, "com.tencent.qq"),
+        ]
+        .concat();
+        if header.linux_password_version.is_none() {
+            app.extend(b(5, profile.qua()));
+        }
+        let mut head = Zeroizing::new(
+            [
+                b(1, account),
+                b(
+                    2,
+                    [
+                        b(1, profile.os()),
+                        b(2, name),
+                        u(3, profile.nt_platform()),
+                        b(4, guid),
+                    ]
+                    .concat(),
+                ),
+                b(3, app),
+            ]
+            .concat(),
+        );
+        if !header.cookie.is_empty() {
+            head.extend(b(5, b(1, header.cookie)));
+        } else if header.linux_password_version.is_none() {
+            head.extend(b(5, []));
+        }
+        head.extend(b(7, u(1, 1)));
+        if !header.long_cookie.is_empty() {
+            head.extend(b(8, b(1, header.long_cookie)));
+        }
+        let mut plain = Zeroizing::new(b(1, &*head));
+        plain.extend(b(2, body));
         Ok([
             b(1, self.ticket.as_slice()),
             b(3, security::encrypt(&self.key, &crate::random()?, &plain)?),
@@ -184,7 +222,7 @@ impl SessionKey {
         ]
         .concat())
     }
-    fn response_plain(&self, body: &[u8], uin: u32) -> Result<Zeroizing<Vec<u8>>> {
+    pub(super) fn decode_response(&self, body: &[u8], uin: u32) -> Result<LoginResponse> {
         let f = codec::decode(body, 64)?;
         if let Some(ticket) = codec::blob(&f, 1)? {
             check(
@@ -193,22 +231,29 @@ impl SessionKey {
             )?;
         }
         let plain = Zeroizing::new(security::decrypt(&self.key, required(&f, 3)?)?);
-        let f = codec::decode(&plain, 64)?;
-        let head = nested(&f, 1)?;
-        if codec::blob(&head, 1)?.is_some() {
+        let fields = codec::decode(&plain, 64)?;
+        let head = nested(&fields, 1)?;
+        let verified_header_uin = if codec::blob(&head, 1)?.is_some() {
+            let account = text(&nested(&head, 1)?, 1)?;
             check(
-                text(&nested(&head, 1)?, 1)? == uin.to_string(),
-                "LOGIN_ACCOUNT_MISMATCH",
+                !account.is_empty() && account != "0",
+                "LOGIN_HEADER_ACCOUNT_MISSING",
             )?;
-        }
-        Ok(plain)
+            check(account == uin.to_string(), "LOGIN_HEADER_ACCOUNT_MISMATCH")?;
+            Some(uin)
+        } else {
+            None
+        };
+        Ok(LoginResponse {
+            fields,
+            head,
+            verified_header_uin,
+        })
     }
     /// Authenticated public error number only; never expose the server's text,
     /// challenge, tickets or identity in diagnostics.
     pub fn rejection_code(&self, body: &[u8], uin: u32) -> Result<Option<u64>> {
-        let plain = self.response_plain(body, uin)?;
-        let f = codec::decode(&plain, 64)?;
-        let head = nested(&f, 1)?;
+        let head = self.decode_response(body, uin)?.head;
         codec::blob(&head, 4)?
             .map(|e| codec::scalar(&codec::decode(e, 64)?, 1).map(|n| n.unwrap_or(0)))
             .transpose()
@@ -221,29 +266,34 @@ impl SessionKey {
             self.rejection_code(body, uin)? == Some(UNUSUAL_DEVICE),
             "MAC_DEVICE_CHALLENGE_REQUIRED",
         )?;
-        let plain = self.response_plain(body, uin)?;
-        let fields = codec::decode(&plain, 64)?;
+        let fields = self.decode_response(body, uin)?.fields;
         let body = security::strict_fields(required(&fields, 2)?, &[(1, 2), (2, 2), (3, 2)])?;
         let protect =
             security::strict_fields(required(&body, 3)?, &[(1, 2), (2, 2), (3, 2), (4, 2)])?;
         Ok(Zeroizing::new(required(&protect, 2)?.to_vec()))
     }
     pub fn response(&self, body: &[u8], uin: u32) -> Result<Tickets> {
-        let plain = self.response_plain(body, uin)?;
-        let f = codec::decode(&plain, 64)?;
-        let head = nested(&f, 1)?;
-        if let Some(e) = codec::blob(&head, 4)? {
+        let response = self.decode_response(body, uin)?;
+        if let Some(e) = codec::blob(&response.head, 4)? {
             let e = codec::decode(e, 64)?;
             check(
                 codec::scalar(&e, 1)?.unwrap_or(0) == 0,
                 "EASY_LOGIN_REJECTED",
             )?;
         }
-        let tickets = nested(&nested(&f, 2)?, 1)?;
+        Self::tickets(&nested(&response.fields, 2)?)
+    }
+    pub(super) fn tickets(body: &[codec::Field]) -> Result<Tickets> {
+        let tickets = nested(body, 1)?;
         let d2_key = required(&tickets, 6)?;
         check(d2_key.len() == 16, "EASY_LOGIN_KEY_LENGTH")?;
+        let a1 = codec::blob(&tickets, 3)?.unwrap_or_default();
+        check(
+            a1.len() <= 32768 && !a1.is_empty(),
+            "EASY_LOGIN_FIELD_MISSING",
+        )?;
         Ok(Tickets {
-            a1: Zeroizing::new(required(&tickets, 3)?.to_vec()),
+            a1: Zeroizing::new(a1.to_vec()),
             a2: Zeroizing::new(required(&tickets, 4)?.to_vec()),
             d2: Zeroizing::new(required(&tickets, 5)?.to_vec()),
             d2_key: Zeroizing::new(d2_key.to_vec()),
@@ -254,6 +304,145 @@ impl SessionKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_device_can_use_the_authenticated_header_only_if_the_result_omits_its_number() {
+        use crate::login::password::{Login, NEW_DEVICE, PASSWORD, Reply};
+
+        let uin = 3_200_000_001u32;
+        let session = SessionKey {
+            key: Zeroizing::new([9; 32]),
+            ticket: Zeroizing::new(b"session".to_vec()),
+        };
+        let mut login = Login::new(
+            crate::profile::Profile::Linux,
+            uin,
+            [1; 16],
+            Zeroizing::new("test-password".into()),
+            1234,
+        )
+        .unwrap();
+        let tickets = [b(3, "a1"), b(4, "a2"), b(5, "d2"), b(6, [2; 16])].concat();
+        let user = b(1, b(1, uin.to_string()));
+        let account = u(1, uin.into());
+        let reply = |header: &[u8], number: &[u8], uid: &str, tag: u32| {
+            let head = [header, &b(7, u(1, 1))].concat();
+            let info = [number, &b(2, uid), &b(3, b(1, "Test"))].concat();
+            let body = [b(1, &tickets), b(tag, info)].concat();
+            let plain = [b(1, head), b(2, body)].concat();
+            b(
+                3,
+                security::encrypt(&session.key, &[1; 12], &plain).unwrap(),
+            )
+        };
+        for number in [&[][..], account.as_slice()] {
+            let wire = reply(&user, number, "u_synthetic", 3);
+            assert!(matches!(
+                login.response(&session, NEW_DEVICE, &wire),
+                Ok(Reply::Accepted(auth)) if auth.uid == "u_synthetic"
+            ));
+        }
+        for (header, number, expected) in [
+            (vec![], vec![], "LOGIN_RESULT_ACCOUNT_MISSING"),
+            (b(1, []), vec![], "LOGIN_HEADER_ACCOUNT_MISSING"),
+            (
+                b(1, b(1, "12345678")),
+                vec![],
+                "LOGIN_HEADER_ACCOUNT_MISMATCH",
+            ),
+            (
+                b(1, b(1, "12345678")),
+                account.clone(),
+                "LOGIN_HEADER_ACCOUNT_MISMATCH",
+            ),
+            (user.clone(), u(1, 0), "LOGIN_RESULT_ACCOUNT_MISSING"),
+            (
+                user.clone(),
+                u(1, 12345678),
+                "LOGIN_RESULT_ACCOUNT_MISMATCH",
+            ),
+            (
+                user.clone(),
+                u(1, (1 << 32) + u64::from(uin)),
+                "LOGIN_RESULT_ACCOUNT_MISMATCH",
+            ),
+            (
+                user.clone(),
+                [account.clone(), account.clone()].concat(),
+                "PROTO_DUPLICATE",
+            ),
+            (
+                [user.clone(), user.clone()].concat(),
+                vec![],
+                "PROTO_DUPLICATE",
+            ),
+        ] {
+            let wire = reply(&header, &number, "u_synthetic", 3);
+            let result = login.response(&session, NEW_DEVICE, &wire);
+            assert_eq!(result.err().unwrap().code, expected);
+        }
+        for (command, wire, expected) in [
+            (NEW_DEVICE, reply(&user, &[], "", 3), "SESSION_UID_INVALID"),
+            (
+                PASSWORD,
+                reply(&user, &[], "u_synthetic", 4),
+                "LOGIN_RESULT_ACCOUNT_MISSING",
+            ),
+        ] {
+            assert_eq!(
+                login.response(&session, command, &wire).err().unwrap().code,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn new_device_cookies_do_not_authorize_sms() {
+        use crate::login::password::{DeviceChallenge, Login, PASSWORD, Reply};
+        let session = SessionKey {
+            key: Zeroizing::new([9; 32]),
+            ticket: Zeroizing::new(b"session".to_vec()),
+        };
+        let mut login = Login::new(
+            crate::profile::Profile::Linux,
+            12345678,
+            [42; 16],
+            Zeroizing::new("test-password".into()),
+            1234,
+        )
+        .unwrap();
+        let wire = |code, link: &str, cookie| {
+            let error = [u(1, code), b(5, link)].concat();
+            let head = [b(4, error), cookie].concat();
+            b(
+                3,
+                security::encrypt(&[9; 32], &[1; 12], &b(1, head)).unwrap(),
+            )
+        };
+        let captcha = wire(
+            140022008,
+            "https://t.captcha.qq.com/?sid=sample",
+            b(5, b(1, "captcha-only")),
+        );
+        assert!(matches!(
+            login.response(&session, PASSWORD, &captcha),
+            Ok(Reply::Captcha(_))
+        ));
+        let link = "https://accounts.qq.com/safe/verify?sig=example&uin-token=sample";
+        let device = wire(140022010, link, b(8, b(1, "long-only")));
+        assert!(matches!(
+            login.response(&session, PASSWORD, &device),
+            Ok(Reply::Verify(DeviceChallenge::NewDevice { urls, .. })) if urls == [link]
+        ));
+        for target in [link, ""] {
+            let device = wire(140022010, target, b(5, b(1, "new-device-only")));
+            assert!(matches!(
+                login.response(&session, PASSWORD, &device),
+                Ok(Reply::Verify(DeviceChallenge::NewDevice { .. }))
+            ));
+        }
+    }
+
     #[test]
     fn mac_device_continuation_matches_reference_and_authenticates_challenge() {
         let session = SessionKey {
@@ -407,7 +596,7 @@ mod tests {
             } else {
                 assert_eq!(
                     session.rejection_code(&wire, 12345678).err().unwrap().code,
-                    "LOGIN_ACCOUNT_MISMATCH"
+                    "LOGIN_HEADER_ACCOUNT_MISMATCH"
                 );
             }
             if let Ok(t) = result {

@@ -226,8 +226,45 @@
   .conflict-actions { padding: 12px; background: var(--warn-bg); border-radius: 8px; margin-block: 10px; }
   .conflict-actions p { margin-block-end: 8px; }
   .qr-content { text-align: center; }
+  .qq-login .field input { min-height: 42px; font-size: 1rem; }
+  .qq-login p { margin-block: 8px 14px; }
+  .qq-login input::-ms-reveal { display: none; }
+  .qq-captcha { display: block; border: 0; background: #fff; width: min(100%, 316px); height: 412px; margin: 0 auto; border-radius: 8px; }
+  .verification-heading, .verification-heading span { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .verification-heading { justify-content: space-between; margin-block-end: 12px; }
+  .verification-heading svg { color: var(--brand-accent); }
+  .verification-heading .primary svg { color: inherit; }
+  .verification-methods, .verification-actions { display: grid; gap: 10px; }
+  .verification-methods button { justify-content: start; text-align: start; gap: 14px; padding: 14px; font-size: .9rem; }
+  .verification-methods svg { color: var(--brand-accent); }
+  .verification-methods small { display: block; margin-block-start: 4px; font-weight: 400; }
+  .verification-actions button { min-block-size: 40px; }
+  .phone-instructions { text-align: start; font-size: .8125rem; }
+  .phone-instructions p { margin-block: 6px; }
+  .phone-instructions strong { margin-inline-end: .6em; font-weight: 600; }
+  .sms-entry { display: flex; align-items: end; gap: 10px; margin-block: 14px; }
+  .sms-entry .field { margin: 0; min-width: 0; flex: 1; }
+  .sms-entry input { letter-spacing: .3em; font-variant-numeric: tabular-nums; }
+  .sms-entry button { min-height: 42px; }
+  .uplink-sms { display: grid; gap: 12px; }
+  .qq-login .uplink-sms p { margin: 0; }
+  .uplink-sms dl { min-inline-size: 0; margin: 0; border-block: 1px solid var(--line); }
+  .uplink-sms dl > div { padding-block: 12px; }
+  .uplink-sms dl > div + div { border-block-start: 1px solid var(--line); }
+  .uplink-sms dt { font-size: .8125rem; }
+  .uplink-sms dd { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 4px 0 0; }
+  .uplink-sms bdi { flex: 1 1 8em; min-inline-size: 0; overflow-wrap: anywhere; white-space: break-spaces; font-size: 1.125rem; font-variant-numeric: tabular-nums; font-weight: 600; user-select: all; }
+  .uplink-sms .copy-control { flex-wrap: wrap; }
+  .uplink-sms .muted { font-size: .8125rem; }
+  @media (max-width: 374px) {
+    .uplink-sms dl > div { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px; }
+    .uplink-sms dd { display: contents; }
+    .uplink-sms bdi { grid-column: 1 / -1; }
+    .uplink-sms .copy-control { grid-area: 1 / 2; }
+  }
   .qr-frame { inline-size: min(280px,100%); aspect-ratio: 1; background: #fff; margin: 16px auto; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: #6e687d; }
   .qr-frame img { max-inline-size: 100%; object-fit: contain; display: block; }
+  .qr-frame > svg[role="img"] { display: block; max-inline-size: 100%; block-size: auto; }
   .qr-success { inline-size: 80px; block-size: 80px; font-size: 3rem; background: var(--good-bg); color: var(--good); border-radius: 50%; margin: 20px auto; }
   .conditions { padding-inline-start: 20px; color: var(--text-muted); font-size: .8125rem; }
   .debug-account { display: flex; align-items: center; gap: 8px; }

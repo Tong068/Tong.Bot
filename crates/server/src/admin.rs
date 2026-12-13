@@ -406,6 +406,14 @@ pub(super) fn routes() -> Router<Arc<App>> {
         )
         .route("/admin/api/instances/{id}/start", post(start_instance))
         .route(
+            "/admin/api/instances/{id}/password-login",
+            post(password_login),
+        )
+        .route(
+            "/admin/api/instances/{id}/verification",
+            get(verification).post(verify),
+        )
+        .route(
             "/admin/api/instances/{id}/renew-qr",
             post(renew_instance_qr),
         )
@@ -767,6 +775,55 @@ async fn renew_instance_qr(
         .find(|row| row["id"] == id.to_string())
         .map(Json)
         .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordLogin {
+    uin: String,
+    password: String,
+}
+
+async fn password_login(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    core::check(body.len() <= 4096, "INVALID_REQUEST")?;
+    let input: PasswordLogin =
+        serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
+    let password = Zeroizing::new(input.password);
+    drop(body);
+    app.manager()?
+        .login_password(id, &input.uin, password)
+        .await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn verification(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    let account = app.manager()?.account(Some(id)).await?;
+    Ok(Json(json!({"challenge":account.verification()?})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verify {
+    id: Uuid,
+    answer: tong_runtime::login::Answer,
+}
+
+async fn verify(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    core::check(body.len() <= 16384, "INVALID_REQUEST")?;
+    let input: Verify =
+        serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
+    app.manager()?
+        .account(Some(id))
+        .await?
+        .verify(input.id, input.answer)?;
+    Ok(Json(json!({"ok":true})))
 }
 async fn stop_instance(
     State(app): State<Arc<App>>,

@@ -159,49 +159,57 @@ async fn group_sender_roles_survive_bursts_member_info_and_admin_demotion() {
         // More than the former 32-waiter limit; the duplicate also needs an ACK.
         let mut frames = Vec::new();
         for sequence in 1..=40 {
-            frames.extend(response(
+            frames.push(response(
                 sso::PUSH,
                 sequence as u32 + 100,
                 push(sequence, ADMIN, "u_admin"),
                 OWNER,
             ));
         }
-        frames.extend(response(
+        frames.push(response(
             sso::PUSH,
             141,
             push(41, GROUP_OWNER, "u_group_owner"),
             OWNER,
         ));
-        frames.extend(response(
+        frames.push(response(
             sso::PUSH,
             142,
             push(42, MEMBER, "u_member"),
             OWNER,
         ));
-        frames.extend(response(sso::PUSH, 101, push(1, ADMIN, "u_admin"), OWNER));
-        peer.write_all(&frames).await.unwrap();
+        frames.push(response(sso::PUSH, 101, push(1, ADMIN, "u_admin"), OWNER));
+        // The transport rejects more than 32 undrained pushes. Pace the
+        // bursts by ACKs while withholding the roster across all 43 pushes.
+        let mut sent = 0;
         let mut acks = 0;
         let mut members = None;
         let mut ranges = false;
-        while acks < 43 || members.is_none() || !ranges {
-            let (seq, command) = request(&mut peer).await;
-            match command.as_str() {
-                sso::ACK => {
-                    acks += 1;
-                    reply(&mut peer, sso::ACK, seq, vec![]).await;
+        for batch in frames.chunks(16) {
+            peer.write_all(&batch.concat()).await.unwrap();
+            sent += batch.len();
+            while acks < sent || members.is_none() || !ranges {
+                let (seq, command) = request(&mut peer).await;
+                match command.as_str() {
+                    sso::ACK => {
+                        acks += 1;
+                        assert!(acks <= sent);
+                        reply(&mut peer, sso::ACK, seq, vec![]).await;
+                    }
+                    core::contacts::MEMBERS => assert!(
+                        members.replace(seq).is_none(),
+                        "same-group reads must coalesce"
+                    ),
+                    core::contacts::ROBOT_RANGES => {
+                        assert!(!ranges);
+                        ranges = true;
+                        reply(&mut peer, &command, seq, robots()).await;
+                    }
+                    _ => panic!("unexpected request: {command}"),
                 }
-                core::contacts::MEMBERS => assert!(
-                    members.replace(seq).is_none(),
-                    "same-group reads must coalesce"
-                ),
-                core::contacts::ROBOT_RANGES => {
-                    assert!(!ranges);
-                    ranges = true;
-                    reply(&mut peer, &command, seq, robots()).await;
-                }
-                _ => panic!("unexpected request: {command}"),
             }
         }
+        assert_eq!(acks, 43);
         // Waiting for roles must not prevent any push ACK from being written.
         reply(
             &mut peer,

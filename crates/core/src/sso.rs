@@ -419,7 +419,9 @@ pub fn encode_login_with_uin(r: &Request<'_>, uin: u32, signature: &Signature) -
         r.command == "wtlogin.login" || r.command == "wtlogin.trans_emp",
         "SIGNATURE_UNSUPPORTED",
     )?;
-    if wire_profile(r) == crate::profile::Profile::Mac {
+    if wire_profile(r) == crate::profile::Profile::Mac
+        || (r.command == "wtlogin.trans_emp" && uin != 0)
+    {
         encode_v12_identity(r, None, security(r, signature)?, &uin.to_string())
     } else {
         encode_v12(r, None, security(r, signature)?)
@@ -463,7 +465,13 @@ pub fn encode_nt_login(r: &Request<'_>, uin: u32, signature: &Signature) -> Resu
         uin > 0
             && matches!(
                 r.command,
-                crate::login::easy::KEY_EXCHANGE | crate::login::easy::EASY_LOGIN
+                crate::login::easy::KEY_EXCHANGE
+                    | crate::login::easy::EASY_LOGIN
+                    | crate::login::password::PASSWORD
+                    | crate::login::password::SALT_LIST
+                    | crate::login::password::AUTH_NEW_DEVICE
+                    | crate::login::password::NEW_DEVICE
+                    | crate::login::password::UNUSUAL
             ),
         "SSO_LIFECYCLE_COMMAND",
     )?;

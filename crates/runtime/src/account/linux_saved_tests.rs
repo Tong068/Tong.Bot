@@ -4,6 +4,9 @@ use crate::core::codec::{Reader, bytes as b, sized32, uint as u};
 use crate::core::login::easy::{EASY_LOGIN, KEY_EXCHANGE};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const DEVICE: &str = "1234567890abcdef1234567890abcdef";
+#[cfg(not(feature = "synthetic-peer"))]
+#[path = "password_tests.rs"]
+mod password_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -603,6 +606,10 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
             | core::security::ACCESS
             | core::login::easy::KEY_EXCHANGE
             | core::login::easy::EASY_LOGIN
+            | core::login::password::PASSWORD
+            | core::login::password::SALT_LIST
+            | core::login::password::AUTH_NEW_DEVICE
+            | core::login::password::NEW_DEVICE
     );
     let head = [
         seq.to_be_bytes().to_vec(),
@@ -643,7 +650,7 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
         .concat(),
     )
 }
-fn key_exchange(body: &[u8]) -> Vec<u8> {
+pub(super) fn key_exchange(body: &[u8]) -> Vec<u8> {
     use p256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
     let fields = codec::decode(body, 64).unwrap();
     let public = PublicKey::from_sec1_bytes(codec::blob(&fields, 1).unwrap().unwrap()).unwrap();

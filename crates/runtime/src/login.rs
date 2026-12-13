@@ -10,11 +10,16 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 mod easy;
+mod password;
 mod prepare;
 mod saved;
+mod verification;
 pub(crate) use easy::resume;
 pub(crate) use easy::{DeviceUi, resume_device};
+pub(crate) use password::{Credentials, perform_password};
 pub(crate) use saved::restore;
+pub(crate) use verification::Verification;
+pub use verification::{Answer, Challenge};
 /// A prepared socket with a D2 decoder, held at the EasyLogin or Alive reply
 /// until the account installs its observer. Saved tickets still require
 /// registration and a validated heartbeat; this socket is not online proof.

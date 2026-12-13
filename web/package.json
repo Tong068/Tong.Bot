@@ -1,6 +1,6 @@
 {
   "name": "tong-admin",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,6 +13,7 @@
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.12",
     "lucide-react": "^0.468.0",
+    "qrcode.react": "^4.2.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "@radix-ui/react-slot": "^1.1.3",

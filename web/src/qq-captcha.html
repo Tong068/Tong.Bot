@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    body { margin: 0; display: grid; grid-template-columns: 100%; justify-items: center; background: white; font: 14px system-ui, sans-serif; color: #574f63; }
+    #widget { width: min(100%, 300px); }
+    #widget iframe { min-height: 400px; }
+    #status { margin: 32px 8px; line-height: 1.6; text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="status" role="status">正在加载腾讯验证码…</div>
+  <div id="widget"></div>
+  <script>
+    const statusText = document.getElementById('status');
+    const widget = document.getElementById('widget');
+    let started = false;
+    let completed = false;
+    window.addEventListener('message', event => {
+      if (started || event.source !== parent || event.data?.type !== 'tong-captcha-start') return;
+      started = true;
+      const { appId, sid, uin, loginAppId } = event.data;
+      let timeout = setTimeout(() => fail('腾讯验证码脚本加载超时'), 15000);
+      function fail(message) {
+        if (completed) return;
+        completed = true;
+        clearTimeout(timeout);
+        widget.hidden = true;
+        statusText.hidden = false;
+        statusText.textContent = `${message}，请点击“刷新验证码”重试。`;
+      }
+      function ready() {
+        if (completed) return;
+        clearTimeout(timeout);
+        statusText.hidden = true;
+      }
+      function result(value) {
+        if (completed) return;
+        const randstr = value?.randstr ?? value?.randStr;
+        if (value?.ret !== 0 || value.errorCode || typeof value.ticket !== 'string' ||
+            value.ticket.startsWith('terror_') || !value.ticket || typeof randstr !== 'string' || !randstr) {
+          // SDK error messages may contain the challenge URL. Only display known numeric codes.
+          const code = Number(value?.errorCode);
+          if (code === 1007) fail('腾讯验证页面加载超时（1007）');
+          else if (code === 1008) fail('腾讯验证页面加载失败（1008）');
+          else if (Number.isInteger(code) && ((code >= 1001 && code <= 1013) || code === 1085)) fail(`腾讯验证组件出错（${code}）`);
+          else if (value?.ret === 2) fail('已关闭腾讯验证码');
+          else fail('未能完成腾讯验证');
+          return;
+        }
+        completed = true;
+        clearTimeout(timeout);
+        parent.postMessage({ type: 'tong-captcha-result', ticket: value.ticket, randstr }, event.origin);
+      }
+      function show() {
+        if (completed) return;
+        clearTimeout(timeout);
+        timeout = setTimeout(() => fail('腾讯验证页面加载超时'), 25000);
+        try {
+          const captcha = new TencentCaptcha(widget, appId, result, {
+            type: 'embed', showHeader: true, captchaWidth: Math.min(300, document.documentElement.clientWidth),
+            sid, uin, bizState: { uin }, login_appid: loginAppId, enableAged: 'true', ready
+          });
+          captcha.show();
+        } catch { fail('腾讯验证码启动失败'); }
+      }
+      function load(src, onError) {
+        if (completed) return;
+        const script = document.createElement('script');
+        script.onload = () => typeof TencentCaptcha === 'function' ? show() : onError();
+        script.onerror = onError;
+        script.src = src;
+        document.head.append(script);
+      }
+      load('https://captcha.gtimg.com/TCaptcha.js', () =>
+        load('https://ssl.captcha.qq.com/TCaptcha.js', () => fail('无法加载腾讯验证码脚本')));
+    });
+  </script>
+</body>
+</html>

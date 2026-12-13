@@ -33,13 +33,11 @@ futures-util = "0.3"
 flate2 = "1"
 tempfile = "3"
 aes-gcm = "0.10"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+percent-encoding = "2"
 argon2 = "0.5"
 base64 = "0.22"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-p256 = { version = "0.13", features = ["ecdh"] }
-

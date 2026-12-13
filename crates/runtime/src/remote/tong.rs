@@ -77,6 +77,8 @@ pub(super) struct Owner {
     sdk_generation: u64,
     connection: u64,
     pub uin: u32,
+    pub login_sms: bool,
+    pub login_sms_nt: bool,
     pub failed: bool,
     pub recovery_error: Option<&'static str>,
     pub token_expiry: u64,
@@ -87,19 +89,22 @@ pub(super) struct Owner {
 }
 impl Owner {
     pub async fn open(endpoint: Endpoint, device: &str, easy_uin: Option<u32>) -> Result<Context> {
-        Self::open_inner(endpoint, device, easy_uin, false).await
+        Self::open_inner(endpoint, device, easy_uin, "easy").await
     }
     pub async fn open_saved(endpoint: Endpoint, device: &str, uin: u32) -> Result<Context> {
-        Self::open_inner(endpoint, device, Some(uin), true).await
+        Self::open_inner(endpoint, device, Some(uin), "saved").await
+    }
+    pub async fn open_password(endpoint: Endpoint, device: &str, uin: u32) -> Result<Context> {
+        Self::open_inner(endpoint, device, Some(uin), "password").await
     }
     async fn open_inner(
         endpoint: Endpoint,
         device: &str,
         easy_uin: Option<u32>,
-        saved: bool,
+        kind: &'static str,
     ) -> Result<Context> {
         let flow = match easy_uin {
-            Some(uin) if uin > 0 => json!({"kind":if saved {"saved"} else {"easy"},"uin":uin}),
+            Some(uin) if uin > 0 => json!({"kind":kind,"uin":uin}),
             Some(_) => {
                 return Err(Error {
                     code: "LOGIN_ACCOUNT_MISMATCH",
@@ -154,6 +159,8 @@ impl Owner {
                     sdk_generation,
                     connection,
                     uin: easy_uin.unwrap_or(0),
+                    login_sms: kind == "password" && v["login_sms"] == 1,
+                    login_sms_nt: kind == "password" && v["login_sms_nt"] == 1,
                     failed: false,
                     recovery_error: None,
                     token_expiry: 0,
@@ -172,7 +179,7 @@ impl Owner {
                             code: "SIGNING_RESPONSE_INVALID",
                         })?
                         .to_owned(),
-                    saved_unverified: saved,
+                    saved_unverified: kind == "saved",
                     owner: Some(owner),
                     mac: None,
                     socket: None,
@@ -231,7 +238,10 @@ impl Owner {
     }
     fn apply_receipt(&mut self, input: &Value, signing_uin: u32, v: &Value) -> Result<()> {
         let op = input["action"]["op"].as_str().unwrap_or("sign");
-        let snapshot = !matches!(op, "next" | "complete_report" | "sign");
+        let snapshot = !matches!(
+            op,
+            "next" | "complete_report" | "sign" | "begin_verification"
+        );
         if snapshot || op == "sign" {
             let generation = number(v, "generation")?;
             let connection = number(v, "connection_generation")?;
@@ -383,7 +393,11 @@ impl Owner {
                 self.poll_at = Instant::now();
                 self.idle_delay = Duration::from_secs(5);
             }
-            "complete_security" | "security_failed" | "cancel_security" | "complete_report" => {
+            "complete_security"
+            | "security_failed"
+            | "cancel_security"
+            | "complete_report"
+            | "complete_verification" => {
                 self.pending = None;
             }
             "close" => {
@@ -433,6 +447,37 @@ impl Owner {
         })?;
         self.action(json!({"op":"connect","connection_generation":next}))
             .await?;
+        Ok(())
+    }
+    pub async fn begin_captcha(&mut self) -> Result<String> {
+        let receipt = self
+            .action(json!({"op":"begin_verification","operation":"captcha"}))
+            .await?;
+        check(
+            receipt.get("signature") == Some(&Value::Null),
+            "SIGNING_RESPONSE_INVALID",
+        )?;
+        Ok(verification_id(&receipt)?.to_owned())
+    }
+    pub async fn restart_password(&mut self, cancel_challenge: bool) -> Result<()> {
+        check(self.pending.is_none(), "SIGNING_PENDING_REQUEST")?;
+        if cancel_challenge {
+            self.action(json!({"op":"cancel"})).await?;
+        }
+        self.action(json!({"op":"retry"})).await?;
+        Ok(())
+    }
+    pub async fn verification_action(
+        &mut self,
+        op: &str,
+        id: &str,
+        outcome: Option<&str>,
+    ) -> Result<()> {
+        let mut action = json!({"op":op,"verification_id":id});
+        if let Some(kind) = outcome {
+            action["outcome"] = json!({"kind":kind});
+        }
+        self.action(action).await?;
         Ok(())
     }
     pub async fn sign(
@@ -498,8 +543,8 @@ impl Owner {
             p.kind.is_none() && p.dispatched && !p.unknown,
             "SIGNING_NOT_DISPATCHED",
         )?;
-        self.action(json!({"op":"complete_login","callback":p.callback,"outcome":outcome}))
-            .await?;
+        let action = json!({"op":"complete_login","callback":p.callback,"outcome":outcome});
+        self.action(action).await?;
         Ok(())
     }
     pub async fn initialize_account(&mut self) -> Result<()> {
@@ -708,6 +753,14 @@ impl Owner {
         }
         Ok(())
     }
+}
+fn verification_id(value: &Value) -> Result<&str> {
+    value["verification_id"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .ok_or(Error {
+            code: "SIGNING_RESPONSE_INVALID",
+        })
 }
 fn decode_body(v: &Value) -> Result<Vec<u8>> {
     let s = v["body"].as_str().ok_or(Error {

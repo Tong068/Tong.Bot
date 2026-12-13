@@ -232,6 +232,13 @@ impl Status {
             .then_some(self.code.as_str())
     }
 }
+pub(crate) enum StartMode {
+    Restore,
+    Qr,
+    RenewQr,
+    ConfirmDevice,
+    Password(crate::login::Credentials),
+}
 pub struct Account {
     _database: crate::messages::Database,
     storage_owner: std::sync::Mutex<Option<Store>>,
@@ -252,6 +259,7 @@ pub struct Account {
     expected_uin: std::sync::RwLock<Option<String>>,
     manager: Option<(std::sync::Weak<crate::manager::Manager>, uuid::Uuid)>,
     qr: Arc<Mutex<Option<crate::login::QrImage>>>,
+    verification: crate::login::Verification,
     sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::business::Job>>>,
     roster_queries: Mutex<Option<tokio::sync::mpsc::Sender<crate::roster::Query>>>,
     packets: Mutex<Option<tokio::sync::mpsc::Sender<crate::business::RawJob>>>,
@@ -314,6 +322,7 @@ impl Account {
             expected_uin: std::sync::RwLock::new(None),
             manager: None,
             qr: Arc::new(Mutex::new(None)),
+            verification: Default::default(),
             sender: Mutex::new(None),
             roster_queries: Mutex::new(None),
             packets: Mutex::new(None),
@@ -359,17 +368,14 @@ impl Account {
         Arc::get_mut(&mut account).expect("new account").manager = Some((manager, id));
         account
     }
-    async fn claim_identity(
-        &self,
-        session: &Session,
-    ) -> Result<Option<crate::manager::identity::Lease>> {
+    async fn claim_identity(&self, uin: &str) -> Result<Option<crate::manager::identity::Lease>> {
         match &self.manager {
             Some((manager, id)) => manager
                 .upgrade()
                 .ok_or(Error {
                     code: "SERVICE_STOPPING",
                 })?
-                .claim_login(*id, &session.uin)
+                .claim_login(*id, uin)
                 .await
                 .map(Some),
             None => Ok(None),
@@ -440,7 +446,7 @@ impl Account {
         self.events.publish("account", data);
     }
     pub async fn start(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(false, false, false).await
+        self.start_mode(StartMode::Restore).await
     }
     pub async fn send(
         &self,
@@ -660,11 +666,11 @@ impl Account {
         response.await.ok()?.ok()
     }
     pub async fn start_qr(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(true, false, false).await
+        self.start_mode(StartMode::Qr).await
     }
     /// Explicitly renew tickets for this owner; old state remains until A1 succeeds.
     pub async fn renew_qr(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(true, true, false).await
+        self.start_mode(StartMode::RenewQr).await
     }
     /// Explicit same-attempt Mac EasyLogin device confirmation. Never falls
     /// back to fresh QR/A1 login or discards the saved owner.
@@ -673,7 +679,13 @@ impl Account {
             self.profile == core::profile::Profile::Mac,
             "LOGIN_PROFILE_UNSUPPORTED",
         )?;
-        self.start_mode(false, false, true).await
+        self.start_mode(StartMode::ConfirmDevice).await
+    }
+    pub fn verification(&self) -> Result<Option<crate::login::Challenge>> {
+        self.verification.current()
+    }
+    pub fn verify(&self, id: uuid::Uuid, answer: crate::login::Answer) -> Result<()> {
+        self.verification.submit(id, answer)
     }
     pub async fn qr(&self) -> Result<crate::login::QrImage> {
         self.qr
@@ -686,12 +698,7 @@ impl Account {
                 code: "QR_UNAVAILABLE",
             })
     }
-    async fn start_mode(
-        self: &Arc<Self>,
-        allow_qr: bool,
-        renew: bool,
-        confirm_device: bool,
-    ) -> Result<()> {
+    pub(crate) async fn start_mode(self: &Arc<Self>, mode: StartMode) -> Result<()> {
         let mut task = self.task.lock().await;
         check(
             task.as_ref().is_none_or(|t| t.is_finished()),
@@ -703,7 +710,7 @@ impl Account {
         check(self.endpoint.is_some(), "CONNECTION_NOT_CONFIGURED")?;
         let store = Store::acquire(&self.root)?;
         let saved = store.read("session-state.json")?;
-        if allow_qr && !renew {
+        if matches!(mode, StartMode::Qr) {
             check(saved.is_none(), "QR_EXISTING_OWNER_STATE")?;
         }
         let session = saved.as_ref().map(|b| Session::parse(b)).transpose()?;
@@ -730,7 +737,20 @@ impl Account {
             session.as_ref().is_none_or(|s| s.signing_mode.is_some()),
             "SIGNING_POLICY_MISSING",
         )?;
-        check(session.is_some() || allow_qr, "LOGIN_QR_REQUIRED")?;
+        let restore = matches!(mode, StartMode::Restore | StartMode::ConfirmDevice);
+        check(session.is_some() || !restore, "LOGIN_QR_REQUIRED")?;
+        if let StartMode::Password(credentials) = &mode {
+            let uin = credentials.uin.to_string();
+            check(
+                self.expected_uin
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|owner| *owner == uin)
+                    && session.as_ref().is_none_or(|saved| saved.uin == uin),
+                "LOGIN_ACCOUNT_MISMATCH",
+            )?;
+        }
         let recorder = self.packet_debug.clone();
         let _ = tokio::task::spawn_blocking(move || recorder.resume()).await;
         let cancel = CancellationToken::new();
@@ -742,18 +762,15 @@ impl Account {
             status.running = true;
             status.online = false;
             status.registered = false;
-            status.state = if session.is_some() && !renew {
-                "restoring"
-            } else {
-                "fetching-qr"
-            }
-            .into();
-            status.code = if session.is_some() && !renew {
-                "LOGIN_RESTORE_STARTED"
-            } else {
-                "QR_FETCH_STARTED"
-            }
-            .into();
+            let (state, code) = match mode {
+                StartMode::Password(_) => ("authenticating", "LOGIN_PASSWORD_STARTED"),
+                StartMode::Restore | StartMode::ConfirmDevice => {
+                    ("restoring", "LOGIN_RESTORE_STARTED")
+                }
+                StartMode::Qr | StartMode::RenewQr => ("fetching-qr", "QR_FETCH_STARTED"),
+            };
+            status.state = state.into();
+            status.code = code.into();
             this.events.publish("account", json!(*status));
         }
         *self.storage_owner.lock().unwrap() = Some(store.clone());
@@ -763,46 +780,59 @@ impl Account {
             this.packet_debug.clone(),
             async move {
                 let result = async {
-                    let mut identity = match session.as_ref() {
-                        Some(s) => {
-                            crate::remote::cancellable(&cancel, this.claim_identity(s)).await?
+                    let owner = match &mode {
+                        StartMode::Password(credentials) => Some(credentials.uin.to_string()),
+                        _ => session.as_ref().map(|saved| saved.uin.clone()),
+                    };
+                    let mut identity = match owner {
+                        Some(uin) => {
+                            crate::remote::cancellable(&cancel, this.claim_identity(&uin)).await?
                         }
                         None => None,
                     };
-                    let (session, signer, connection) = match session.filter(|_| !renew) {
-                        Some(s) if !confirm_device => {
-                            return this.run_saved(s, &store, &cancel).await;
+                    let ui = || crate::login::DeviceUi {
+                        qr: this.qr.clone(),
+                        events: this.events.clone(),
+                        status: this.status.clone(),
+                    };
+                    let (session, signer, connection) = match mode {
+                        StartMode::Restore => {
+                            return this.run_saved(session.unwrap(), &store, &cancel).await;
                         }
-                        Some(s) => {
+                        StartMode::Password(credentials) => {
                             let generation = this.status.lock().await.generation + 1;
-                            let (session, signer, connection) = if confirm_device {
+                            let result = Box::pin(crate::login::perform_password(
+                                &store,
+                                this.endpoint.as_ref().unwrap(),
+                                credentials,
+                                &cancel,
+                                ui(),
+                                &this.verification,
+                                session.as_ref().map(Session::uid).transpose()?,
+                                generation,
+                                &this.address,
+                            ))
+                            .await?;
+                            if result.1.is_none() {
+                                return this.run_saved(result.0, &store, &cancel).await;
+                            }
+                            result
+                        }
+                        StartMode::ConfirmDevice => {
+                            let generation = this.status.lock().await.generation + 1;
+                            let (session, signer, connection) =
                                 Box::pin(crate::login::resume_device(
                                     &store,
                                     this.endpoint.as_ref().unwrap(),
-                                    s,
+                                    session.unwrap(),
                                     &cancel,
-                                    crate::login::DeviceUi {
-                                        qr: this.qr.clone(),
-                                        events: this.events.clone(),
-                                        status: this.status.clone(),
-                                    },
+                                    ui(),
                                     generation,
                                 ))
-                                .await?
-                            } else {
-                                Box::pin(crate::login::resume(
-                                    &store,
-                                    this.endpoint.as_ref().unwrap(),
-                                    s,
-                                    &cancel,
-                                    generation,
-                                    &this.address,
-                                ))
-                                .await?
-                            };
+                                .await?;
                             (session, signer, Some(connection))
                         }
-                        None => {
+                        StartMode::Qr | StartMode::RenewQr => {
                             this.state("fetching-qr", "QR_FETCH_STARTED").await;
                             let expected_uin = this
                                 .expected_uin

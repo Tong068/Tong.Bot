@@ -14,6 +14,329 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it('keeps the bound QQ number and clears the password on failed submission', async () => {
+    const user = userEvent.setup();
+    const login = vi.spyOn(api, 'passwordLogin').mockRejectedValue(new ApiError(422, 'LOGIN_PASSWORD_INVALID', 'LOGIN_PASSWORD_INVALID'));
+    render(<Accounts instances={[{ ...instance, uin: 12345678, hasTickets: true }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '密码登录' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByLabelText('QQ 号')).toHaveAttribute('readonly');
+    expect(dialog.getByLabelText('QQ 号')).toHaveValue('12345678');
+    const password = dialog.getByLabelText('QQ 密码');
+    expect(password).toHaveAttribute('type', 'password');
+    await user.type(password, 'test-only');
+    await user.click(dialog.getByRole('button', { name: '显示QQ 密码' }));
+    expect(password).toHaveAttribute('type', 'text');
+    await user.click(dialog.getByRole('button', { name: '登录 QQ' }));
+    expect(login).toHaveBeenCalledExactlyOnceWith('one', '12345678', 'test-only');
+    expect(dialog.getByLabelText('QQ 密码')).toHaveValue('');
+    expect(dialog.getByLabelText('QQ 密码')).toHaveAttribute('type', 'password');
+    expect(dialog.getByRole('alert')).toHaveTextContent('QQ 号或密码错误');
+  });
+
+  it('accepts only a successful result from the current sandboxed captcha', async () => {
+    const user = userEvent.setup();
+    const challenge = { id: 'current', kind: 'captcha' as const, expiresAt: Date.now() + 180000, uin: 12345678, url: 'https://t.captcha.qq.com/example?sid=sample' };
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-captcha' }]} nodes={[]} loading={false} refresh={refresh} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    const previous = (await screen.findByTitle('腾讯人机验证码') as HTMLIFrameElement).contentWindow;
+    await user.click(screen.getByRole('button', { name: '刷新验证码' }));
+    const frame = screen.getByTitle('腾讯人机验证码') as HTMLIFrameElement;
+    expect(frame).toHaveAttribute('sandbox', 'allow-scripts allow-same-origin');
+    expect(frame).not.toHaveAttribute('srcdoc');
+    expect(frame.src).toMatch(/^data:text\/html;charset=utf-8,/);
+    expect(decodeURIComponent(frame.src)).not.toContain('sid=sample');
+    const result = (source: Window | null, origin = 'null', ticket = 'test-ticket') => {
+      window.dispatchEvent(new MessageEvent('message', { source, origin, data: { type: 'tong-captcha-result', ticket, randstr: 'sample' } }));
+    };
+    act(() => {
+      result(previous);
+      result(window);
+      result(frame.contentWindow, 'https://example.invalid');
+      result(frame.contentWindow, 'null', 'terror_invalid');
+    });
+    expect(verify).not.toHaveBeenCalled();
+    await act(async () => { result(frame.contentWindow); result(frame.contentWindow); });
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'current', { kind: 'captcha', ticket: 'test-ticket', randstr: 'sample' });
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(screen.queryByTitle('腾讯人机验证码')).not.toBeInTheDocument();
+  });
+
+  it('offers only the SMS methods returned by QQ and waits for the user', async () => {
+    const user = userEvent.setup();
+    const challenge = { id: 'choice', kind: 'sms_request' as const, phoneNum: '138****5678', uplink: true, receive: true, expiresAt: Date.now() + 60000 };
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-sms-request' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    expect(await screen.findByRole('button', { name: '获取短信验证码' })).toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '主动发送短信' }));
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'choice', { kind: 'request_uplink' });
+  });
+
+  it.each([
+    ['get_security_sms', '获取短信验证码', 2],
+    ['get_security_sms', '获取短信验证码', 4],
+    ['query_verify_method', '查询新设备验证方式', 4],
+    ['check_verify_type', '确认短信验证方式', 4],
+  ] as const)('shows QQ rejection during %s before switching manually to phone verification', async (stage, label, remoteCode) => {
+    const user = userEvent.setup();
+    const challenge = { id: 'issue', kind: 'sms_issue', stage, method: 'receive',
+      remoteCode, message: '请在手机 QQ 查看安全提示。', expiresAt: Date.now() + 60000 } as const;
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-sms-action' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByText(challenge.message)).toBeInTheDocument();
+    expect(dialog.getByText(remoteCode === 4 ? 'QQ 已中断本次短信验证。' : 'QQ 要求进一步验证身份。')).toBeInTheDocument();
+    expect(dialog.getByText(`${label}（QQ 返回码 ${remoteCode}）`)).toBeInTheDocument();
+    expect(dialog.queryByRole('img')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('link')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('button', { name: /重试|获取|已完成/ })).not.toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole('button', { name: '改用手机 QQ 验证' }));
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'issue', { kind: 'phone' });
+    expect(dialog.queryByText(challenge.message)).not.toBeInTheDocument();
+  });
+
+  it('retries an explicitly retryable SMS request only after cooldown and a click', async () => {
+    vi.useFakeTimers();
+    const challenge = { id: 'retry', kind: 'sms_issue', stage: 'get_security_sms', method: 'uplink',
+      remoteCode: 3, retryAt: Date.now() + 2000, expiresAt: Date.now() + 60000 } as const;
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-sms-action' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '继续验证' })); });
+    expect(screen.getByRole('button', { name: '2 秒后重试' })).toBeDisabled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(verify).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新获取短信内容' })); });
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'retry', { kind: 'retry_sms' });
+  });
+
+  it('requires the user to re-enter their QQ number for an explicit UIN challenge', async () => {
+    const user = userEvent.setup();
+    const challenge = { id: 'check-uin', kind: 'verify_uin' as const, expiresAt: Date.now() + 60000 };
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-verify-uin' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    const input = await dialog.findByLabelText('QQ 号');
+    expect(input).toHaveValue('');
+    expect(dialog.queryByRole('link')).not.toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+    await user.type(input, '12345678');
+    await user.click(dialog.getByRole('button', { name: '核对并查看短信' }));
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'check-uin', { kind: 'verify_uin', uin: '12345678' });
+  });
+
+  it.each([['123?body=bad', '0007'], ['12345', '0\u202e012'], ['12345', ''], ['12345', '1'.repeat(4097)]])('hides malformed uplink instructions %#', async (sendTo, sms) => {
+    const challenge = { id: 'bad', kind: 'uplink_sms' as const, phoneNum: null, retryAt: 0, sendTo, sms, expiresAt: Date.now() + 60000 };
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge });
+    const verify = vi.spyOn(api, 'verify');
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-uplink-sms' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('QQ 返回的短信信息不完整');
+    expect(dialog.queryByRole('link')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('button', { name: /复制|已发送/ })).not.toBeInTheDocument();
+    expect(dialog.getByRole('button', { name: '改用手机 QQ 验证' })).toBeEnabled();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('copies exact uplink instructions, opens a draft and checks only on explicit confirmation', async () => {
+    const user = userEvent.setup();
+    const challenge = { id: 'uplink-1', kind: 'uplink_sms' as const, phoneNum: '138****5678',
+      sendTo: '00123456', sms: '0012 A+B &测', retryAt: 0, expiresAt: Date.now() + 60000 };
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-uplink-sms' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByText('138****5678')).toBeInTheDocument();
+    expect(dialog.getByText(challenge.sms)).toBeInTheDocument();
+    expect(dialog.getByText(challenge.sendTo)).toBeInTheDocument();
+    expect(dialog.queryByRole('img')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(dialog.getByRole('link', { name: '打开短信应用' })).toHaveAttribute('href', `sms:${challenge.sendTo}?body=${encodeURIComponent(challenge.sms)}`);
+    await user.click(dialog.getByRole('button', { name: '复制号码' }));
+    expect(await navigator.clipboard.readText()).toBe(challenge.sendTo);
+    await user.click(dialog.getByRole('button', { name: '复制内容' }));
+    expect(await navigator.clipboard.readText()).toBe(challenge.sms);
+    expect(verify).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole('button', { name: '已发送短信，点击验证' }));
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'uplink-1', { kind: 'check_uplink' });
+    expect(dialog.queryByText(challenge.sms)).not.toBeInTheDocument();
+  });
+
+  it('does not poll for uplink success and removes the SMS at the original expiry', async () => {
+    vi.useFakeTimers();
+    const challenge = { id: 'retry', kind: 'uplink_sms' as const, phoneNum: null,
+      sendTo: '00123', sms: '0007', retryAt: Date.now() + 2000, expiresAt: Date.now() + 3500 };
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge });
+    const verify = vi.spyOn(api, 'verify');
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-uplink-sms' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '继续验证' })); });
+    expect(screen.getByRole('button', { name: '2 秒后再次检查' })).toBeDisabled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(screen.getByRole('button', { name: '再次检查' })).toBeEnabled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(screen.queryByText(challenge.sms)).not.toBeInTheDocument();
+    expect(screen.getByText('验证已过期，请重新登录。')).toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it.each(['phone', 'device'] as const)('shows a local %s QR only for the current challenge and removes it at expiry', async kind => {
+    vi.useFakeTimers();
+    const url = kind === 'device' ? 'https://accounts.qq.com/verify?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq'
+      : 'https://accounts.qq.com/safe/verify?sig=test-device&uin-token=test-account';
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge: { id: 'device-1', kind, device: true, url, expiresAt: Date.now() + 1500 } });
+    const verify = vi.spyOn(api, 'verify');
+    render(<Accounts instances={[{ ...instance, connected: true, state: `waiting-for-${kind}` }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '继续验证' })); });
+    const dialog = within(screen.getByRole('dialog'));
+    const qr = dialog.getByRole('img', { name: kind === 'device' ? '手机 QQ 新设备验证二维码' : '手机 QQ 安全验证二维码' });
+    expect(qr.tagName).toBe('svg');
+    expect(qr.querySelector('path[fill="#000000"]')).toBeInTheDocument();
+    expect(dialog.queryByRole('link')).not.toBeInTheDocument();
+    expect(dialog.queryByText('复制验证链接')).not.toBeInTheDocument();
+    expect(qr.outerHTML).not.toContain('str_url');
+    expect(screen.getByRole('dialog').innerHTML).not.toContain('test-device');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(dialog.queryByRole('img')).not.toBeInTheDocument();
+    expect(dialog.getByText('验证已过期，请重新登录。')).toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['/safe/up/sms/verify', '主动发送短信', '接收验证码'],
+    ['/safe/uin/up/sms/verify', '主动发送短信', '接收验证码'],
+    ['/safe/phone/verify', '接收验证码', '主动发送短信'],
+  ])('shows only the applicable SMS instructions for %s and waits for confirmation', async (path, instruction, other) => {
+    const user = userEvent.setup();
+    const url = `https://accounts.qq.com${path}?sig=test`;
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge: { id: 'phone', kind: 'phone', device: false, url, expiresAt: Date.now() + 60000 } }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-phone' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByText(instruction)).toBeInTheDocument();
+    expect(dialog.queryByText(other)).not.toBeInTheDocument();
+    expect(dialog.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('button', { name: /改用手机/ })).not.toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole('button', { name: '已完成验证，继续登录' }));
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'phone', { kind: 'continue' });
+    expect(dialog.queryByRole('img')).not.toBeInTheDocument();
+  });
+
+  it('retains the original phone QR after QQ refuses the SMS credential', async () => {
+    const url = 'https://accounts.qq.com/safe/verify?sig=test&uin-token=test';
+    const challenge = { id: 'fallback', kind: 'phone' as const, device: true, smsError: 'LOGIN_COOKIE_INVALID', url, expiresAt: Date.now() + 60000 };
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge });
+    const verify = vi.spyOn(api, 'verify');
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-phone' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByText('QQ 未接受短信验证凭据，请扫码继续。')).toBeInTheDocument();
+    expect(dialog.getByRole('img', { name: '手机 QQ 安全验证二维码' })).toBeInTheDocument();
+    expect(dialog.queryByRole('link')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('button', { name: '获取短信验证码' })).not.toBeInTheDocument();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('lets a user switch from the security page to an available device confirmation', async () => {
+    const user = userEvent.setup();
+    const url = 'https://accounts.qq.com/safe/verify?sig=test&uin-token=test';
+    vi.spyOn(api, 'verification').mockResolvedValueOnce({ challenge: { id: 'phone', kind: 'phone', device: true, url, expiresAt: Date.now() + 60000 } }).mockResolvedValue({ challenge: null });
+    const verify = vi.spyOn(api, 'verify').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-phone' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    await user.click(await screen.findByRole('button', { name: '改用手机 QQ 扫码确认' }));
+    expect(verify).toHaveBeenCalledExactlyOnceWith('one', 'phone', { kind: 'device' });
+  });
+
+  it.each(['https://evil.qq.com/safe/verify?sig=test', 'https://accounts.qq.com/redirect?sig=test',
+    'https://accounts.qq.com/safe/verify', 'https://accounts.qq.com/safe/verify?sig=test&sig=other'])('blocks unrelated or invalid phone QR input %#', async url => {
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge: { id: 'phone', kind: 'phone', device: false, url, expiresAt: Date.now() + 60000 } });
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-phone' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '继续验证' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('无法生成手机 QQ 验证二维码');
+    expect(dialog.queryByRole('img')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('button', { name: /已完成验证/ })).not.toBeInTheDocument();
+  });
+
+  it('distinguishes a new device system error from an invalid password or SMS code', async () => {
+    const user = userEvent.setup();
+    render(<Accounts instances={[{ ...instance, error: 'LOGIN_NEW_DEVICE_SYSTEM_FAILED' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '密码登录' }));
+    const dialog = within(screen.getByRole('dialog'));
+    const alert = dialog.getByRole('alert');
+    expect(alert).toHaveTextContent('新设备登录阶段返回系统错误（140022002）');
+    expect(alert).not.toHaveTextContent(/密码错误|短信验证码错误/);
+    expect(dialog.getByRole('button', { name: '改用扫码登录' })).toBeEnabled();
+  });
+
+  it.each([
+    ['LOGIN_SSO_ENCRYPTION_INVALID', '加密方式异常'],
+    ['LOGIN_HEADER_ACCOUNT_MISMATCH', '响应头中的账号与本次登录的 QQ 号不一致'],
+    ['LOGIN_RESULT_ACCOUNT_MISSING', '缺少有效的 QQ 号'],
+    ['LOGIN_RESULT_ACCOUNT_MISMATCH', '登录结果中的账号与本次登录的 QQ 号不一致'],
+  ])('does not report a locally bound account for %s on a pending instance', async (error, message) => {
+    render(<Accounts instances={[{ ...instance, pendingLogin: true, uin: 0, hasTickets: false, error }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '密码登录' }));
+    const alert = within(screen.getByRole('dialog')).getByRole('alert');
+    expect(alert).toHaveTextContent(message);
+    expect(alert).not.toHaveTextContent('此实例绑定');
+  });
+
+  it.each([false, true])('offers QR login when QQ rejects the SMS credential (saved tickets %s)', async hasTickets => {
+    const user = userEvent.setup();
+    const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, hasTickets, error: 'LOGIN_COOKIE_INVALID' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '密码登录' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByRole('alert')).toHaveTextContent('QQ 未接受本次验证凭据');
+    await user.click(dialog.getByRole('button', { name: '改用扫码登录' }));
+    expect(command).toHaveBeenCalledExactlyOnceWith('one', hasTickets ? 'renew-qr' : 'start');
+  });
+
+  it.each(['https://qq.com.example.invalid/', 'http://accounts.qq.com/', `https://accounts.qq.com/?str_url=${'a'.repeat(3000)}`])('rejects unsafe or oversized device QR input %#', async url => {
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge: { id: 'device-2', kind: 'device', url, expiresAt: Date.now() + 60000 } });
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-device' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '继续验证' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法生成手机 QQ 验证二维码');
+    expect(within(screen.getByRole('dialog')).queryByRole('img')).not.toBeInTheDocument();
+  });
+
+  it.each(['https://qq.com.example.invalid/?sid=1', 'http://t.captcha.qq.com/?sid=2', 'https://t.captcha.qq.com/'])('blocks invalid verification links %s', async url => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'verification').mockResolvedValue({ challenge: { kind: 'captcha', id: 'invalid', uin: 12345678, url, expiresAt: Date.now() + 60000 } });
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-captcha' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法识别腾讯验证链接');
+    expect(screen.queryByTitle('腾讯人机验证码')).not.toBeInTheDocument();
+  });
+
+  it('stops the selected instance and discards a late verification fetch when cancelled', async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(api, 'verification').mockImplementation(() => new Promise(() => {}));
+    const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-sms' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '继续验证' }));
+    await user.click(screen.getByRole('button', { name: '取消登录' }));
+    expect(command).toHaveBeenCalledExactlyOnceWith('one', 'stop');
+    expect(read.mock.calls[0][1]?.aborted).toBe(true);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
   it.each([null, "SIGNING_SERVER_DISCONNECTED", "REGISTER_REJECTED"])("retries unfinished first login with fresh QR instead of restoring failed tickets (%s)", async error => {
     const user = userEvent.setup();
     const command = vi.spyOn(api, "command").mockResolvedValue(undefined);

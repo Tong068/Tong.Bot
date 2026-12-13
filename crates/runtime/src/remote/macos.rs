@@ -452,6 +452,17 @@ impl Owner {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|c| c == command)))
     }
+    fn track_login(&mut self, command: &str, seq: u32) {
+        self.pending = Some(Pending {
+            callback: json!({"binding":{"connection_generation":self.connection,"seq":seq,"transport_uin":self.uin,"command":command}}),
+            generation: self.generation,
+            kind: None,
+            delivery: Default::default(),
+            dispatched: false,
+            prepared_at: Instant::now(),
+            packet_digest: None,
+        });
+    }
     pub async fn sign(
         &mut self,
         operation: Option<&str>,
@@ -479,6 +490,12 @@ impl Owner {
                         | ("key_exchange", core::login::easy::KEY_EXCHANGE)
                         | ("easy_login", core::login::easy::EASY_LOGIN)
                         | ("device_login", core::login::easy::UNUSUAL_LOGIN)
+                        | (
+                            "password" | "captcha_continue",
+                            core::login::password::PASSWORD
+                        )
+                        | ("new_device", core::login::password::NEW_DEVICE)
+                        | ("unusual_device", core::login::password::UNUSUAL)
                 ),
                 "MAC_LOGIN_ENTRY_UNSUPPORTED",
             )?;
@@ -486,15 +503,7 @@ impl Owner {
         let v=self.mutate("/api/sign/request".into(),json!({"profile":Profile::Mac,"context_id":self.id,"generation":self.generation,"connection_generation":self.connection,"command":command,"seq":seq,"body":hex::encode(body)})).await?;
         let signature = self.signature(&v, command, false)?;
         if operation.is_some() {
-            self.pending = Some(Pending {
-                callback: json!({"binding":{"connection_generation":self.connection,"seq":seq,"transport_uin":uin,"command":command}}),
-                generation: self.generation,
-                kind: None,
-                delivery: Default::default(),
-                dispatched: false,
-                prepared_at: Instant::now(),
-                packet_digest: None,
-            });
+            self.track_login(command, seq);
         }
         Ok(signature)
     }

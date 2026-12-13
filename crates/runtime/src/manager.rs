@@ -9,7 +9,7 @@ mod startup_tests;
 mod storage;
 use crate::{
     Events,
-    account::Account,
+    account::{Account, StartMode},
     core::{Error, Result, check},
     device::Device,
     remote::Endpoint,
@@ -26,12 +26,6 @@ pub const MAX_ACCOUNTS: usize = 3000;
 
 fn default_roster_cache() -> bool {
     true
-}
-
-enum StartMode {
-    Restore,
-    Qr,
-    RenewQr,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -621,6 +615,24 @@ impl Manager {
     pub async fn renew_qr(&self, id: uuid::Uuid) -> Result<()> {
         self.start_mode(Some(id), StartMode::RenewQr).await
     }
+    pub async fn login_password(
+        &self,
+        id: uuid::Uuid,
+        uin: &str,
+        password: Zeroizing<String>,
+    ) -> Result<()> {
+        valid_uin(uin)?;
+        check(
+            !password.is_empty() && password.len() <= 256 && !password.contains('\0'),
+            "LOGIN_PASSWORD_REQUIRED",
+        )?;
+        let credentials = crate::login::Credentials {
+            uin: uin.parse().unwrap(),
+            password,
+        };
+        self.start_mode(Some(id), StartMode::Password(credentials))
+            .await
+    }
     async fn start_mode(&self, id: Option<uuid::Uuid>, mode: StartMode) -> Result<()> {
         let _op = self.operation.lock().await;
         check(!self.is_closing(), "SERVICE_STOPPING")?;
@@ -636,12 +648,11 @@ impl Manager {
             id
         };
         let a = self.account(Some(id)).await?;
-        match mode {
-            StartMode::Restore => a.start().await?,
-            StartMode::Qr if self.record_by_id(id).await?.pending_login => a.renew_qr().await?,
-            StartMode::Qr => a.start_qr().await?,
-            StartMode::RenewQr => a.renew_qr().await?,
-        }
+        let mode = match mode {
+            StartMode::Qr if self.record_by_id(id).await?.pending_login => StartMode::RenewQr,
+            other => other,
+        };
+        a.start_mode(mode).await?;
         if let Err(error) = self.remember_running(id, true).await {
             // Do not leave an accepted but unrecorded account running.
             if let Err(stop_error) = a.stop().await {

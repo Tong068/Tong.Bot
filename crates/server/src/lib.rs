@@ -94,12 +94,15 @@ impl From<Error> for ApiError {
                 | "ACCOUNT_ALREADY_RUNNING"
                 | "ACCOUNT_ALREADY_ONLINE"
                 | "ACCOUNT_LOGIN_IN_PROGRESS"
+                | "LOGIN_CHALLENGE_EXPIRED"
+                | "LOGIN_CHALLENGE_MISMATCH"
+                | "LOGIN_ACCOUNT_MISMATCH"
                 | "LOGIN_QR_REQUIRED"
                 | "ACCOUNT_ALREADY_EXISTS"
                 | "ACCOUNT_DEVICE_ALREADY_EXISTS"
                 | "ACCOUNT_TRANSFER_SUSPENDED"
                 | "ACCOUNT_SESSION_MISSING" => 409,
-                "TRANSFER_BUSY" => 429,
+                "TRANSFER_BUSY" | "LOGIN_SMS_COOLDOWN" | "LOGIN_UPLINK_SMS_COOLDOWN" => 429,
                 _ => 422,
             },
         )
@@ -494,7 +497,8 @@ async fn capabilities() -> ApiJson<Value> {
         json!({"backend":"native-rust","role":"protocol-client","profile":core::PROFILE,"profiles":[{"profile":core::profile::Profile::Linux,"version":"3.2.35-54395","implemented":true},{"profile":core::profile::Profile::Mac,"version":"7.0.3-54395","implemented":true,"realQqVerified":false}],
         "hostPlatform":std::env::consts::OS,"hostArchitecture":std::env::consts::ARCH,
         "signing":"external-api-only","coldSigning":false,"postLoginSigning":false,
-        "qrLogin":true,"restore":true,"messageReception":true,"messageSending":true,
+        "qrLogin":true,"passwordLogin":true,"smsVerification":true,"captchaVerification":true,
+        "restore":true,"messageReception":true,"messageSending":true,
         "qqConnectionRole":"client","ticketOwner":"client","multiAccount":true,"accountTransfer":true}),
     )
 }

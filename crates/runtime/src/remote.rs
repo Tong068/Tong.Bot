@@ -180,6 +180,18 @@ impl Endpoint {
         }
         tong::Owner::open(self.clone(), &device.device_id, Some(uin)).await
     }
+    pub(crate) async fn open_password(
+        &self,
+        device: &crate::device::Device,
+        uin: u32,
+    ) -> Result<Context> {
+        device.validate()?;
+        check(uin > 0, "LOGIN_ACCOUNT_MISMATCH")?;
+        if device.profile == core::profile::Profile::Mac.id() {
+            return macos::Owner::open(self.clone(), device, uin).await;
+        }
+        tong::Owner::open_password(self.clone(), &device.device_id, uin).await
+    }
     pub(crate) async fn open_mac_qr_renewal(
         &self,
         device: &crate::device::Device,
@@ -279,6 +291,12 @@ pub struct Context {
     mac: Option<macos::Owner>,
 }
 impl Context {
+    pub(crate) fn supports_login_sms(&self) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.login_sms)
+    }
+    pub(crate) fn supports_nt_sms(&self) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.login_sms_nt)
+    }
     pub(crate) fn needs_recovery(&self) -> bool {
         self.saved_unverified && self.owner.is_some()
     }
@@ -470,6 +488,26 @@ impl Context {
             return mac.login_dispatched().await;
         }
         self.owner()?.login_dispatched().await
+    }
+    pub(crate) async fn begin_captcha(&mut self) -> Result<Option<String>> {
+        if self.is_mac() {
+            return Ok(None);
+        }
+        self.owner()?.begin_captcha().await.map(Some)
+    }
+    pub(crate) async fn restart_password(&mut self, cancel_challenge: bool) -> Result<()> {
+        if self.is_mac() {
+            return Ok(());
+        }
+        self.owner()?.restart_password(cancel_challenge).await
+    }
+    pub(crate) async fn verification_action(
+        &mut self,
+        op: &str,
+        id: &str,
+        outcome: Option<&str>,
+    ) -> Result<()> {
+        self.owner()?.verification_action(op, id, outcome).await
     }
     pub(crate) fn login_write_state(&mut self) -> Result<crate::transport::WriteState> {
         if let Some(mac) = &self.mac {

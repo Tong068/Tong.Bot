@@ -1,6 +1,7 @@
 //! Fixed 54395 V1 login ECDH and QR/OICQ/A1 codecs.
 pub mod easy;
 mod mac;
+pub mod password;
 use crate::{
     Error, Result, check,
     codec::{self, Reader, sized16},
@@ -244,15 +245,24 @@ pub fn mac_device_qr_fetch(
     uin: u32,
     challenge: &[u8],
 ) -> Result<Vec<u8>> {
+    device_qr_fetch(Profile::Mac, guid, name, uin, challenge)
+}
+pub fn device_qr_fetch(
+    profile: Profile,
+    guid: &[u8; 16],
+    name: &str,
+    uin: u32,
+    challenge: &[u8],
+) -> Result<Vec<u8>> {
     check(
         uin > 0 && !challenge.is_empty() && challenge.len() <= 32768,
         "MAC_DEVICE_CHALLENGE_REQUIRED",
     )?;
     qr_fetch_inner(
-        Profile::Mac,
+        profile,
         guid,
         name,
-        Profile::Mac.sub_app_id(),
+        profile.sub_app_id(),
         uin,
         Some(challenge),
     )
@@ -265,7 +275,10 @@ fn qr_fetch_inner(
     uin: u32,
     challenge: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    check(profile == Profile::Mac || uin == 0, "QR_ACCOUNT_PROFILE")?;
+    check(
+        profile == Profile::Mac || uin == 0 || challenge.is_some(),
+        "QR_ACCOUNT_PROFILE",
+    )?;
     let app = profile.app_id();
     check(
         !name.is_empty() && name.len() <= 255 && !name.contains('\0'),
@@ -323,6 +336,13 @@ pub fn qr_poll_profile(profile: Profile, signature: &[u8]) -> Result<Vec<u8>> {
 }
 pub fn qr_poll_for_account(profile: Profile, signature: &[u8], uin: u32) -> Result<Vec<u8>> {
     check(profile == Profile::Mac || uin == 0, "QR_ACCOUNT_PROFILE")?;
+    poll_request(profile, signature, uin)
+}
+pub fn device_qr_poll(profile: Profile, signature: &[u8], uin: u32) -> Result<Vec<u8>> {
+    check(uin > 0, "LOGIN_ACCOUNT_MISMATCH")?;
+    poll_request(profile, signature, uin)
+}
+fn poll_request(profile: Profile, signature: &[u8], uin: u32) -> Result<Vec<u8>> {
     check(!signature.is_empty(), "QR_SIGNATURE_MISSING")?;
     db(
         0x12,
@@ -607,7 +627,14 @@ pub enum MacDevicePoll {
     Confirmed(zeroize::Zeroizing<Vec<u8>>),
 }
 pub fn decode_mac_device_poll(data: &[u8], expected_uin: u32) -> Result<MacDevicePoll> {
-    mac::decode_device_poll(data, expected_uin)
+    decode_device_poll(Profile::Mac, data, expected_uin)
+}
+pub fn decode_device_poll(
+    profile: Profile,
+    data: &[u8],
+    expected_uin: u32,
+) -> Result<MacDevicePoll> {
+    mac::decode_device_poll(profile, data, expected_uin)
 }
 pub fn decode_poll(data: &[u8]) -> Result<Poll> {
     decode_poll_profile(Profile::Linux, data)

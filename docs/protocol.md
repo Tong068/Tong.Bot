@@ -22,6 +22,65 @@ Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 
 
 登录由 Bot 构造 QQ 请求、绑定实际连接和 sequence、调用外部 API 取得签名，然后发送 QQ 请求，再回交真实登录结果。实际生命周期见 `crates/runtime/src/remote.rs`、`remote/tong.rs`、`login.rs` 和 `account.rs`；回环契约测试位于 `crates/server/tests/tong_sign.rs`。
 
+密码登录使用所选桌面协议的 KeyExchange 和 NT 密码登录。客户端按账号和设备生成本次 Client A1。人机验证沿用原始登录请求、同次密钥及 QQ 返回的 cookie。管理台在隔离的 iframe 内加载腾讯组件，用户手动完成后将 `ticket`、`randstr` 交给当前实例，客户端补上原始 `sid` 并加密提交。组件加载错误或取消不会自动通过验证。签名服务仅收到加密包体及流程事件。
+
+验证码外层使用固定的 `data:` 文档，来源为不透明来源，无法读取管理页。沙箱允许 `allow-scripts allow-same-origin`，以便腾讯内层页面保留自己的来源。此配置不能与 `srcDoc` 或管理台同源页面搭配使用。登录参数只在首次加载后发给当前窗口，管理台只接受该窗口发来且来源为 `null` 的结果。刷新会替换窗口。组件发出 `ready` 后才隐藏加载提示，加载超时或取消后忽略迟到的回调。
+
+密码登录中的新设备确认、账号保护和独立手机号登录分属不同流程。收到新设备或账号保护挑战后，Bot 仅从本次 QQ 返回的可信安全页和设备参数构造可用入口。手机 QQ 二维码在管理台本地生成。新设备确认由服务端轮询，手机 QQ 安全页则由用户完成后手动继续。独立手机号登录的短信接口不参与密码登录。
+
+Linux 54395 密码登录使用本次挑战的临时加密通道。先升级 Tong.sign，再升级 Bot。新设备登录优先使用签名上下文创建回执中的 `login_sms_nt: 1`。账号保护或仅声明 `login_sms: 1` 的旧签名服务使用手机安全页流程。Mac 和未声明对应能力的签名服务保留手机 QQ 安全页。管理台不访问第三方验证站。
+
+1. 桌面新设备流程使用 `QueryVerifyMethod` 查询方式，手机安全页流程使用 `QueryVerifyList`。方式 3 为主动发送短信，4 为接收验证码。手机安全页的方式 15 需要先手动输入当前 QQ 号并通过 `SubmitVerifyUin` 核对。未支持的组合或无有效短信信息时保留 QQ 验证二维码。
+2. 上行短信从 `GetSMS` 回包读取脱敏手机提示、目标号码和原始正文。用户手动发送并确认后才请求 `CheckSMS`，未确认时至少等 5 秒再检查。下行短信只在用户请求时发送，验证码以六位字符串提交。用户可切换到手机 QQ 验证。
+3. `verification_progress` 仅完成签名请求。两种桌面短信方式都要求 `CheckSMS` 返回成功状态及有效凭据。新设备挑战通过后，Bot 在同一连接和密钥会话内直接发送 `SsoNTLoginPasswordLoginNewDevice`。账号保护验证通过后重新发起密码认证。收到票据后仍需核对账号和 UID，完成注册和 D2 心跳后才标为在线。
+
+`GetSaltList` 和 `AuthNewDevice` 也出现在同版客户端中。静态分析可见 `passwordLoginWithAccount` 在特定条件下转入取盐流程。Bot 仅在旧版手机安全页的新设备短信分支保留该流程。桌面续登被拒后不会改走这个分支。`140022002` 在新设备阶段对应 `LOGIN_NEW_DEVICE_SYSTEM_FAILED`，在普通密码登录阶段对应 `LOGIN_SYSTEM_FAILED`。单凭错误码无法确定失败字段。
+
+安全验证页的 `result.code` 和 `verify_type` 分别表示处理结果和验证方式。`GetSMS` 失败时，结果码 `4` 表示本次验证中断，单凭该值无法区分中断原因。管理台等待用户主动选择手机 QQ 验证或取消登录。结果码 `3` 允许在有效期内按冷却时间手动重试。`CheckSMS` 返回 `2` 时仍需进一步验证，即使回包携带凭据也不会直接登录。
+
+手机 QQ 安全页流程查询方式时保留链接中的字面加号并解码参数。接收验证码的 `GetSMS` 和 `CheckSMS` 保留链接中 `sig`、`uin-token` 的原始编码，短信接口在响应中单独下发的 `sign` 原样使用。主动发送短信仍按上行页面的格式解析参数。
+
+短信请求被拒时，终端显示 `sms_flow`（`nt` 或 `mobile`）、`stage`、已选择的 `sms_method`、`remote_state` 和 `remote_code`。仅手机安全页接收验证码时，`sms_url_escaped` 表示原始参数是否含 `%` 或 `+`。值为 `true` 本身无法证明编码是失败原因。
+
+页面优先读取 `result.prompt`，其次取 `result.title`，仅展示通过长度和字符检查且已隐藏数字的内容。提示文本不进入状态、事件和日志。`sms_prompt` 只记录固定类别，`request_failed` 表示提示为请求失败、稍后重试或选择其他方式，`available` 表示另有可显示提示，`filtered` 表示提示已过滤，`absent` 表示没有提示。
+
+本地验证超时或提交已失效的验证 ID 时返回 `LOGIN_CHALLENGE_EXPIRED`。QQ 拒绝验证凭据时，日志会标明请求阶段与 `remote_code`。`140022012` 表示凭据无效，`150022004` 表示验证凭据过期，`150022039` 表示登录凭据过期，`150022040` 表示凭据使用次数达到上限。日志不记录凭据内容、短信验证码或验证链接。
+
+已用 IDA 静态核对项目目标 LinuxQQ 3.2.35-54395 的密码登录、设备确认和独立短信入口。合成回环覆盖 Linux 和 Mac 密码登录、注册及心跳，Linux 另覆盖人机验证、两种短信、账号核对、拒绝回退、过期、重放和取消。
+
+**LinuxQQ 新设备接收短信对照（2026-12-12）**
+
+桌面 QQ 加载了 `accounts.qq.com/safe/nt/verify`。页面初始状态为 `loginType=3`、`currentVerifyType=4`，对应密码登录新设备、接收短信。按 SHA-256 核对了同版客户端的 `major.node` 与桌面程序，以及腾讯 `6305cacd` 版 `safe_verify/page/nt/verify/index.bundle.js` 与桌面缓存。以下仅适用于这次新设备场景。
+
+| 环节 | Bot 的桌面新设备流程 | Bot 的手机安全页流程 |
+| --- | --- | --- |
+| 查询验证方式 | `QueryVerifyMethod` 返回 `verify_list` 和 `verify_url` | `QueryVerifyList` 返回方式列表和 `sms_phone` |
+| 初始化接收短信页 | `CheckVerifyType` 成功后保存本次 `sms_phone` | 直接使用查询列表的 `sms_phone` |
+| 点击获取验证码 | `GetSMS` 使用 `CheckVerifyType` 返回的 `sms_phone.sign` | `GetSMS` 使用 `QueryVerifyList` 返回的 `sms_phone.sign` |
+| 短信页参数 | `busi_type=1`、`scene_type=3`、`verify_type=4`，`login_sig` 含数字 `uin` 和 `sig` | `busi_type=7`、`scene_type=9`、`verify_type=4`，`login_sig` 还含 `uin_token` |
+| 提交验证码 | 用户输入后，`CheckSMS` 使用 `GetSMS` 返回的 `sign` | 同样取自 `GetSMS` |
+
+桌面流程使用本次新设备挑战的签名查询方式。Bot 仅从 `accounts.qq.com/safe/nt/verify` 的 HTTPS 链接读取后续签名，并核对账号和链接指定的场景、方式。只支持一种短信方式时先初始化再展示操作按钮，存在多种方式时等用户选择后再初始化。初始化失败或缺少 `sms_phone.sign` 时停止，不会使用查询列表的签名发码，也不会自动切换到另一条短信流程重发。
+
+**桌面新设备续登对照（2026-12-13）**
+
+已核对桌面程序、本地 `wrapper.node` 和 IDA 数据库的输入文件摘要。一次接收短信成功样本中，`PasswordLogin` 返回 `140022010`，随后出现四次验证页请求结构，下一次登录编码为 `PasswordLoginNewDevice`，响应码为 `0`。这期间没有观测到 `GetSaltList` 或 `AuthNewDevice` 编码。
+
+| 对照项 | 官方成功样本与静态分析 | Bot 的处理 |
+| --- | --- | --- |
+| 登录头 | 两次请求的账号、设备、应用信息相等。续登 cookie 与挑战响应相等 | 使用实例的平台版本和原挑战 cookie。QQ 号登录不附加手机号区号，桌面续登不携带额外的 QUA 或长期 cookie |
+| 验证结果 | 上下行网页成功回调都传递 `verifySign`。桌面端 `onWebVerifyMessage` 在调用原生接口前对其执行 `window.atob`。原生 `newDeviceLoginSig` 可以接收字节数组 | 桌面 `CheckSMS` 成功后将 Base64 解码一次，直接使用二进制结果。格式无效时中止短信续登。日志只记录长度 |
+| 请求体 | 初次密码登录携带 Client A1。新设备续登只有字段 1，该样本中为 103 字节 | 续登只提交本次验证结果，不重算或重发 Client A1，不以样本长度作为校验条件 |
+| 成功响应 | `DecodeNewDeviceLoginResponse` 从响应体字段 1 读取票据，从字段 3 读取账号资料。实测账号资料中可以只有 UID 和个人资料，QQ 号位于认证响应头 | 同一回包内核对账号，校验 UID 和票据后才保存会话 |
+
+在 Bot 的桌面短信实测中，`CheckSMS` 成功后，`PasswordLoginNewDevice` 的 SSO 账号、解密并通过认证的 `head.1.1` 都与本次 QQ 号相同。响应没有错误段，`body.1` 的票据校验通过，`body.3` 含字段 2 和 3，未重复下发数字账号字段 1。旧实现把缺少 `body.3.1` 误判为账号不一致。
+
+短信和手机 QQ 扫码确认新设备共用这条续登路径。仅在新设备响应省略 `body.3.1` 时，使用同一响应中已核对的 `head.1.1`。两处都缺失、显式为零、相互冲突、与登录账号不符或已有会话的 UID 不匹配时均停止登录。不能用实例占位值或请求中的账号填补回包。普通密码登录和异常设备登录仍要求结果中的数字账号。
+
+2026-12-13 使用 LinuxQQ 3.2.35-54395 协议在管理台完成真实验收。密码登录触发新设备验证后，用户接收并提交短信验证码，Bot 完成续登、注册和首个 D2 心跳，保存会话并绑定正确的账号。此次验收仅覆盖接收短信的路径。
+
+桌面程序的 `major.node` 与 `v8_context_snapshot.bin` 已按文件摘要配对核对。`major.node` 文件偏移 `0x4D4EE69` 处的两个只读引用在配套快照中分别指向 `window` 和 `atob`。新设备分支 `0x4D4F0C5` 附近的字节码读取 `verifySign`，调用该方法，将转换结果用于 `newDeviceLoginSig`。`wrapper.node` 的 `0x6EBE820` 还支持字符串，单看该分支会漏掉上层的 Base64 解码。失败样本的 `CheckSMS` 回传 140 字节文本，官方成功样本的续登字段为 103 字节。两次登录相互独立，未对真实凭据做逐字节比较。
+
 管理启动接口返回 200 表示账号任务已启动，不表示 QQ 已登录。Mac 已有票据默认直接建立绑定原账号的签名 owner 和 D2 连接，完成安全 token 准备、注册和首个有效 D2 心跳，跳过 KeyExchange/EasyLogin；不要求存在 A1，也不重写旧票据。只有首次注册或首个心跳的同账号 D2 回包明确拒绝时，才关闭旧连接和 owner，用原 A1 回退一次真实 KeyExchange/EasyLogin。签名错误、身份不符、畸形响应、取消或上线后错误不触发此回退。Linux 签名服务仍要求真实登录结果及 account 初始化，因此保留 EasyLogin。显式设备确认和二维码续期仍走各自原流程。管理台仅在 `fetching-qr`、`waiting-for-scan`、`waiting-for-confirmation` 阶段请求二维码。进入认证、注册、恢复或在线阶段后取消二维码轮询，后端对这些运行阶段返回 204，不返回旧二维码。
 
 已有票据恢复成功后保留当前 TCP、单调 sequence 和签名 owner 的实际连接绑定，不再关闭并建立第二条连接。Linux/Mac 的 EasyLogin（及显式设备确认续接）回包先暂停读取；只有登录响应认证、账号绑定和新票据格式校验成功后，才一次性安装新的 D2 解密密钥，保存票据，并移交账号任务。账号安装观察器和请求队列后恢复读取，保留紧随登录回包的加密推送。之后仍要成功注册和验证首个 D2 心跳；旧票据存在或新密钥安装不代表在线。失败保持原有关闭/取消语义，普通 QR/A1 的连接边界不变。
@@ -41,7 +100,7 @@ Bot 通过 `actions next {connection_generation,seq}` 串行取得安全或 O3 �
 - TCP `write` 确认至少写出一个字节后通知 `dispatched`；不等待完整 QQ 回包。回包必须匹配当前 socket、seq、command、账号及加密类型，登录正文继续按原流程解码验证。
 - O3 回包保留实际 `sso_retcode`、正文长度；没有数字传输错误的匹配回包才使用 `transport_error:0`。明确安全 SSO 错误用 `security_failed`，未知网络错误不伪造错误码。报告超时、发送异常和取消回交 `unknown`，该报告不重发、不接受迟到完成。
 - 安全/登录已写出后的未知结果通知 `timed_out`，阻止继续签名或自动重连推进；安全尚未发送时用 `cancel_security`，尚未发送的登录请求保留 Prepared 直到关闭。当前 Bot 超时后退出本次流程，不实现迟到登录回包恢复或自动验证码/短信继续。
-- 尚未接入新的宿主 `ui_report` 事件来源，密码、验证码或短信交互尚未扩展；Mac 已接入独立 QR/A1、KeyExchange/EasyLogin、安全和报告路径（见专页）。保留已有 QR/A1 与 KeyExchange/EasyLogin 流程，不制造这些能力。
+- 尚未接入新的宿主 `ui_report` 事件来源。Mac 的 QR/A1、KeyExchange/EasyLogin、密码登录、安全和报告路径见专页。
 
 生命周期 `generation`、SDK `sdk_generation` 和签名 owner 的 `connection_generation` 分开保存。连接回执还绑定实际 TCP 对象身份，账号在线状态中的连接计数不替代服务端代次。创建及具有状态快照的生命周期回执严格校验代次；`next`、`complete_report` 等服务端不提供快照的回执不会要求 Mac `progress`，也不发起补查 GET。
 

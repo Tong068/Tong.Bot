@@ -78,6 +78,9 @@ pub fn hint(code: &str) -> Option<&'static str> {
         "SIGNING_CONTEXT_EXPIRED" => Some("签名会话已过期，正在尝试恢复。"),
         "QR_EXPIRED" | "QR_UNAVAILABLE" => Some("重新获取二维码并完成扫码确认。"),
         "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => Some("在账号页面重新扫码登录。"),
+        "LOGIN_NEW_DEVICE_SYSTEM_FAILED" | "LOGIN_SYSTEM_FAILED" => {
+            Some("QQ 返回系统错误（140022002），请稍后重试或改用扫码登录。")
+        }
         "SSO_AUTHENTICATION_MISMATCH" => {
             Some("登录态未通过认证，请在账号页面选择“重新扫码登录”，使用原 QQ 账号扫码确认。")
         }
@@ -96,6 +99,15 @@ fn state_summary(state: &str) -> &str {
         "fetching-qr" => "正在生成二维码",
         "waiting-for-scan" => "等待扫码",
         "waiting-for-confirmation" => "已扫码，等待手机确认",
+        "waiting-for-captcha" => "等待人机验证",
+        "waiting-for-device-choice" => "等待选择身份验证方式",
+        "waiting-for-uplink-sms" => "等待用户用绑定手机发送短信",
+        "waiting-for-phone" => "等待用户在手机 QQ 完成安全验证",
+        "waiting-for-sms-request" => "等待用户选择短信验证方式",
+        "waiting-for-sms-action" => "短信验证未完成，等待用户选择下一步",
+        "waiting-for-verify-uin" => "等待用户核对登录 QQ 号",
+        "waiting-for-sms" => "等待短信验证码",
+        "waiting-for-device" => "等待 QQ 新设备验证",
         "authenticating" => "正在登录认证",
         "tickets-issued" => "登录凭据已签发",
         "connecting" => "正在连接 QQ 服务器",
@@ -199,6 +211,80 @@ impl LogRecord {
                     log.summary
                         .push_str(&format!("：{}", single_line(content, 1000)));
                 }
+            }
+            "login-phone-fallback" => {
+                log.category = "login";
+                log.summary = match log.code.as_str() {
+                    "LOGIN_SMS_SIGNER_UNAVAILABLE" => {
+                        "签名服务未声明短信验证能力，改用手机 QQ 扫码"
+                    }
+                    "LOGIN_SMS_PROFILE_UNAVAILABLE" => "当前协议使用手机 QQ 扫码完成安全验证",
+                    "LOGIN_SMS_UNAVAILABLE" => "本次没有可用的短信验证方式，改用手机 QQ 扫码",
+                    "LOGIN_SMS_RESPONSE_INVALID" => "无法确认短信验证回包，改用手机 QQ 扫码",
+                    _ => "短信验证未完成，改用手机 QQ 扫码",
+                }
+                .into();
+            }
+            "login-sms-verified" => {
+                log.category = "login";
+                log.summary = "短信验证已通过，正在继续登录".into();
+                if d["smsFlow"] == "nt"
+                    && let Some(bytes @ 1..=32768) = d["proofBytes"].as_u64()
+                {
+                    log.summary.push_str(&format!(" · 续登字段 {bytes} 字节"));
+                    log.details.insert("proofBytes".into(), bytes.into());
+                }
+            }
+            "login-sms-context" => {
+                log.category = "login";
+                log.summary = format!(
+                    "短信验证上下文 · uinInfoCount={} · hasEncryptUin={} · hasCookie={}",
+                    number(d, "uinInfoCount"),
+                    d["hasEncryptUin"].as_bool().unwrap_or(false),
+                    d["hasCookie"].as_bool().unwrap_or(false),
+                );
+            }
+            "login-sms-shape" => {
+                log.category = "login";
+                log.summary = format!(
+                    "{} · {}",
+                    text(d, "operation"),
+                    single_line(&text(d, "shape"), 1200)
+                );
+            }
+            "login-response-invalid" => {
+                log.category = "login";
+                log.level = "WARN";
+                log.summary = match d["stage"].as_str() {
+                    Some("new_device") => "新设备续登回包校验失败",
+                    Some("unusual_device") => "设备确认后的登录回包校验失败",
+                    _ => "密码登录回包校验失败",
+                }
+                .into();
+            }
+            "login-rejected" => {
+                log.category = "login";
+                log.level = "WARN";
+                log.summary = match d["stage"].as_str() {
+                    _ if log.code == "LOGIN_NEW_DEVICE_SYSTEM_FAILED" => {
+                        "QQ 在新设备登录阶段返回系统错误"
+                    }
+                    _ if log.code == "LOGIN_SYSTEM_FAILED" => "QQ 登录返回系统错误",
+                    _ if log.code == "LOGIN_SMS_INTERRUPTED" => "QQ 已中断本次短信验证",
+                    _ if log.code == "LOGIN_SMS_CONTINUE" => "QQ 要求进一步验证身份",
+                    _ if log.code == "LOGIN_SMS_RETRYABLE" => "QQ 提示短信验证可重试",
+                    Some("query_verify_list" | "query_verify_method") => {
+                        "QQ 未返回可用的短信验证方式"
+                    }
+                    Some("check_verify_type") => "QQ 未确认所选短信验证方式",
+                    Some("submit_verify_uin") => "QQ 未通过账号核对",
+                    Some("get_security_sms") => "QQ 拒绝获取短信验证信息",
+                    Some("check_security_sms") => "QQ 未通过短信验证",
+                    Some("captcha_continue") => "QQ 拒绝人机验证后的登录请求",
+                    Some("new_device" | "unusual_device") => "QQ 拒绝设备确认后的登录请求",
+                    _ => "QQ 拒绝密码登录",
+                }
+                .into();
             }
             "account" | "login" => {
                 let state = text(d, "state");
@@ -386,6 +472,7 @@ impl LogRecord {
             "route",
             "status",
             "stage",
+            "smsMethod",
             "httpStatus",
             "remoteCode",
             "domain",
@@ -409,6 +496,28 @@ impl LogRecord {
                 } else if v.is_boolean() || v.is_number() {
                     log.details.insert(key.into(), v.clone());
                 }
+            }
+        }
+        if matches!(
+            event.kind.as_str(),
+            "login-rejected" | "login-phone-fallback" | "login-sms-verified"
+        ) && let Some(flow @ ("mobile" | "nt")) = d["smsFlow"].as_str()
+        {
+            log.details.insert("smsFlow".into(), flow.into());
+        }
+        if matches!(event.kind.as_str(), "login-rejected" | "login-sms-verified")
+            && let Some(state @ (1 | 2)) = d["remoteState"].as_u64()
+        {
+            log.details.insert("remoteState".into(), state.into());
+        }
+        if event.kind == "login-rejected" {
+            if let Some(prompt @ ("request_failed" | "available" | "filtered" | "absent")) =
+                d["smsPrompt"].as_str()
+            {
+                log.details.insert("smsPrompt".into(), prompt.into());
+            }
+            if let Some(escaped) = d["smsUrlEscaped"].as_bool() {
+                log.details.insert("smsUrlEscaped".into(), escaped.into());
             }
         }
         if let Some(fields) = d["unsupportedFields"].as_array() {
@@ -452,6 +561,12 @@ impl LogRecord {
                 duration_ms = self.duration_ms, repeat_count = self.repeat_count,
                 domain = self.details.get("domain").and_then(serde_json::Value::as_str).unwrap_or(""),
                 remote_code = self.details.get("remoteCode").and_then(serde_json::Value::as_u64),
+                remote_state = self.details.get("remoteState").and_then(serde_json::Value::as_u64),
+                stage = self.details.get("stage").and_then(serde_json::Value::as_str),
+                sms_flow = self.details.get("smsFlow").and_then(serde_json::Value::as_str),
+                sms_method = self.details.get("smsMethod").and_then(serde_json::Value::as_str),
+                sms_prompt = self.details.get("smsPrompt").and_then(serde_json::Value::as_str),
+                sms_url_escaped = self.details.get("smsUrlEscaped").and_then(serde_json::Value::as_bool),
                 details = %serde_json::Value::Object(self.details.clone()), content = self.content.as_deref().unwrap_or(""), message = %self.summary) };
         }
         match self.level {

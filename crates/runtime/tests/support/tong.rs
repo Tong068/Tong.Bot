@@ -12,6 +12,8 @@ pub const SECURITY: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey"
 pub const ACCESS: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureAccess";
 pub const KEY: &str = "trpc.login.ecdh.EcdhService.SsoKeyExchange";
 pub const EASY: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin";
+pub const AUTH_NEW_DEVICE: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginAuthNewDevice";
+pub const SALT_LIST: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginGetSaltList";
 pub const UIN: u32 = 12345678;
 pub struct Fixture {
     pub url: String,
@@ -28,6 +30,8 @@ pub struct State {
     pub boot: u64,
     pub unavailable: bool,
     pub cached_token: bool,
+    pub login_sms: bool,
+    pub login_sms_nt: bool,
     recovery: Option<Value>,
     pub calls: Vec<(String, Value, String)>,
     pub executions: usize,
@@ -47,6 +51,8 @@ pub struct State {
     pub corrupt: Option<(String, Value)>,
     pub quota: bool,
     pending: Option<(Value, String, bool)>,
+    password_flow: bool,
+    verification: Option<(Value, String, bool)>,
     used: HashSet<(u64, u64)>,
     cache: HashMap<String, (String, Vec<u8>, u16, Value)>,
 }
@@ -93,6 +99,8 @@ impl State {
                 self.connection = 0;
                 self.used.clear();
                 self.token = false;
+                self.password_flow = v["flow"]["kind"] == "password";
+                self.verification = None;
                 match v["flow"]["kind"].as_str().unwrap() {
                     "qr" => {
                         assert_eq!(
@@ -101,7 +109,7 @@ impl State {
                         );
                         self.phase = "qr_fetch".into();
                     }
-                    "easy" => {
+                    "easy" | "password" => {
                         assert_eq!(v["flow"]["uin"], UIN);
                         self.uin = UIN;
                         self.phase = "key_exchange".into();
@@ -113,7 +121,7 @@ impl State {
                     }
                     _ => panic!("unsupported fixture flow"),
                 }
-                json!({"context_id":self.context_id(),"boot_id":format!("synthetic-{}",self.boot),"generation":1,"sdk_generation":1,"connection_generation":0})
+                json!({"context_id":self.context_id(),"boot_id":format!("synthetic-{}",self.boot),"generation":1,"sdk_generation":1,"connection_generation":0,"login_sms":u8::from(self.login_sms),"login_sms_nt":u8::from(self.login_sms_nt)})
             }
             "/api/sign/request" => {
                 let mut names = vec![
@@ -137,7 +145,34 @@ impl State {
                 let command = v["command"].as_str().unwrap();
                 let seq = v["seq"].as_u64().unwrap();
                 let cb = if let Some(op) = v.get("operation") {
-                    assert_eq!(op, self.phase.as_str());
+                    if matches!(
+                        op.as_str(),
+                        Some("query_verify_method" | "check_verify_type")
+                    ) {
+                        assert!(self.login_sms_nt && self.phase == "new_device");
+                    } else if op.as_str() == Some("auth_new_device") {
+                        assert_eq!(self.phase, "new_device");
+                    } else if op.as_str() == Some("get_salt_list") {
+                        assert_eq!(self.phase, "new_device");
+                    } else if matches!(
+                        op.as_str(),
+                        Some(
+                            "query_verify_list"
+                                | "submit_verify_uin"
+                                | "get_security_sms"
+                                | "check_security_sms"
+                        )
+                    ) {
+                        assert!(
+                            self.login_sms
+                                && matches!(
+                                    self.phase.as_str(),
+                                    "new_device" | "account_protection"
+                                )
+                        );
+                    } else {
+                        assert_eq!(op, self.phase.as_str());
+                    }
                     assert_eq!(
                         command,
                         match op.as_str().unwrap() {
@@ -145,6 +180,15 @@ impl State {
                             "a1" => "wtlogin.login",
                             "key_exchange" => KEY,
                             "easy_login" => EASY,
+                            "query_verify_list" | "query_verify_method" => SECURITY,
+                            "submit_verify_uin" | "check_verify_type" | "get_security_sms"
+                            | "check_security_sms" => ACCESS,
+                            "auth_new_device" => AUTH_NEW_DEVICE,
+                            "get_salt_list" => SALT_LIST,
+                            "new_device" =>
+                                "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLoginNewDevice",
+                            "password" | "captcha_continue" =>
+                                "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLogin",
                             _ => panic!("operation"),
                         }
                     );
@@ -216,8 +260,34 @@ impl State {
                                 self.uin = UIN;
                                 "a1"
                             }
+                            ("key_exchange", "key_exchange_ready") if self.password_flow => {
+                                "password"
+                            }
                             ("key_exchange", "key_exchange_ready") => "easy_login",
-                            ("a1" | "easy_login", "succeeded") => {
+                            ("password" | "captcha_continue", "challenge") => {
+                                match a["outcome"]["challenge"]["kind"].as_str().unwrap() {
+                                    "captcha" => "captcha",
+                                    "new_device" => "new_device",
+                                    "account_protection" if self.login_sms => "account_protection",
+                                    _ => panic!("unexpected login challenge"),
+                                }
+                            }
+                            (
+                                "query_verify_list"
+                                | "query_verify_method"
+                                | "check_verify_type"
+                                | "submit_verify_uin"
+                                | "get_security_sms"
+                                | "check_security_sms",
+                                "verification_progress",
+                            ) => self.phase.as_str(),
+                            ("auth_new_device", "device_authorized") => "password",
+                            ("get_salt_list", "salt_list") => "new_device",
+                            (
+                                "a1" | "easy_login" | "password" | "captcha_continue"
+                                | "new_device",
+                                "succeeded",
+                            ) => {
                                 assert_eq!(a["outcome"]["uin"], UIN);
                                 "await_account"
                             }
@@ -225,6 +295,32 @@ impl State {
                             _ => panic!("invalid login completion"),
                         }
                         .into();
+                    }
+                    "begin_verification" => {
+                        assert!(self.pending.is_none() && self.verification.is_none());
+                        let id = json!(uuid::Uuid::new_v4().to_string());
+                        let operation = a["operation"].as_str().unwrap();
+                        self.verification = Some((id.clone(), operation.into(), false));
+                        assert_eq!(self.phase, "captcha");
+                        assert_eq!(*a, json!({"op":"begin_verification","operation":"captcha"}));
+                        return json!({"verification_id":id,"signature":null});
+                    }
+                    "verification_dispatched" => {
+                        let (id, _, sent) = self.verification.as_mut().unwrap();
+                        assert_eq!(a["verification_id"], *id);
+                        assert!(!*sent);
+                        *sent = true;
+                    }
+                    "complete_verification" => {
+                        let (id, operation, sent) = self.verification.take().unwrap();
+                        assert!(sent);
+                        assert_eq!(a["verification_id"], id);
+                        self.phase =
+                            match (operation.as_str(), a["outcome"]["kind"].as_str().unwrap()) {
+                                ("captcha", "captcha_accepted") => "captcha_continue",
+                                _ => panic!("unexpected verification result"),
+                            }
+                            .into();
                     }
                     "initialize_account" => {
                         fields(a, &["op"]);
@@ -304,14 +400,23 @@ impl State {
                         fields(a, &["op"]);
                         self.generation += 1;
                         self.pending = None;
+                        self.verification = None;
                         self.phase = "cancelled".into();
                     }
                     "retry" => {
                         fields(a, &["op"]);
-                        assert_eq!(self.phase, "cancelled");
+                        assert!(
+                            self.phase == "cancelled"
+                                || (self.password_flow && self.phase == "rejected")
+                        );
                         self.generation += 1;
-                        self.uin = 0;
-                        self.phase = "qr_fetch".into();
+                        if self.password_flow {
+                            self.uin = UIN;
+                            self.phase = "key_exchange".into();
+                        } else {
+                            self.uin = 0;
+                            self.phase = "qr_fetch".into();
+                        }
                     }
                     "rebuild_same_sdk" => {
                         fields(a, &["op"]);

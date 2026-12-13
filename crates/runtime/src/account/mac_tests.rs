@@ -64,6 +64,7 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
             | core::security::REPORT
             | core::login::easy::KEY_EXCHANGE
             | core::login::easy::EASY_LOGIN
+            | core::login::password::PASSWORD
     );
     let head = [
         seq.to_be_bytes().to_vec(),
@@ -104,6 +105,90 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
         .concat(),
     )
 }
+#[cfg(not(feature = "synthetic-peer"))]
+#[tokio::test]
+async fn mac_password_login_binds_sdk_device_and_requires_heartbeat() {
+    use crate::core::codec::{bytes, uint};
+    use crate::core::login::{easy::KEY_EXCHANGE, password::PASSWORD};
+    timeout(Duration::from_secs(12), async {
+        let signer = fixture::fixture().await;
+        let endpoint = crate::remote::Endpoint::new_tong(&signer.url, "fixture").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".private/mac");
+        let store = Store::acquire(&root).unwrap();
+        let profile = core::profile::Profile::Mac;
+        let device = crate::device::Device::generate_profile(profile, "fixture").unwrap();
+        store
+            .write("device.json", &serde_json::to_vec(&device).unwrap())
+            .unwrap();
+        drop(store);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut account = Account::for_profile(
+            Account::with_remote_pending(root, Events::new(), false, endpoint),
+            profile,
+        );
+        Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+        account
+            .start_mode(StartMode::Password(crate::login::Credentials {
+                uin: fixture::UIN,
+                password: zeroize::Zeroizing::new("local-test".into()),
+            }))
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        loop {
+            let (seq, command, request_body) = request(&mut peer).await;
+            assert!(!account.status().await.online);
+            let body = match command.as_str() {
+                sso::ALIVE => 4u32.to_be_bytes().to_vec(),
+                core::security::ESTABLISH | core::security::A2_ESTABLISH => vec![1, 2, 3],
+                KEY_EXCHANGE => super::linux_saved_tests::key_exchange(&request_body),
+                PASSWORD => {
+                    let tickets = [
+                        bytes(3, "A1"),
+                        bytes(4, "A2"),
+                        bytes(5, "D2"),
+                        bytes(6, KEY),
+                    ]
+                    .concat();
+                    let owner = [uint(1, fixture::UIN.into()), bytes(2, "u_synthetic")].concat();
+                    let plain = [
+                        bytes(1, bytes(1, bytes(1, fixture::UIN.to_string()))),
+                        bytes(2, [bytes(1, tickets), bytes(4, owner)].concat()),
+                    ]
+                    .concat();
+                    bytes(
+                        3,
+                        core::security::encrypt(&[9; 32], &[2; 12], &plain).unwrap(),
+                    )
+                }
+                sso::sync::REQUEST => {
+                    assert!(signer.state.lock().unwrap().logged_in);
+                    bytes(7, bytes(2, "register success"))
+                }
+                sso::D2_HEARTBEAT => uint(3, 120),
+                _ => panic!("unexpected command {command}"),
+            };
+            peer.write_all(&response(seq, &command, body))
+                .await
+                .unwrap();
+            if command == sso::D2_HEARTBEAT {
+                break;
+            }
+        }
+        while !account.status().await.online {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        account.stop().await.unwrap();
+        let saved = crate::store::read_private(&account.root, "session-state.json")
+            .unwrap()
+            .unwrap();
+        assert_eq!(Session::parse(&saved).unwrap().device_id, fixture::GUID);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_mac_account_register_heartbeat_and_signed_business_use_bound_sdk_and_d2() {
     mac_account_send(false, false, false, false, false).await;

@@ -264,21 +264,7 @@ pub(super) async fn resume_inner(
             .login_completed(json!({"kind":"succeeded","uin":uin,"uid":uid}))
             .await?;
         signer.initialize_account().await?;
-        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&session).map_err(|_| Error {
-            code: "SESSION_STATE_FORMAT",
-        })?);
-        Session::parse(&bytes)?;
-        conn.install_login_key(
-            hex::decode(&session.d2_key)
-                .map_err(|_| Error {
-                    code: "SESSION_STATE_FORMAT",
-                })?
-                .try_into()
-                .map_err(|_| Error {
-                    code: "SESSION_STATE_FORMAT",
-                })?,
-        )?;
-        store.write("session-state.json", &bytes)?;
+        save_session(store, &session, Some(&conn))?;
         Ok((started, family))
     }
     .await;
@@ -304,7 +290,7 @@ pub(super) async fn resume_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn confirm_device(
+pub(super) async fn confirm_device(
     conn: &Connection,
     signer: &mut crate::remote::Context,
     device: &crate::device::Device,
@@ -317,7 +303,7 @@ async fn confirm_device(
     cancel: &CancellationToken,
     keys: fn() -> Result<login::LoginKeys>,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    let profile = core::profile::Profile::Mac;
+    let profile = core::profile::Profile::parse(&device.profile)?;
     let guid = hex::decode(&device.device_id).unwrap().try_into().unwrap();
     let keys = keys()?;
     let mut oicq_seq = 0;
@@ -325,7 +311,7 @@ async fn confirm_device(
     let epoch = core::clock_micros()? / 1000;
     let body = login::qr_transport_profile(
         profile,
-        &login::mac_device_qr_fetch(&guid, &device.device_name, uin, challenge)?,
+        &login::device_qr_fetch(profile, &guid, &device.device_name, uin, challenge)?,
         started as u32,
     )?;
     let reply = exchange(
@@ -376,7 +362,7 @@ async fn confirm_device(
         }
         let body = login::qr_transport_profile(
             profile,
-            &login::qr_poll_for_account(profile, &qr.signature, uin)?,
+            &login::device_qr_poll(profile, &qr.signature, uin)?,
             (core::clock_micros()? / 1_000_000) as u32,
         )?;
         let reply = exchange(
@@ -396,11 +382,14 @@ async fn confirm_device(
             cancel,
         )
         .await?;
-        match login::decode_mac_device_poll(&reply, uin)? {
+        match login::decode_device_poll(profile, &reply, uin)? {
             login::MacDevicePoll::Confirmed(proof) => {
-                signer
-                    .login_completed(json!({"kind":"device_confirmed"}))
-                    .await?;
+                let outcome = if signer.is_mac() {
+                    json!({"kind":"device_confirmed"})
+                } else {
+                    json!({"kind":"qr_confirmed","uin":uin})
+                };
+                signer.login_completed(outcome).await?;
                 *ui.qr.lock().await = None;
                 return Ok(proof);
             }
@@ -430,12 +419,42 @@ async fn confirm_device(
         }
     }
 }
-fn apply_tickets(session: &mut Session, t: core::login::easy::Tickets, mode: u8) -> Result<()> {
+pub(super) fn save_session(
+    store: &Store,
+    session: &Session,
+    connection: Option<&Connection>,
+) -> Result<()> {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(session).map_err(|_| Error {
+        code: "SESSION_STATE_FORMAT",
+    })?);
+    Session::parse(&bytes)?;
+    if let Some(conn) = connection {
+        conn.install_login_key(
+            hex::decode(&session.d2_key)
+                .ok()
+                .and_then(|key| key.try_into().ok())
+                .ok_or(Error {
+                    code: "SESSION_STATE_FORMAT",
+                })?,
+        )?;
+    }
+    store.write("session-state.json", &bytes)?;
+    Ok(())
+}
+pub(super) fn apply_tickets(
+    session: &mut Session,
+    t: core::login::easy::Tickets,
+    mode: u8,
+) -> Result<()> {
     session.d2 = hex::encode(&*t.d2);
     session.d2_key = hex::encode(&*t.d2_key);
     session.tgt = hex::encode(&*t.a2);
+    if !t.a1.is_empty() {
+        session
+            .ticket_tlvs
+            .insert("262".into(), hex::encode(&*t.a1));
+    }
     for (tag, value) in [
-        ("262", t.a1.as_slice()),
         ("266", t.a2.as_slice()),
         ("323", t.d2.as_slice()),
         ("773", t.d2_key.as_slice()),
@@ -454,7 +473,7 @@ fn apply_tickets(session: &mut Session, t: core::login::easy::Tickets, mode: u8)
     Ok(())
 }
 #[allow(clippy::too_many_arguments)]
-async fn send(
+pub(super) async fn send(
     profile: core::profile::Profile,
     tgt: &[u8],
     conn: &Connection,
@@ -476,6 +495,16 @@ async fn send(
             pump(profile, conn, signer, device, started, family, cancel).await?;
         }
         let seq = conn.sequence().map_err(|e| Error { code: e.code })?;
+        let reserve = sso::reserve_for(profile, device, started, None, true)?;
+        let request = sso::Request {
+            command,
+            sequence: seq,
+            body,
+            app_id: profile.sub_app_id(),
+            device,
+            reserve: &reserve,
+            family,
+        };
         let signature = crate::remote::cancellable(
             cancel,
             signer.sign_login(
@@ -488,22 +517,15 @@ async fn send(
             ),
         )
         .await?;
-        let reserve = sso::reserve_for(profile, device, started, None, true)?;
-        let request = sso::Request {
-            command,
-            sequence: seq,
-            body,
-            app_id: profile.sub_app_id(),
-            device,
-            reserve: &reserve,
-            family,
-        };
-        let wire = if profile == core::profile::Profile::Mac {
+        let verification = matches!(command, core::security::ESTABLISH | core::security::ACCESS);
+        let wire = if verification {
+            sso::encode_sign_task(&request, uin, &signature)
+        } else if profile == core::profile::Profile::Mac && !tgt.is_empty() {
             sso::encode_mac_nt_login(&request, uin, tgt, &signature)
         } else {
             sso::encode_nt_login(&request, uin, &signature)
         }?;
-        if command == EASY_LOGIN || command == UNUSUAL_LOGIN {
+        if command != KEY_EXCHANGE && !verification {
             conn.pause_after(seq);
         }
         mac_phase_started(profile, operation, command, conn, seq);
@@ -519,9 +541,14 @@ async fn send(
             )
             .await
             .map_err(|e| mac_transport_error(profile, operation, command, conn, seq, e))?;
+        check(response.encryption == 2, "LOGIN_SSO_ENCRYPTION_INVALID")?;
         check(
-            response.uin == uin.to_string() && response.encryption == 2,
-            "LOGIN_ACCOUNT_MISMATCH",
+            !response.uin.is_empty() && response.uin != "0",
+            "LOGIN_SSO_ACCOUNT_MISSING",
+        )?;
+        check(
+            response.uin == uin.to_string(),
+            "LOGIN_SSO_ACCOUNT_MISMATCH",
         )?;
         check(
             response.return_code == 0
