@@ -211,7 +211,7 @@ async fn silent_login_stage(command: &'static str, code: &'static str) {
         &CancellationToken::new(),
         qr.clone(),
         crate::Events::new(),
-        Arc::new(Mutex::new(crate::account::Status::default())),
+        Arc::new(std::sync::Mutex::new(crate::account::Status::default())),
         &address,
         || login::derive_keys(&[1; 24]),
     )
@@ -529,7 +529,7 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool, blocked: bool) {
             &CancellationToken::new(),
             Arc::new(Mutex::new(None)),
             crate::Events::new(),
-            Arc::new(Mutex::new(crate::account::Status::default())),
+            Arc::new(std::sync::Mutex::new(crate::account::Status::default())),
             &address,
             || login::derive_keys(&[1; 24]),
             if blocked {
@@ -888,7 +888,7 @@ async fn easy_driver_case(device_case: u8) {
             (device_case > 0).then(|| easy::DeviceUi {
                 qr: qr.clone(),
                 events: crate::Events::new(),
-                status: Arc::new(Mutex::new(crate::account::Status::default())),
+                status: Arc::new(std::sync::Mutex::new(crate::account::Status::default())),
             }),
             || login::derive_keys(&[1; 24]),
             7,

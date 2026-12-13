@@ -43,7 +43,7 @@ async fn start_account(
     let this = account.clone();
     let running = tokio::spawn(async move {
         let store = Store::acquire(&this.root).unwrap();
-        this.status.lock().await.running = true;
+        this.status.lock().unwrap().running = true;
         this.run(session, &store, &cancel, None, None).await
     });
     timeout(Duration::from_secs(5), async {
@@ -421,4 +421,30 @@ async fn group_sender_retries_a_roster_invalidated_during_the_read() {
     stop.cancel();
     running.await.unwrap().unwrap();
     peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn status_reader_cannot_block_its_polling_loop_when_budget_is_exhausted() {
+    let root = tempfile::tempdir().unwrap();
+    let account = Account::new(root.path().join(".private/account"), Events::new(), false);
+    let reader = account.status();
+    tokio::pin!(reader);
+
+    // Incoming sender lookups and the connection loop run in the same task.
+    // Poll a reader after a burst has consumed that task's cooperative budget,
+    // then let another select branch update the state before polling it again.
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::consume_budget().await;
+    }
+    let first = futures_util::poll!(&mut reader);
+    timeout(
+        Duration::from_millis(250),
+        account.state("online-verified", "D2_AUTHENTICATED"),
+    )
+    .await
+    .expect("a suspended status reader must not stop its polling loop");
+    if first.is_pending() {
+        reader.await;
+    }
+    assert_eq!(account.status().await.code, "D2_AUTHENTICATED");
 }

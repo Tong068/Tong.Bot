@@ -97,7 +97,7 @@ async fn image_log_reaches_web_and_terminal_projection_and_respects_content_swit
 }
 
 async fn mark_online(account: &Account) {
-    let mut status = account.status.lock().await;
+    let mut status = account.status.lock().unwrap();
     status.running = true;
     status.state = "online-verified".into();
     status.registered = true;
@@ -168,7 +168,7 @@ async fn private_sender_lookup_uses_sender_identity_and_preserves_packet_names()
             .sender_name
             .is_none()
     );
-    account.status.lock().await.login_nickname = Some("本人昵称".into());
+    account.status.lock().unwrap().login_nickname = Some("本人昵称".into());
     let mut sent = private_message(4, None);
     sent.sender_uin = Some(OWNER.into());
     sent.recipient_uin = Some(SENDER.to_string());
@@ -465,7 +465,7 @@ async fn private_push_resolves_nickname_before_log_storage_and_onebot_without_bl
     let this = account.clone();
     let running = tokio::spawn(async move {
         let store = Store::acquire(&this.root).unwrap();
-        this.status.lock().await.running = true;
+        this.status.lock().unwrap().running = true;
         this.run(session, &store, &cancel, None, None).await
     });
     let first = timeout(Duration::from_secs(5), output.recv())

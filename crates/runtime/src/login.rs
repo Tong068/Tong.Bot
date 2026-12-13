@@ -58,7 +58,7 @@ pub async fn perform(
     cancel: &CancellationToken,
     qr: Arc<Mutex<Option<QrImage>>>,
     events: crate::Events,
-    status: Arc<Mutex<crate::account::Status>>,
+    status: Arc<std::sync::Mutex<crate::account::Status>>,
 ) -> Result<(Session, Option<crate::remote::Context>)> {
     perform_on(
         store,
@@ -88,7 +88,7 @@ pub(crate) async fn perform_with_identity(
     cancel: &CancellationToken,
     qr: Arc<Mutex<Option<QrImage>>>,
     events: crate::Events,
-    status: Arc<Mutex<crate::account::Status>>,
+    status: Arc<std::sync::Mutex<crate::account::Status>>,
     owner: Option<LoginOwner>,
 ) -> Result<OwnedLogin> {
     perform_inner(
@@ -114,7 +114,7 @@ async fn perform_on(
     cancel: &CancellationToken,
     qr: Arc<Mutex<Option<QrImage>>>,
     events: crate::Events,
-    status: Arc<Mutex<crate::account::Status>>,
+    status: Arc<std::sync::Mutex<crate::account::Status>>,
     address: &str,
     keys: fn() -> Result<login::LoginKeys>,
 ) -> Result<(Session, Option<crate::remote::Context>)> {
@@ -142,7 +142,7 @@ async fn perform_inner(
     cancel: &CancellationToken,
     qr: Arc<Mutex<Option<QrImage>>>,
     events: crate::Events,
-    status: Arc<Mutex<crate::account::Status>>,
+    status: Arc<std::sync::Mutex<crate::account::Status>>,
     address: &str,
     keys: fn() -> Result<login::LoginKeys>,
     owner: Option<LoginOwner>,
@@ -502,12 +502,12 @@ fn mac_transport_error(
 }
 
 async fn login_state(
-    status: &Arc<Mutex<crate::account::Status>>,
+    status: &Arc<std::sync::Mutex<crate::account::Status>>,
     events: &crate::Events,
     state: &str,
     code: &str,
 ) {
-    let mut status = status.lock().await;
+    let mut status = status.lock().unwrap();
     status.state = state.into();
     status.code = code.into();
     events.publish("account", serde_json::json!(*status));

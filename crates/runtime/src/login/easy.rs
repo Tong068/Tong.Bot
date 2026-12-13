@@ -6,7 +6,7 @@ use crate::core::login::easy::{EASY_LOGIN, KEY_EXCHANGE, UNUSUAL_DEVICE, UNUSUAL
 pub(crate) struct DeviceUi {
     pub qr: Arc<Mutex<Option<QrImage>>>,
     pub events: crate::Events,
-    pub status: Arc<Mutex<crate::account::Status>>,
+    pub status: Arc<std::sync::Mutex<crate::account::Status>>,
 }
 pub(crate) async fn resume_device(
     store: &Store,

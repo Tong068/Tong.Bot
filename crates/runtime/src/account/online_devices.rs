@@ -59,7 +59,7 @@ impl Account {
                     }
                 }
             }
-            let current = self.status.lock().await;
+            let current = self.status.lock().unwrap();
             if !current.online || current.generation != state.generation {
                 return Err(fail("SYNC_CONNECTION_CHANGED"));
             }
@@ -82,7 +82,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let account = Account::new(temp.path().join(".private/owner"), Events::new(), false);
         {
-            let mut state = account.status.lock().await;
+            let mut state = account.status.lock().unwrap();
             state.online = true;
             state.running = true;
             state.registered = true;
@@ -111,7 +111,7 @@ mod tests {
                     Ok(())
                 };
                 if result.is_ok() {
-                    worker.status.lock().await.online_devices = Some(vec![]);
+                    worker.status.lock().unwrap().online_devices = Some(vec![]);
                 }
                 assert!(
                     worker
@@ -126,7 +126,7 @@ mod tests {
                         .is_ok()
                 );
                 if index == 2 {
-                    worker.status.lock().await.generation = 8;
+                    worker.status.lock().unwrap().generation = 8;
                 }
                 let _ = job.reply.send(Ok(sso::Response {
                     received_order: 1,

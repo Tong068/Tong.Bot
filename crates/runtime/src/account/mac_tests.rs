@@ -405,9 +405,9 @@ async fn mac_account_send(
     } else {
         Some(tokio::spawn(async move {
             let store = Store::acquire(&this.root).unwrap();
-            this.status.lock().await.running = true;
+            this.status.lock().unwrap().running = true;
             let result = this.run(session, &store, &cancel, signer, ready).await;
-            this.status.lock().await.running = false;
+            this.status.lock().unwrap().running = false;
             result
         }))
     };

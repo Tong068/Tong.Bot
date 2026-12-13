@@ -111,7 +111,7 @@ impl Account {
             return;
         };
         if sender == owner
-            && let Some(name) = self.status.lock().await.login_nickname.clone()
+            && let Some(name) = self.status.lock().unwrap().login_nickname.clone()
             && !name.is_empty()
         {
             message.sender_name = Some(name);
@@ -188,7 +188,7 @@ impl Account {
         match stored {
             Ok(Some(event)) => {
                 seen.insert(&message.event_id, now);
-                self.status.lock().await.received_this_generation = true;
+                self.status.lock().unwrap().received_this_generation = true;
                 self.owner_pushes
                     .send_lazy(|| (generation, OwnerPush::Message(event.clone())));
                 self.events.publish_onebot(owner, event);
@@ -202,7 +202,7 @@ impl Account {
                 json!({"state":"onebot-message-unavailable","code":error.code}),
             ),
         }
-        self.status.lock().await.received_messages += 1;
+        self.status.lock().unwrap().received_messages += 1;
         let mut event = json!(message);
         event["uin"] = json!(owner);
         event["logSummary"] = if self.log_messages {

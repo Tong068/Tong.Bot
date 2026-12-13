@@ -32,7 +32,7 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let account = Account::new(root.path().join(".private"), Events::new(), false);
         {
-            let mut status = account.status.lock().await;
+            let mut status = account.status.lock().unwrap();
             status.running = true;
             status.registered = true;
             status.state = "online-verified".into();
@@ -62,7 +62,7 @@ impl Fixture {
                     let request = codec::decode(codec::blob(&env, 4).unwrap().unwrap(), 8).unwrap();
                     let domain = codec::blob(&request, 1).unwrap().unwrap();
                     if scenario.rotate_on_ticket {
-                        owner.status.lock().await.generation += 1;
+                        owner.status.lock().unwrap().generation += 1;
                     }
                     if scenario.missing_ticket || scenario.ticket_error != 0 {
                         vec![]
@@ -272,7 +272,7 @@ async fn cookie_export_handles_absent_optional_ticket_but_preserves_real_failure
         let mut session = fixture.session("aq.qq.com").await;
         assert_eq!(session.login_cookies().await.unwrap_err().code, code);
     }
-    fixture.account.status.lock().await.running = false;
+    fixture.account.status.lock().unwrap().running = false;
     assert!(matches!(
         WebSession::new(fixture.account.clone(), "12345678", "aq.qq.com").await,
         Err(RequestError {

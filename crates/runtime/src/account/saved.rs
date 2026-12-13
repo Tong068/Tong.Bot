@@ -101,7 +101,7 @@ impl Account {
         *self.expected_uin.write().unwrap() = Some(session.uin.clone());
         self.events.set_log_uin(&session.uin);
         self.state("restoring", "SAVED_TICKETS_CONNECTING").await;
-        let generation = self.status.lock().await.generation + 1;
+        let generation = self.status.lock().unwrap().generation + 1;
         let mut delay = 1;
         let (signer, connection) = loop {
             let result = crate::remote::cancellable(cancel, async {
@@ -183,7 +183,7 @@ impl Account {
             phase = "saved_ticket_fallback",
             code = "SAVED_TICKETS_REJECTED"
         );
-        let generation = self.status.lock().await.generation + 1;
+        let generation = self.status.lock().unwrap().generation + 1;
         let (session, signer, connection) = Box::pin(crate::login::resume(
             store,
             self.endpoint.as_ref().unwrap(),

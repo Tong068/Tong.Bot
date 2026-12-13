@@ -77,7 +77,7 @@ pub struct Channel<'a> {
     pub started: u64,
     pub family: u8,
 
-    pub status: Arc<Mutex<Status>>,
+    pub status: Arc<std::sync::Mutex<Status>>,
     pub stop: &'a CancellationToken,
     pub endpoint: Option<&'a crate::remote::Endpoint>,
     pub device: &'a crate::device::Device,
@@ -142,7 +142,7 @@ impl Channel<'_> {
         )
         .await
         .map_err(failure)?;
-        self.status.lock().await.token_ready = true;
+        self.status.lock().unwrap().token_ready = true;
         tracing::debug!(
             operation = "login-timing",
             profile = self.session.profile,
@@ -156,7 +156,7 @@ impl Channel<'_> {
         Ok(())
     }
     async fn authenticated(&self) -> core::Result<()> {
-        let s = self.status.lock().await;
+        let s = self.status.lock().unwrap();
         core::check(
             s.registered
                 && s.running
