@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 mod macos;
+mod presence;
 mod tong;
+pub(crate) use presence::Presence;
 
 pub(crate) fn recoverable(code: &str) -> bool {
     matches!(
@@ -21,6 +23,7 @@ pub struct Endpoint {
     url: String,
     token: Zeroizing<String>,
     events: Option<crate::Events>,
+    presence: std::sync::Arc<presence::Client>,
     // Keep the last immutable request for each live/unresolved device across waiter/owner drops.
     owners: std::sync::Arc<
         std::sync::Mutex<
@@ -130,8 +133,12 @@ impl Endpoint {
             url: u.as_str().trim_end_matches('/').into(),
             token: Zeroizing::new(token.into()),
             events: None,
+            presence: Default::default(),
             owners: Default::default(),
         })
+    }
+    pub(crate) fn use_presence_store(&self, store: &crate::store::Store) {
+        self.presence.use_store(store);
     }
     pub(crate) fn with_events(mut self, events: crate::Events) -> Self {
         self.events = Some(events);
@@ -188,7 +195,7 @@ impl Endpoint {
         device.validate()?;
         check(uin > 0, "LOGIN_ACCOUNT_MISMATCH")?;
         if device.profile == core::profile::Profile::Mac.id() {
-            return macos::Owner::open(self.clone(), device, uin).await;
+            return macos::Owner::open_password(self.clone(), device, uin).await;
         }
         tong::Owner::open_password(self.clone(), &device.device_id, uin).await
     }
@@ -293,9 +300,11 @@ pub struct Context {
 impl Context {
     pub(crate) fn supports_login_sms(&self) -> bool {
         self.owner.as_ref().is_some_and(|owner| owner.login_sms)
+            || self.mac.as_ref().is_some_and(|owner| owner.login_sms)
     }
     pub(crate) fn supports_nt_sms(&self) -> bool {
         self.owner.as_ref().is_some_and(|owner| owner.login_sms_nt)
+            || self.mac.as_ref().is_some_and(|owner| owner.login_sms_nt)
     }
     pub(crate) fn needs_recovery(&self) -> bool {
         self.saved_unverified && self.owner.is_some()
@@ -495,11 +504,11 @@ impl Context {
         }
         self.owner()?.begin_captcha().await.map(Some)
     }
-    pub(crate) async fn restart_password(&mut self, cancel_challenge: bool) -> Result<()> {
+    pub(crate) async fn restart_password(&mut self) -> Result<()> {
         if self.is_mac() {
             return Ok(());
         }
-        self.owner()?.restart_password(cancel_challenge).await
+        self.owner()?.restart_password().await
     }
     pub(crate) async fn verification_action(
         &mut self,

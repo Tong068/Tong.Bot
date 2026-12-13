@@ -14,11 +14,10 @@ export type LoginChallenge = { id: string; expiresAt: number } & (
   | { kind: 'sms'; phoneNum: string | null; resendAt: number; invalid: boolean; message?: string }
   | { kind: 'uplink_sms'; phoneNum: string | null; sendTo: string; sms: string; retryAt: number; message?: string }
   | { kind: 'device_choice'; sms: boolean }
-  | { kind: 'phone'; url: string; device: boolean; smsError?: string }
   | { kind: 'device'; url: string }
 );
 export type LoginAnswer =
-  | { kind: 'send_sms' | 'request_uplink' | 'retry_sms' | 'check_uplink' | 'device' | 'phone' | 'continue' }
+  | { kind: 'send_sms' | 'request_uplink' | 'retry_sms' | 'check_uplink' | 'dismiss_sms' | 'device' | 'choose_sms' }
   | { kind: 'sms'; code: string }
   | { kind: 'verify_uin'; uin: string }
   | { kind: 'captcha'; ticket: string; randstr: string };
@@ -255,27 +254,31 @@ const statusErrors: Record<string, string> = {
   login_rate_limited: '验证次数过多，请稍后再试',
   login_challenge_expired: '本次验证已失效，请查看最新验证或重新登录',
   login_challenge_limit: '本次登录的验证步骤过多，请重新登录',
-  login_cookie_invalid: 'QQ 未接受本次验证凭据，请改用扫码登录',
+  login_cookie_invalid: 'QQ 未接受本次验证凭据，请重新登录',
   login_challenge_cookie_expired: 'QQ 提示本次身份验证凭据已失效，请重新登录',
   login_cookie_expired: 'QQ 提示登录凭据已过期，请重新登录',
   login_cookie_limit: '本次验证凭据已达到 QQ 的使用次数上限，请稍后重新登录',
   login_challenge_invalid: 'QQ 返回的验证信息不完整，请重新登录',
-  login_challenge_unsupported: '暂不支持 QQ 要求的验证方式，请尝试扫码登录',
+  login_challenge_unsupported: '密码登录暂不支持 QQ 要求的验证方式，本次登录已停止',
   login_verify_uin_mismatch: 'QQ 号与本次登录的账号不一致，请核对后重新输入',
-  login_sms_unavailable: '本次登录暂不能直接使用短信验证，请改用手机 QQ 验证',
+  login_sms_unavailable: 'QQ 未提供可用的短信验证方式，本次登录已停止',
+  login_sms_signer_unavailable: '签名服务不支持本次短信验证，请更新 Tong.sign 后重新登录',
+  login_sms_interrupted: 'QQ 已中断短信验证，请稍后重新登录',
+  login_sms_continue: 'QQ 要求进一步验证身份，本次登录已停止',
+  login_sms_retryable: '本次短信验证未完成，请稍后重新登录',
   login_challenge_mismatch: '验证步骤已变化，请刷新后重试',
   login_captcha_invalid: '请填写完整的人机验证结果',
   login_captcha_rejected: '人机验证未通过，请重新登录',
   login_sms_format: '短信验证码应为 6 位数字',
   login_sms_invalid: '短信验证码错误，请核对后重试',
   login_sms_expired: '短信验证码已失效，请重新登录',
-  login_sms_refused: 'QQ 暂未允许发送短信，请使用手机 QQ 验证或扫码登录',
+  login_sms_refused: 'QQ 暂未允许短信验证，请稍后重试',
   login_sms_cooldown: '请等倒计时结束后再试',
-  login_sms_response_invalid: '无法确认 QQ 返回的短信验证信息，请重新登录或改用扫码登录',
+  login_sms_response_invalid: '无法确认 QQ 返回的短信验证信息，请重新登录',
+  login_device_failed: '无法取得 QQ 新设备验证结果，请取消本次登录后重试',
   login_uplink_sms_pending: 'QQ 尚未收到短信，请稍后再次检查',
   login_uplink_sms_cooldown: '请等倒计时结束后再检查短信',
   login_uplink_sms_rejected: 'QQ 未通过短信验证，请核对发送手机号、收件号码和短信内容',
-  login_device_failed: '无法取得 QQ 新设备验证结果，请重新登录',
   qr_unavailable: '二维码不可用', qr_not_ready: '二维码尚未就绪', qr_codeexpired: '二维码已过期',
   qr_canceled: '已取消扫码登录', qr_invalid: '二维码已失效',
   device_utf8_limit: '设备名称或型号超过 UTF-8 字节限制',

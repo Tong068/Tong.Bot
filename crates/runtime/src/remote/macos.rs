@@ -7,14 +7,17 @@ use tong::http::LogicalRequest;
 
 pub(super) struct Owner {
     endpoint: Endpoint,
-    id: String,
+    pub(super) id: String,
     device: String,
     pub guid: String,
-    generation: u64,
-    connection: u64,
+    pub(super) generation: u64,
+    pub(super) connection: u64,
     attached: bool,
     pub uin: u32,
     logged_in: bool,
+    pub(super) login_sms: bool,
+    pub(super) login_sms_nt: bool,
+    challenge: Option<PasswordChallenge>,
     pub failed: bool,
     pub recovery_error: Option<&'static str>,
     pending: Option<Pending>,
@@ -23,6 +26,11 @@ pub(super) struct Owner {
     poll_at: Instant,
     idle_delay: Duration,
     report_next: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordChallenge {
+    NewDevice,
+    AccountProtection,
 }
 struct Pending {
     callback: Value,
@@ -55,6 +63,21 @@ impl Owner {
         endpoint: Endpoint,
         device: &crate::device::Device,
         uin: u32,
+    ) -> Result<Context> {
+        Self::open_inner(endpoint, device, uin, false).await
+    }
+    pub async fn open_password(
+        endpoint: Endpoint,
+        device: &crate::device::Device,
+        uin: u32,
+    ) -> Result<Context> {
+        Self::open_inner(endpoint, device, uin, true).await
+    }
+    async fn open_inner(
+        endpoint: Endpoint,
+        device: &crate::device::Device,
+        uin: u32,
+        password: bool,
     ) -> Result<Context> {
         device.validate()?;
         check(
@@ -106,6 +129,9 @@ impl Owner {
                     attached: false,
                     uin: 0,
                     logged_in: false,
+                    login_sms: password && v["login_sms"] == 1,
+                    login_sms_nt: password && v["login_sms_nt"] == 1,
+                    challenge: None,
                     failed: false,
                     recovery_error: None,
                     pending: None,
@@ -262,6 +288,9 @@ impl Owner {
             }
             if identity_change || op == "connection_reset" {
                 self.pending = None;
+            }
+            if identity_change || matches!(op, "connection_reset" | "login_state") {
+                self.challenge = None;
             }
         }
         self.generation = generation;
@@ -480,8 +509,28 @@ impl Owner {
             uin == self.uin && seq <= i32::MAX as u32 && body.len() <= 512 * 1024,
             "SIGNING_CALLBACK_BINDING",
         )?;
-        check(!command.starts_with("trpc.o3."), "SSO_LIFECYCLE_COMMAND")?;
-        if let Some(op) = operation {
+        let mut input = json!({"profile":Profile::Mac,"context_id":self.id,"generation":self.generation,
+            "connection_generation":self.connection,"command":command,"seq":seq,"body":hex::encode(body)});
+        let new_device = self.challenge == Some(PasswordChallenge::NewDevice);
+        if command.starts_with("trpc.o3.") {
+            let desktop = new_device && self.login_sms_nt;
+            let mobile = self.challenge.is_some() && self.login_sms;
+            let allowed = match (operation, command) {
+                (Some("query_verify_method"), core::security::ESTABLISH)
+                | (Some("check_verify_type"), core::security::ACCESS) => desktop,
+                (Some("query_verify_list"), core::security::ESTABLISH)
+                | (Some("submit_verify_uin"), core::security::ACCESS) => mobile,
+                (Some("get_security_sms" | "check_security_sms"), core::security::ACCESS) => {
+                    desktop || mobile
+                }
+                _ => false,
+            };
+            check(
+                allowed && !self.logged_in && uin > 0,
+                "SSO_LIFECYCLE_COMMAND",
+            )?;
+            input["operation"] = json!(operation);
+        } else if let Some(op) = operation {
             check(
                 matches!(
                     (op, command),
@@ -495,12 +544,17 @@ impl Owner {
                             core::login::password::PASSWORD
                         )
                         | ("new_device", core::login::password::NEW_DEVICE)
-                        | ("unusual_device", core::login::password::UNUSUAL)
-                ),
+                ) || (new_device
+                    && self.login_sms
+                    && matches!(
+                        (op, command),
+                        ("get_salt_list", core::login::password::SALT_LIST)
+                            | ("auth_new_device", core::login::password::AUTH_NEW_DEVICE)
+                    )),
                 "MAC_LOGIN_ENTRY_UNSUPPORTED",
             )?;
         }
-        let v=self.mutate("/api/sign/request".into(),json!({"profile":Profile::Mac,"context_id":self.id,"generation":self.generation,"connection_generation":self.connection,"command":command,"seq":seq,"body":hex::encode(body)})).await?;
+        let v = self.mutate("/api/sign/request".into(), input).await?;
         let signature = self.signature(&v, command, false)?;
         if operation.is_some() {
             self.track_login(command, seq);
@@ -541,6 +595,20 @@ impl Owner {
             code: "SIGNING_PENDING_REQUEST",
         })?;
         check(p.kind.is_none() && p.dispatched, "SIGNING_NOT_DISPATCHED")?;
+        if p.callback["binding"]["command"] == core::login::password::PASSWORD
+            && outcome["kind"] == "challenge"
+        {
+            self.challenge = match outcome["challenge"]["kind"].as_str() {
+                Some("new_device") => Some(PasswordChallenge::NewDevice),
+                Some("account_protection") => Some(PasswordChallenge::AccountProtection),
+                _ => None,
+            };
+        } else if !matches!(
+            outcome["kind"].as_str(),
+            Some("verification_progress" | "salt_list")
+        ) {
+            self.challenge = None;
+        }
         self.pending = None;
         if let Some(uin) = outcome["uin"].as_u64() {
             check(uin > 0 && uin <= u32::MAX as u64, "LOGIN_ACCOUNT_MISMATCH")?;

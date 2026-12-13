@@ -54,16 +54,17 @@ QQ 密码登录和验证均要求有效管理会话，写操作还需同源、�
 | 实例状态 | `kind` 与附加字段 | `answer` |
 | --- | --- | --- |
 | `waiting-for-captcha` | `captcha`，含 `url`、`uin` | 用户完成腾讯验证后提交 `{"kind":"captcha","ticket":"...","randstr":"..."}`。服务端从原始链接读取 `sid` |
-| `waiting-for-device-choice` | `device_choice`，含 `sms` | `{"kind":"device"}` 申请新设备确认二维码。`{"kind":"phone"}` 进入安全验证，`sms` 为真时先查询可用短信方式 |
+| `waiting-for-device-choice` | `device_choice`，含 `sms` | 新设备挑战可选择 `{"kind":"device"}` 扫码确认，或在 `sms` 为真时提交 `{"kind":"choose_sms"}`。仅二维码和短信均可用时展示选择 |
+| `waiting-for-device` | `device`，含 `url` | 管理台仅显示本地生成的 QQ 新设备确认二维码；QQ 自动返回确认结果，无需也不接受人工“已完成”回答 |
 | `waiting-for-sms-request` | `sms_request`，含 `phoneNum`、`uplink`、`receive` | `uplink` 为真时可提交 `{"kind":"request_uplink"}`。`receive` 为真时可提交 `{"kind":"send_sms"}` 请求下发短信 |
-| `waiting-for-sms-action` | `sms_issue`，含 `stage`、`method`、`remoteCode` 和可选的 `message`、`retryAt` | 提交 `{"kind":"phone"}` 查看手机 QQ 安全页二维码。仅在提供 `retryAt` 且已到该时间时，才可提交 `{"kind":"retry_sms"}` 重试原方式 |
+| `waiting-for-sms-action` | `sms_issue`，含 `stage`、`method`、`remoteCode` 和可选的 `message`、`retryAt` | 提供 `retryAt` 时，到时可提交 `{"kind":"retry_sms"}` 手动重试。未提供时，提交 `{"kind":"dismiss_sms"}` 结束本次登录并保留失败原因 |
 | `waiting-for-verify-uin` | `verify_uin` | 仅在 QQ 要求核对账号时再次输入登录 QQ 号，提交 `{"kind":"verify_uin","uin":"12345678"}`。服务端先核对当前账号 |
 | `waiting-for-uplink-sms` | `uplink_sms`，含 `phoneNum`、`sendTo`、`sms`、`retryAt` | 用户按原样发送后提交 `{"kind":"check_uplink"}`。`retryAt` 为 0 时可立即检查，否则等到该时间再手动检查 |
 | `waiting-for-sms` | `sms`，含 `phoneNum`、`invalid`、`resendAt` | 提交 `{"kind":"sms","code":"012345"}`，保留前导零。到重发时间后可再次提交 `{"kind":"send_sms"}` |
-| `waiting-for-phone` | `phone`，含 `url`、`device` 和可选的 `smsError` | 本地生成安全页二维码。用户在手机 QQ 完成后提交 `{"kind":"continue"}` 重新认证。`device` 为真时可提交 `{"kind":"device"}` 切换至新设备确认 |
-| `waiting-for-device` | `device`，含 `url` | 管理台在本地将完整的 QQ 验证链接生成二维码。用户用手机 QQ 扫码确认，服务端自动查询结果，无需再 POST |
 
-短信选择、核对 QQ 号、主动发送和接收验证码步骤均支持 `{"kind":"phone"}` 切换到手机 QQ 验证。`phoneNum` 为脱敏提示或 `null`。`sendTo`、`sms` 均为字符串，保留前导零和空格。只在当前弹窗展示，禁止写入日志或持久化。`resendAt` 和 `retryAt` 均为 Unix 毫秒。
+Mac 和 Linux 密码登录可在 QQ 提供有效新设备确认参数时使用手机 QQ 扫码确认；此路径只适用于新设备挑战，不等同于手机安全验证页面的二维码。旧回答 `phone`、`continue` 不再受理；`device` 仅在 `device_choice` 阶段有效。没有可用方式或签名服务缺少所需短信能力时停止本次登录。
+
+`phoneNum` 为脱敏提示或 `null`。`sendTo`、`sms` 均为字符串，保留前导零和空格。只在当前弹窗展示，禁止写入日志或持久化。`resendAt` 和 `retryAt` 均为 Unix 毫秒。
 
 `sms_issue` 的 `stage` 在桌面新设备流程中可为 `query_verify_method`（查询方式）或 `check_verify_type`（初始化所选方式），手机安全页流程中可为 `query_verify_list` 或 `submit_verify_uin`。两条流程共用 `get_security_sms` 和 `check_security_sms`。
 
@@ -71,7 +72,7 @@ QQ 密码登录和验证均要求有效管理会话，写操作还需同源、�
 
 `sms_issue` 的 `method` 是 `receive`（接收验证码）、`uplink`（主动发送）、`uin_uplink`（先核对账号再主动发送）或 `null`（尚未选择）。`remoteCode` 是 QQ 的结果码。`sms_issue`、`sms`、`uplink_sms` 的可选 `message` 为脱敏后的 QQ 提示，仅在当前验证弹窗展示。提交验证返回 HTTP 200 只表示本次回答已受理，后续步骤以新的验证对象为准。
 
-同一验证 ID 最多接受一次提交。身份验证最多 180 秒，各步骤使用同一截止时间，QQ 通道可能提前过期。过期、重复、实例或步骤不匹配返回 409，短信重发或再次检查冷却中返回 429，输入格式错误或核对账号不符返回 422。`/stop` 会取消当前登录并使验证失效。异常设备扫码确认沿用 `/qr`。
+同一验证 ID 最多接受一次提交。身份验证最多 180 秒，各步骤使用同一截止时间，QQ 通道可能提前过期。过期、重复、实例或步骤不匹配返回 409，短信重发或再次检查冷却中返回 429，输入格式错误或核对账号不符返回 422。`/stop` 会取消当前登录并使验证失效。
 
 恢复登录返回 `SSO_AUTHENTICATION_MISMATCH`、`LOGIN_QR_REQUIRED` 或 `TONG_SIGN_FRESH_QR_REQUIRED` 时，账号页提供“重新扫码登录”，调用 `/instances/{id}/renew-qr`，不再重复恢复旧登录态。该接口沿用管理会话、同源和 CSRF 校验，不接受正在运行或已迁移挂起的实例。扫码必须使用原绑定账号；取消、过期或登录失败不会删除旧票据，也不会重置设备或 OneBot 连接。认证错误仍保留原错误码，不放宽 SSO 响应校验。
 

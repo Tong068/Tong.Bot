@@ -60,8 +60,8 @@ Mac QR 解析 D1 的 DevInfo/URL/QrSig/GenInfo，按长度读取扩展 TLV，并
 | OICQ 回包解密 | 原条件保留 | 共享密钥、随机密钥、嵌套 ECDH | 实际参考解析器交叉验证；缺少 WtSessionTicketKey 的 type=3、ST 加密 QR 及未知类型明确拒绝 |
 | 缓存 KeyExchange/EasyLogin | 保留 | 已接线 | 新 owner、当前账号 identity、安全准备、P256/AES-GCM、A1 请求与新票据保存；不复用 Linux 票据 |
 | 旧 D2 票据直接上线 | 签名 account 阶段要求 EasyLogin | 默认启用 | 绑定原账号 owner，安全 token 准备后直接注册并验证首个 D2 心跳；明确拒绝只回退一次真实 EasyLogin，失败保留票据。已通过合成回环测试，尚无真实 QQ 快路径计时 |
-| 密码、人机验证、特殊设备续接 | 已接入 | 已接入 | 管理台按 QQ 挑战引导用户操作，认证后才更新票据。Mac 密码登录已通过本地回环，真实验证流程待验收 |
-| 密码登录后的短信验证 | 54395 配合新版 Tong.sign 可在管理台操作 | 手机 QQ 安全页二维码 | Linux 新设备接收短信后已实测登录成功。主动发送短信已通过合成回环。Mac 仅在 QQ 提供安全页时显示二维码 |
+| 密码、人机验证 | 已接入 | 已接入 | 不支持的密码验证挑战停止登录。使用已有票据的显式 EasyLogin 设备确认是独立流程 |
+| 密码登录后的验证 | 54395 配合新版 Tong.sign；支持新设备确认二维码及可用短信 | 54395 配合新版 Tong.sign；支持新设备确认二维码及可用短信 | QQ 同时提供扫码与短信时由用户选择。仅新设备确认挑战支持扫码；手机安全验证页二维码不作为回退。Linux 新设备接收短信已验收；Mac 流程通过合成回环，真实 QQ 验收待完成 |
 | SDK 身份/安全/刷新 | Linux account SDK 初始化及原认证 | 独立 identity、next/complete/security_failed | 客户端按原正文转发，认证由远端验证；合成 HTTP 响应只验证客户端状态，不证明真实 token |
 | O3、安全/报告任务 | 保留 | 已接线 | 扫码等待及在线任务循环均推进 Mac next/report_next、report_complete；严格 handle、socket/seq/command/identity/代次/期限 |
 | 注册与心跳 | 原 Register + D2 心跳 | SsoInfoSync 注册 + Mac D2 心跳 | 注册必须返回 register success；在线只由当前连接 D2 响应确认 |
@@ -69,7 +69,7 @@ Mac QR 解析 D1 的 DevInfo/URL/QrSig/GenInfo，按长度读取扩展 TLV，并
 | 收藏表情 / 旧群语音下载 | 原实现保留 | 明确拒绝 | MAC_CUSTOM_FACE_UNVERIFIED / MAC_LEGACY_PTT_UNVERIFIED；当前仅有 Linux 平台字段证据 |
 | 其他 OneBot 媒体/名册/历史/管理业务 | 原测试保留 | 共用已实现 Rust 结构和传输 | 未逐项进行 Mac 业务验收，原支持矩阵不是 Mac 实机保证 |
 
-Mac 签名响应允许 SDK feature2 关闭时的空 sign，仍严格保留 token/extra 及其身份归属；空 sign 不表示 token 或 QQ 会话认证成功。非空签名按短表及 short_mode 验证 28/96 字节结构，`short_mode=0` 的非空短表响应仍拒绝。Mac 必签命令集合独立，不使用 Linux reserve tag25 禁用其必签表。配置动态追加命令通过 Mac progress 更新；通用 sign 禁止所有 trpc.o3.*，仅 SDK 任务可以携带这些命令。
+Mac 签名响应允许 SDK feature2 关闭时的空 sign，仍严格保留 token/extra 及其身份归属；空 sign 不表示 token 或 QQ 会话认证成功。非空签名按短表及 short_mode 验证 28/96 字节结构，`short_mode=0` 的非空短表响应仍拒绝。Mac 必签命令集合独立，不使用 Linux reserve tag25 禁用其必签表。配置动态追加命令通过 Mac progress 更新；通用 sign 禁止所有 trpc.o3.*。密码登录短信请求按[短信流程](protocol.md)独立校验，不复用 SDK 安全任务或报告的句柄。
 
 2026-12-07 对齐 Tong.sign 提交 `361d261` 的登录/O3 契约：安全和报告任务均可使用 `SsoEstablishShareKey`、`SsoSecureAccess`、`SsoSecureA2Establish`、`SsoSecureA2Access`，报告另可使用 `SsoReport`。命令、正文、签名及句柄均采用服务端原始回执，不按回调时的登录状态改写。`170b994` 的 AES 替换及 `00ce2dd` 的 96 字节 token/熵源修正在服务内部完成，客户端不复刻算法。
 
@@ -81,7 +81,7 @@ O3 的检测来源遵循 Tong.sign `macos-fixed-no-hit-v1`：Bot 仅发送 SDK �
 2. 登录时 POST Mac contexts，仅提交 device_id 标签。验证 context/boot/profile/QUA、connection_generation=1、macos-fixed-no-hit-v1/revision=1 及有效 GUID；首次绑定 GUID 原子落盘，已有 GUID 必须完全相同。
 3. 显式 identity：首次冷 QR 为 uin:""，EasyLogin 和保留有效旧票据的显式 Mac QR 更新为已有账号十进制字符串。已绑定 QR 的 UIN 必须来自同 profile/GUID/设备名的有效票据；code2d 外层 dummy UIN、OICQ 和 SSO 保持同一身份，内部 QR 请求正文的零字段保持参考定义。参考 WtLogin 构造器的非零账号 QR/轮询/SSO 已实际执行并加入交叉语言 fixture。创建回执不含 Linux SDK 代次，客户端不伪造 sdk_generation。
 4. 绑定真实 QQ TCP 对象；首连接使用服务端 1，随后 connection_reset 取新连接代次。安全准备通过 next 领取；GetSecConf/获取 token 等均由 SDK 构造，Bot 不生成 token 或安全正文。冷连接上用 Mac app ID、SSO 版本字符串和原 sign/token/extra 封包。
-5. 需要签名时 POST /api/sign/request，提交 profile/context_id/generation/connection_generation/command/seq/body，Bearer、JSON 和固定 Idempotency-Key。Mac 不发送 operation、bind、dispatched、complete_login 或 initialize_account HTTP 动作。
+5. 需要签名时 POST /api/sign/request，提交 profile/context_id/generation/connection_generation/command/seq/body，Bearer、JSON 和固定 Idempotency-Key。仅在密码登录的新设备或账号保护挑战中，按创建回执的 `login_sms_nt`、`login_sms` 能力为短信请求附加 `operation`。Mac 不发送 bind、dispatched、complete_login 或 initialize_account HTTP 动作。
 6. 展示 QR 后，扫码等待循环通过 owner 的到期/退避规则拉取安全和匿名报告，不能因 token_ready 而跳过报告。QR 的真实确认结果驱动 identity 更新；A1 前的新连接和新身份重做必要安全准备。EasyLogin 的 KeyExchange、请求加密和票据解析在 Bot 内完成。HTTP 成功/票据保存/安全 token 就绪都不等于 QQ 在线。
 7. A1、EasyLogin、密码登录或设备确认续接成功后显式发送 `login_state(logged_in=true, uin)`，由服务切换 A2 并排队强制设备 token 刷新。同账号已有 token 保留到新响应认证成功。只确认 QR、设置 identity、读取缓存 token 或提交验证码均不发送成功登录观察。保存票据直接恢复时，完成注册及首个匹配 D2 心跳后才通知。仅有效 D2 回包可标记 online。普通业务通过同一实例和 QQ 连接，签名失败即停止该发送。
 8. 在线串行安全/报告 pump 负责刷新及 O3。同账号登录观察不丢弃尚未完成的安全/报告句柄；HTTP 重试复用原键及正文。重连保留 SDK owner 和登录观察，显式 connection_reset，不重复触发登录刷新。身份切换清除旧登录观察；停止/注销先有限对账和 unknown 收尾，再用 close 丢弃服务端登录状态及通道，保留上下文的显式登出可使用 `login_state(logged_in=false, uin)`。

@@ -346,6 +346,18 @@ async fn saved_case(case: Case) {
     );
     let state = f.state.lock().unwrap();
     assert!(state.closed);
+    if case == Case::HeartbeatRejected {
+        let outcomes = state
+            .calls
+            .iter()
+            .filter(|(path, _, _)| path == "/api/tong/v1/presence")
+            .map(|(_, event, _)| {
+                assert_eq!(event["cmd"], sso::D2_HEARTBEAT);
+                event["outcome"].as_str().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, ["failed", "success"]);
+    }
     assert_eq!(
         state
             .calls

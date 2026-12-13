@@ -565,6 +565,7 @@ impl Manager {
         let endpoint = ep.clone().ok_or(Error {
             code: "CONNECTION_NOT_CONFIGURED",
         })?;
+        endpoint.use_presence_store(&self.store);
         let a = if record.pending_login {
             Account::with_remote_pending(
                 self.store.root.join(id.to_string()),
@@ -960,6 +961,7 @@ impl Manager {
             }
         }
         self.accounts.lock().await.clear();
+        self.endpoint.write().await.take();
         for database in self.databases.lock().unwrap().values() {
             database.close_idle();
         }

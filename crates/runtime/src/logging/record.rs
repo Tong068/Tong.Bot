@@ -100,9 +100,8 @@ fn state_summary(state: &str) -> &str {
         "waiting-for-scan" => "等待扫码",
         "waiting-for-confirmation" => "已扫码，等待手机确认",
         "waiting-for-captcha" => "等待人机验证",
-        "waiting-for-device-choice" => "等待选择身份验证方式",
+        "waiting-for-device-choice" => "等待选择新设备验证方式",
         "waiting-for-uplink-sms" => "等待用户用绑定手机发送短信",
-        "waiting-for-phone" => "等待用户在手机 QQ 完成安全验证",
         "waiting-for-sms-request" => "等待用户选择短信验证方式",
         "waiting-for-sms-action" => "短信验证未完成，等待用户选择下一步",
         "waiting-for-verify-uin" => "等待用户核对登录 QQ 号",
@@ -212,16 +211,12 @@ impl LogRecord {
                         .push_str(&format!("：{}", single_line(content, 1000)));
                 }
             }
-            "login-phone-fallback" => {
+            "login-sms-failed" => {
                 log.category = "login";
                 log.summary = match log.code.as_str() {
-                    "LOGIN_SMS_SIGNER_UNAVAILABLE" => {
-                        "签名服务未声明短信验证能力，改用手机 QQ 扫码"
-                    }
-                    "LOGIN_SMS_PROFILE_UNAVAILABLE" => "当前协议使用手机 QQ 扫码完成安全验证",
-                    "LOGIN_SMS_UNAVAILABLE" => "本次没有可用的短信验证方式，改用手机 QQ 扫码",
-                    "LOGIN_SMS_RESPONSE_INVALID" => "无法确认短信验证回包，改用手机 QQ 扫码",
-                    _ => "短信验证未完成，改用手机 QQ 扫码",
+                    "LOGIN_SMS_UNAVAILABLE" => "本次没有可用的短信验证方式",
+                    "LOGIN_SMS_RESPONSE_INVALID" => "无法确认短信验证回包",
+                    _ => "短信验证未完成",
                 }
                 .into();
             }
@@ -500,7 +495,7 @@ impl LogRecord {
         }
         if matches!(
             event.kind.as_str(),
-            "login-rejected" | "login-phone-fallback" | "login-sms-verified"
+            "login-rejected" | "login-sms-failed" | "login-sms-verified"
         ) && let Some(flow @ ("mobile" | "nt")) = d["smsFlow"].as_str()
         {
             log.details.insert("smsFlow".into(), flow.into());

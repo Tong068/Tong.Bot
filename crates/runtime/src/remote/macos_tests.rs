@@ -109,6 +109,59 @@ async fn authenticate(c: &mut Context, seq: &mut u32) {
     assert!(c.token_ready());
 }
 #[tokio::test]
+async fn mac_sms_signing_requires_a_password_challenge_and_matching_command() {
+    let fixture = fixture().await;
+    fixture.state.lock().unwrap().login_sms = true;
+    fixture.state.lock().unwrap().login_sms_nt = true;
+    let mut ordinary = open(&fixture, UIN).await;
+    assert!(!ordinary.supports_login_sms() && !ordinary.supports_nt_sms());
+    ordinary.close().await;
+
+    let endpoint = Endpoint::new_tong(&fixture.url, "fixture").unwrap();
+    let device = crate::device::Device::generate_profile(Profile::Mac, "fixture").unwrap();
+    let mut context = endpoint.open_password(&device, UIN).await.unwrap();
+    context.mac.as_mut().unwrap().connected().await.unwrap();
+    assert!(context.supports_login_sms() && context.supports_nt_sms());
+    let mut seq = 1;
+    authenticate(&mut context, &mut seq).await;
+    assert_eq!(
+        context
+            .sign_login("query_verify_method", UIN, ESTABLISH, b"body", seq, "test")
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "SSO_LIFECYCLE_COMMAND"
+    );
+    let password = core::login::password::PASSWORD;
+    context
+        .sign_login("password", UIN, password, b"fixture", seq, "test")
+        .await
+        .unwrap();
+    send(&mut context, None, seq, password, UIN, 0).await;
+    context
+        .login_completed(json!({"kind":"challenge","challenge":{"kind":"account_protection"}}))
+        .await
+        .unwrap();
+    for (operation, command) in [
+        ("query_verify_method", ESTABLISH),
+        ("query_verify_list", ACCESS),
+        ("get_security_sms", REPORT),
+    ] {
+        assert_eq!(
+            context
+                .sign_login(operation, UIN, command, b"body", seq + 1, "test")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "SSO_LIFECYCLE_COMMAND"
+        );
+    }
+    context.close().await;
+}
+
+#[tokio::test]
 async fn mac_qr_a1_identity_security_refresh_report_and_reconnect() {
     let f = fixture().await;
     let mut c = open(&f, 0).await;
@@ -637,6 +690,7 @@ async fn mac_quota_platform_rejection_redaction_and_close() {
             "SIGN_PROFILE_UNAVAILABLE",
         ),
         (429, "RESOURCE_LIMIT", "SIGNING_RESOURCE_EXHAUSTED"),
+        (409, "LOGIN_CHALLENGE_EXPIRED", "LOGIN_CHALLENGE_EXPIRED"),
         (409, "untrusted-secret-body", "SIGNING_REMOTE_REJECTED"),
     ] {
         let f = fixture().await;

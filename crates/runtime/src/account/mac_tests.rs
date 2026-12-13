@@ -60,11 +60,15 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
     let security = matches!(
         command,
         core::security::ESTABLISH
+            | core::security::ACCESS
             | core::security::A2_ESTABLISH
             | core::security::REPORT
             | core::login::easy::KEY_EXCHANGE
             | core::login::easy::EASY_LOGIN
             | core::login::password::PASSWORD
+            | core::login::password::NEW_DEVICE
+            | core::login::password::SALT_LIST
+            | core::login::password::AUTH_NEW_DEVICE
     );
     let head = [
         seq.to_be_bytes().to_vec(),
@@ -108,10 +112,33 @@ fn response_as(seq: u32, command: &str, body: Vec<u8>, uin: u32, code: i32) -> V
 #[cfg(not(feature = "synthetic-peer"))]
 #[tokio::test]
 async fn mac_password_login_binds_sdk_device_and_requires_heartbeat() {
+    mac_password_login(None, false).await;
+}
+
+#[cfg(not(feature = "synthetic-peer"))]
+#[tokio::test]
+async fn mac_password_sms_requires_manual_confirmation_and_authenticated_login() {
+    mac_password_login(Some(140022010), true).await;
+    mac_password_login(Some(140022007), true).await;
+}
+
+#[cfg(not(feature = "synthetic-peer"))]
+#[tokio::test]
+async fn mac_password_challenge_without_sms_capability_stops_without_qr() {
+    mac_password_login(Some(140022010), false).await;
+}
+
+#[cfg(not(feature = "synthetic-peer"))]
+async fn mac_password_login(challenge: Option<u64>, sms: bool) {
     use crate::core::codec::{bytes, uint};
-    use crate::core::login::{easy::KEY_EXCHANGE, password::PASSWORD};
+    use crate::core::login::{
+        easy::KEY_EXCHANGE,
+        password::{NEW_DEVICE, PASSWORD},
+    };
     timeout(Duration::from_secs(12), async {
         let signer = fixture::fixture().await;
+        signer.state.lock().unwrap().login_sms = sms;
+        signer.state.lock().unwrap().login_sms_nt = sms;
         let endpoint = crate::remote::Endpoint::new_tong(&signer.url, "fixture").unwrap();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join(".private/mac");
@@ -136,14 +163,79 @@ async fn mac_password_login_binds_sdk_device_and_requires_heartbeat() {
             .await
             .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
+        let mut verified = false;
+        let mut exchanges = 0;
         loop {
             let (seq, command, request_body) = request(&mut peer).await;
             assert!(!account.status().await.online);
             let body = match command.as_str() {
                 sso::ALIVE => 4u32.to_be_bytes().to_vec(),
                 core::security::ESTABLISH | core::security::A2_ESTABLISH => vec![1, 2, 3],
-                KEY_EXCHANGE => super::linux_saved_tests::key_exchange(&request_body),
-                PASSWORD => {
+                KEY_EXCHANGE => {
+                    exchanges += 1;
+                    super::linux_saved_tests::key_exchange(&request_body)
+                }
+                PASSWORD if challenge.is_some() && !verified => {
+                    let code = challenge.unwrap();
+                    let mut error = uint(1, code);
+                    if code == 140022007 {
+                        error.extend(bytes(
+                            5,
+                            "https://accounts.qq.com/safe/verify?uin=12345678&sig=mobile",
+                        ));
+                    }
+                    let header = [
+                        bytes(1, bytes(1, fixture::UIN.to_string())),
+                        bytes(4, error),
+                        bytes(5, bytes(1, "challenge-cookie")),
+                    ]
+                    .concat();
+                    let plain =
+                        [bytes(1, header), bytes(2, bytes(3, bytes(1, "desktop")))].concat();
+                    let reply = bytes(
+                        3,
+                        core::security::encrypt(&[9; 32], &[3; 12], &plain).unwrap(),
+                    );
+                    peer.write_all(&response(seq, &command, reply))
+                        .await
+                        .unwrap();
+                    if !sms {
+                        while account.status().await.running {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        assert_eq!(account.status().await.code, "LOGIN_SMS_SIGNER_UNAVAILABLE");
+                        assert!(account.verification().unwrap().is_none());
+                        assert!(account.qr().await.is_err());
+                        assert!(
+                            crate::store::read_private(&account.root, "session-state.json")
+                                .unwrap()
+                                .is_none()
+                        );
+                        account.stop().await.unwrap();
+                        return;
+                    }
+                    mac_verify_sms(&mut peer, &account, code == 140022010).await;
+                    verified = true;
+                    continue;
+                }
+                PASSWORD | NEW_DEVICE => {
+                    assert_eq!(verified, challenge.is_some());
+                    let desktop = challenge == Some(140022010);
+                    assert_eq!(command == NEW_DEVICE, desktop);
+                    assert_eq!(exchanges, if challenge == Some(140022007) { 2 } else { 1 });
+                    if desktop {
+                        let envelope = codec::decode(&request_body, 32).unwrap();
+                        let plain = core::security::decrypt(
+                            &[9; 32],
+                            codec::blob(&envelope, 3).unwrap().unwrap(),
+                        )
+                        .unwrap();
+                        let fields = codec::decode(&plain, 32).unwrap();
+                        assert_eq!(
+                            codec::blob(&fields, 2).unwrap().unwrap(),
+                            bytes(1, "fixture-proof")
+                        );
+                    }
                     let tickets = [
                         bytes(3, "A1"),
                         bytes(4, "A2"),
@@ -154,7 +246,10 @@ async fn mac_password_login_binds_sdk_device_and_requires_heartbeat() {
                     let owner = [uint(1, fixture::UIN.into()), bytes(2, "u_synthetic")].concat();
                     let plain = [
                         bytes(1, bytes(1, bytes(1, fixture::UIN.to_string()))),
-                        bytes(2, [bytes(1, tickets), bytes(4, owner)].concat()),
+                        bytes(
+                            2,
+                            [bytes(1, tickets), bytes(if desktop { 3 } else { 4 }, owner)].concat(),
+                        ),
                     ]
                     .concat();
                     bytes(
@@ -184,9 +279,80 @@ async fn mac_password_login_binds_sdk_device_and_requires_heartbeat() {
             .unwrap()
             .unwrap();
         assert_eq!(Session::parse(&saved).unwrap().device_id, fixture::GUID);
+        assert_eq!(challenge.is_some(), verified);
     })
     .await
     .unwrap();
+}
+
+#[cfg(not(feature = "synthetic-peer"))]
+async fn mac_verify_sms(peer: &mut tokio::net::TcpStream, account: &Account, desktop: bool) {
+    use crate::login::Answer;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut channel = sms_tests::Channel::default();
+    let mut steps = if desktop {
+        vec![
+            (
+                "QueryVerifyMethod",
+                json!({"ret_code":0,"data":{
+                    "verify_list":[4],"verify_url":"https://accounts.qq.com/safe/nt/verify?uin=12345678&sig=nt"
+                }}),
+            ),
+            (
+                "CheckVerifyType",
+                json!({"result":{"state":1},"sms_phone":{"sign":"type-sign"}}),
+            ),
+        ]
+    } else {
+        vec![(
+            "QueryVerifyList",
+            json!({"result":{"state":1},"verify_list":[4],"sms_phone":{"sign":"type-sign"}}),
+        )]
+    };
+    steps.extend([
+        ("GetSMS", json!({"result":{"state":1},"sign":"check-sign"})),
+        (
+            "CheckSMS",
+            json!({"result":{"state":1},"verify_sign":STANDARD.encode("fixture-proof")}),
+        ),
+    ]);
+    for (method, reply) in steps {
+        if matches!(method, "GetSMS" | "CheckSMS") {
+            let prompt = loop {
+                if let Some(prompt) = account.verification().unwrap() {
+                    break prompt;
+                }
+                let status = account.status().await;
+                assert!(status.running, "login stopped: {}", status.code);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(account.qr().await.is_err());
+            assert!(json!(prompt).get("url").is_none());
+            let answer = if method == "GetSMS" {
+                assert_eq!(json!(prompt)["kind"], "sms_request");
+                Answer::SendSms
+            } else {
+                assert_eq!(json!(prompt)["kind"], "sms");
+                Answer::Sms {
+                    code: "000123".into(),
+                }
+            };
+            account.verify(prompt.id, answer).unwrap();
+        }
+        let (seq, command, wire) = request(peer).await;
+        let (input, body) = channel.reply(&command, &wire, method, reply);
+        assert_eq!(input["scene_type"], if desktop { 3 } else { 9 });
+        match method {
+            "GetSMS" => assert_eq!(input["sign"], "type-sign"),
+            "CheckSMS" => assert_eq!(input["code"], "000123"),
+            "QueryVerifyMethod" => assert_eq!(input["login_sig"]["sig"], "desktop"),
+            "QueryVerifyList" => assert_eq!(input["login_sig"]["sig"], "mobile"),
+            _ => {}
+        }
+        peer.write_all(&response(seq, &command, body))
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -494,6 +660,22 @@ async fn mac_account_send(
     peer.await.unwrap();
     assert!(f.state.lock().unwrap().closed);
     assert!(!account.status().await.online);
+    {
+        let state = f.state.lock().unwrap();
+        let reports = state
+            .calls
+            .iter()
+            .filter(|(path, _, _)| path == "/api/tong/v1/presence")
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), if restart { 2 } else { 1 });
+        for (_, body, key) in reports {
+            assert_eq!(key, "1");
+            assert_eq!(body["cmd"], sso::D2_HEARTBEAT);
+            assert_eq!(body["outcome"], "success");
+            assert_eq!(body["generation"], 2);
+            assert_eq!(body["connection_generation"], 1);
+        }
+    }
     if saved_start {
         let store = Store::acquire(&account.root).unwrap();
         assert_eq!(store.read("session-state.json").unwrap().unwrap(), original);

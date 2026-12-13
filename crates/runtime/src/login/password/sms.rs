@@ -28,20 +28,15 @@ fn method_name(method: u8) -> Option<&'static str> {
     }
 }
 
-pub(super) enum Outcome {
-    Phone(Option<&'static str>),
-    Passed(device::DeviceProof),
-}
-
 pub(super) struct Proof {
     pub verify_sign: Zeroizing<Vec<u8>>,
     pub encrypt_uin: Option<Zeroizing<Vec<u8>>>,
     pub cookie: Option<Zeroizing<Vec<u8>>>,
 }
 
-pub(super) enum Source<'a> {
-    Mobile(&'a str),
-    Desktop(&'a str),
+pub(super) enum Source {
+    Mobile(Zeroizing<String>),
+    Desktop(Zeroizing<String>),
 }
 
 enum Identity {
@@ -753,19 +748,19 @@ impl VerificationSession {
         method: Option<u8>,
         sign: Option<&str>,
         code: Option<&str>,
-    ) -> Result<Option<Zeroizing<Data>>> {
+    ) -> Result<Zeroizing<Data>> {
         loop {
             let data = self.request(attempt, operation, method, sign, code).await?;
             let remote = data.result.code;
             if operation == Operation::QueryMethod && data.result.state == 0 {
-                return Ok(Some(data));
+                return Ok(data);
             }
             if data.result.state == 1
                 && remote != BREAK
                 && !(matches!(operation, Operation::Check | Operation::CheckType)
                     && remote == CONTINUE)
             {
-                return Ok(Some(data));
+                return Ok(data);
             }
             if operation == Operation::Check
                 && data.result.state == 2
@@ -776,7 +771,7 @@ impl VerificationSession {
                         | (Some(UPLINK | UIN_UPLINK), 150022048)
                 )
             {
-                return Ok(Some(data));
+                return Ok(data);
             }
             let sms_method = method.and_then(method_name);
             let reason = match remote {
@@ -823,7 +818,7 @@ impl VerificationSession {
             };
             drop(data);
             match attempt.ask_until(issue, None, self.expires_at).await? {
-                Answer::Phone => return Ok(None),
+                Answer::DismissSms => return Err(Error { code: reason }),
                 Answer::RetrySms if retry_at.is_some() => continue,
                 _ => return Err(INVALID),
             }
@@ -836,26 +831,23 @@ impl VerificationSession {
         phone_num: Option<String>,
         uplink: Option<u8>,
         receive: bool,
-    ) -> Result<Option<u8>> {
+    ) -> Result<u8> {
         let prompt = Prompt::SmsRequest {
             phone_num,
             uplink: uplink.is_some(),
             receive,
         };
         match attempt.ask_until(prompt, None, self.expires_at).await? {
-            Answer::RequestUplink if uplink.is_some() => Ok(uplink),
-            Answer::SendSms if receive => Ok(Some(DOWNLINK)),
-            Answer::Phone => Ok(None),
+            Answer::RequestUplink => uplink.ok_or(INVALID),
+            Answer::SendSms if receive => Ok(DOWNLINK),
             _ => Err(INVALID),
         }
     }
 
-    async fn run(&mut self, attempt: &mut Attempt<'_>) -> Result<Outcome> {
+    async fn run(&mut self, attempt: &mut Attempt<'_>) -> Result<device::DeviceProof> {
         let query = self.identity.query();
         let desktop = query == Operation::QueryMethod;
-        let Some(list) = self.exchange(attempt, query, None, None, None).await? else {
-            return Ok(Outcome::Phone(None));
-        };
+        let list = self.exchange(attempt, query, None, None, None).await?;
         let receive = list.verify_list.contains(&u32::from(DOWNLINK));
         let uplink_type = if list.verify_list.contains(&u32::from(UPLINK)) {
             Some(UPLINK)
@@ -879,13 +871,8 @@ impl VerificationSession {
         } else if single_desktop {
             DOWNLINK
         } else {
-            let Some(selected) = self
-                .select_method(attempt, phone_num.clone(), uplink_type, receive)
+            self.select_method(attempt, phone_num.clone(), uplink_type, receive)
                 .await?
-            else {
-                return Ok(Outcome::Phone(None));
-            };
-            selected
         };
         if method == UIN_UPLINK {
             let prompt = Prompt::VerifyUin {
@@ -893,47 +880,36 @@ impl VerificationSession {
             };
             match attempt.ask_until(prompt, None, self.expires_at).await? {
                 Answer::VerifyUin { .. } => {}
-                Answer::Phone => return Ok(Outcome::Phone(None)),
                 _ => return Err(INVALID),
             }
             let Identity::Mobile(sig) = &mut self.identity else {
                 return Err(INVALID);
             };
             sig.uin = None;
-            let Some(result) = self
+            let result = self
                 .exchange(attempt, Operation::VerifyUin, Some(method), None, None)
-                .await?
-            else {
-                return Ok(Outcome::Phone(None));
-            };
+                .await?;
             check(result.verify_status != Some(3), "LOGIN_RATE_LIMITED")?;
             check(result.verify_status == Some(1), "LOGIN_SMS_UNAVAILABLE")?;
         }
         let initialized = if desktop {
             self.identity =
                 Identity::Desktop(desktop_signature(&list.verify_url, attempt.uin, method)?);
-            let Some(checked) = self
+            let checked = self
                 .exchange(attempt, Operation::CheckType, Some(method), None, None)
-                .await?
-            else {
-                return Ok(Outcome::Phone(None));
-            };
+                .await?;
             check(valid_text(&checked.sms_phone.sign, 4096), INVALID.code)?;
             phone_num = masked_phone(&checked.sms_phone.phone).or(phone_num);
-            if single_desktop
-                && self
-                    .select_method(attempt, phone_num.clone(), uplink_type, receive)
-                    .await?
-                    .is_none()
-            {
-                return Ok(Outcome::Phone(None));
+            if single_desktop {
+                self.select_method(attempt, phone_num.clone(), uplink_type, receive)
+                    .await?;
             }
             checked
         } else {
             list
         };
         loop {
-            let Some(info) = self
+            let info = self
                 .exchange(
                     attempt,
                     Operation::Get,
@@ -941,10 +917,7 @@ impl VerificationSession {
                     Some(&initialized.sms_phone.sign),
                     None,
                 )
-                .await?
-            else {
-                return Ok(Outcome::Phone(None));
-            };
+                .await?;
             check(valid_text(&info.sign, 4096), INVALID.code)?;
             let resend_at = info.resend_at()?;
             let mut retry_at = 0;
@@ -965,10 +938,9 @@ impl VerificationSession {
                     Answer::CheckUplink if method != DOWNLINK => None,
                     Answer::Sms { code } if method == DOWNLINK => Some(code.as_str()),
                     Answer::SendSms if method == DOWNLINK => break,
-                    Answer::Phone => return Ok(Outcome::Phone(None)),
                     _ => return Err(INVALID),
                 };
-                let Some(result) = self
+                let result = self
                     .exchange(
                         attempt,
                         Operation::Check,
@@ -976,10 +948,7 @@ impl VerificationSession {
                         Some(&info.sign),
                         code,
                     )
-                    .await?
-                else {
-                    return Ok(Outcome::Phone(None));
-                };
+                    .await?;
                 if result.result.state == 1 {
                     check(
                         matches!(result.result.code, 0 | 1)
@@ -987,7 +956,7 @@ impl VerificationSession {
                         INVALID.code,
                     )?;
                     let verified = if desktop {
-                        device::DeviceProof::Succeed(desktop_proof(&result.verify_sign)?)
+                        device::DeviceProof::Desktop(desktop_proof(&result.verify_sign)?)
                     } else {
                         let context = result.context(attempt.uin);
                         attempt.ui.events.publish(
@@ -1010,7 +979,7 @@ impl VerificationSession {
                         })
                     };
                     let proof_bytes = match &verified {
-                        device::DeviceProof::Succeed(bytes) => Some(bytes.len()),
+                        device::DeviceProof::Desktop(bytes) => Some(bytes.len()),
                         device::DeviceProof::Mobile(_) => None,
                     };
                     attempt.ui.events.publish(
@@ -1022,7 +991,7 @@ impl VerificationSession {
                             "proofBytes":proof_bytes,
                         }),
                     );
-                    return Ok(Outcome::Passed(verified));
+                    return Ok(verified);
                 }
                 message = result.result.message();
                 retry_at = core::clock_micros()? / 1000 + 5_000;
@@ -1034,43 +1003,30 @@ impl VerificationSession {
 impl Attempt<'_> {
     pub(super) async fn verify_sms(
         &mut self,
-        source: Source<'_>,
-        expires_at: &mut u64,
-    ) -> Result<Outcome> {
+        source: Source,
+        expires_at: u64,
+    ) -> Result<device::DeviceProof> {
         let identity = match source {
-            Source::Mobile(url) => Identity::Mobile(LoginSig::parse(url, self.uin)?),
+            Source::Mobile(url) => Identity::Mobile(LoginSig::parse(&url, self.uin)?),
             Source::Desktop(sig) => {
-                check(valid_text(sig, 4096), "LOGIN_CHALLENGE_INVALID")?;
-                Identity::Desktop(Zeroizing::new(sig.to_owned()))
+                check(valid_text(&sig, 4096), "LOGIN_CHALLENGE_INVALID")?;
+                Identity::Desktop(sig)
             }
         };
         let mut session = VerificationSession {
             stage: identity.query().request().0,
             identity,
             channel: Channel::new()?,
-            expires_at: *expires_at,
+            expires_at,
         };
-        let outcome = session.run(self).await;
-        *expires_at = session.expires_at;
-        match outcome {
-            Err(error)
-                if matches!(
-                    error.code,
-                    "LOGIN_SMS_UNAVAILABLE"
-                        | "LOGIN_SMS_REFUSED"
-                        | "LOGIN_SMS_RESPONSE_INVALID"
-                        | "LOGIN_COOKIE_INVALID"
-                        | "LOGIN_UPLINK_SMS_REJECTED"
-                ) =>
-            {
+        session.run(self).await.inspect_err(|error| {
+            if matches!(error.code, "LOGIN_SMS_UNAVAILABLE" | "LOGIN_SMS_RESPONSE_INVALID") {
                 self.ui.events.publish(
-                    "login-phone-fallback",
+                    "login-sms-failed",
                     json!({"stage":session.stage,"code":error.code,"smsFlow":session.identity.flow()}),
                 );
-                Ok(Outcome::Phone(Some(error.code)))
             }
-            other => other,
-        }
+        })
     }
 }
 

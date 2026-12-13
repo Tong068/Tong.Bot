@@ -10,19 +10,35 @@ struct DeviceTokens {
 
 struct Methods {
     scan: Option<DeviceTokens>,
-    phone: Option<String>,
-    desktop_sig: Option<Zeroizing<String>>,
+    desktop: Option<Zeroizing<String>>,
+    mobile: Option<Zeroizing<String>>,
 }
 
 pub(super) enum DeviceProof {
     Mobile(sms::Proof),
-    Succeed(Zeroizing<Vec<u8>>),
+    Desktop(Zeroizing<Vec<u8>>),
 }
 
 const QR_URL_LIMIT: usize = 2953;
 
+impl Methods {
+    fn select(self, signer: &Context) -> Option<sms::Source> {
+        if signer.supports_nt_sms()
+            && let Some(signature) = self.desktop
+        {
+            return Some(sms::Source::Desktop(signature));
+        }
+        if signer.supports_login_sms()
+            && let Some(link) = self.mobile
+        {
+            return Some(sms::Source::Mobile(link));
+        }
+        None
+    }
+}
+
 fn methods(challenge: DeviceChallenge, uin: u32) -> Result<Methods> {
-    let (urls, fallback_signature, fallback_token, allow_scan) = match challenge {
+    let (urls, mut desktop, fallback_token, new_device) = match challenge {
         DeviceChallenge::NewDevice {
             urls,
             signature,
@@ -31,10 +47,24 @@ fn methods(challenge: DeviceChallenge, uin: u32) -> Result<Methods> {
         DeviceChallenge::AccountProtection(urls) => (urls, None, None, false),
     };
     let mut scan = None;
-    let mut phone = None;
-    let mut desktop_sig = fallback_signature.clone();
+    let mut mobile = None;
     for link in urls {
         let url = qq_url(&link)?;
+        if url.host_str() != Some("accounts.qq.com") || url.fragment().is_some() {
+            continue;
+        }
+        let path = url.path().trim_end_matches('/');
+        let mobile_page = matches!(
+            path,
+            "/safe/verify"
+                | "/safe/phone/verify"
+                | "/safe/up/sms/verify"
+                | "/safe/uin/up/sms/verify"
+        );
+        let desktop_page = path == "/safe/nt/verify";
+        if !mobile_page && !desktop_page {
+            continue;
+        }
         let mut signature = None;
         let mut uin_token = None;
         for (name, _) in url.query_pairs() {
@@ -54,52 +84,44 @@ fn methods(challenge: DeviceChallenge, uin: u32) -> Result<Methods> {
                 _ => {}
             }
         }
-        let path = url.path().trim_end_matches('/');
-        let security_page = url.host_str() == Some("accounts.qq.com")
-            && matches!(
-                path,
-                "/safe/verify"
-                    | "/safe/phone/verify"
-                    | "/safe/up/sms/verify"
-                    | "/safe/uin/up/sms/verify"
-            )
-            && url.as_str().len() <= QR_URL_LIMIT
-            && signature.is_some();
-        if allow_scan
-            && desktop_sig.is_none()
-            && (security_page
-                || (url.host_str() == Some("accounts.qq.com") && path == "/safe/nt/verify"))
-        {
-            desktop_sig = signature.clone();
+        if new_device && desktop.is_none() && (mobile_page || desktop_page) {
+            desktop = signature.clone();
         }
-        if allow_scan && scan.is_none() && (signature.is_some() || uin_token.is_some()) {
-            scan = signature
-                .or_else(|| fallback_signature.clone())
-                .zip(uin_token.or_else(|| fallback_token.clone()));
+        if new_device && scan.is_none() {
+            let scan_signature = signature.clone().or_else(|| desktop.clone());
+            let scan_token = uin_token.clone().or_else(|| fallback_token.clone());
+            if let Some((signature, uin_token)) = scan_signature.zip(scan_token) {
+                scan = Some(DeviceTokens {
+                    signature,
+                    uin_token,
+                });
+            }
         }
-        if security_page {
-            phone = Some(url.into());
-            break;
+        if mobile_page && signature.is_some() && mobile.is_none() {
+            mobile = Some(Zeroizing::new(link));
         }
     }
-    let scan =
-        scan.or_else(|| fallback_signature.zip(fallback_token))
-            .map(|(signature, uin_token)| DeviceTokens {
-                signature,
-                uin_token,
-            });
+    if new_device
+        && scan.is_none()
+        && let Some((signature, uin_token)) = desktop.clone().zip(fallback_token)
+    {
+        scan = Some(DeviceTokens {
+            signature,
+            uin_token,
+        });
+    }
     check(
-        scan.is_some() || phone.is_some(),
-        if allow_scan {
-            "LOGIN_CHALLENGE_UNSUPPORTED"
+        scan.is_some() || desktop.is_some() || mobile.is_some(),
+        if new_device {
+            "LOGIN_SMS_UNAVAILABLE"
         } else {
             "LOGIN_ACCOUNT_PROTECTED"
         },
     )?;
     Ok(Methods {
         scan,
-        phone,
-        desktop_sig,
+        desktop,
+        mobile,
     })
 }
 
@@ -127,132 +149,100 @@ async fn post(client: &reqwest::Client, url: &str, input: Value) -> Result<Value
     Ok(result)
 }
 
+fn device_qr(link: &str, uin: u32) -> Result<(String, String)> {
+    let error = Error {
+        code: "LOGIN_CHALLENGE_INVALID",
+    };
+    let url = qq_url(link)?;
+    check(
+        url.host_str() == Some("accounts.qq.com")
+            && url.path() == "/verify"
+            && url.fragment().is_none()
+            && url.as_str().len() <= QR_URL_LIMIT,
+        error.code,
+    )?;
+    for (name, _) in url.query_pairs() {
+        if name == "uin" {
+            let account = parameter(&url, "uin")?;
+            check(
+                account.as_str() == "0" || *account == uin.to_string(),
+                "LOGIN_VERIFICATION_ACCOUNT_MISMATCH",
+            )?;
+        }
+    }
+    let value = parameter(&url, "str_url")?;
+    let token = STANDARD.encode(value.replace('*', "+").replace('-', "/").replace("==", ""));
+    Ok((url.to_string(), token))
+}
+
 impl Attempt<'_> {
     pub(super) async fn verify_challenge(
         &mut self,
         challenge: DeviceChallenge,
     ) -> Result<Option<DeviceProof>> {
         let new_device = matches!(challenge, DeviceChallenge::NewDevice { .. });
-        let active = new_device || self.signer.supports_login_sms();
-        if active {
-            let kind = if new_device {
-                "new_device"
-            } else {
-                "account_protection"
-            };
-            self.signer
-                .login_completed(json!({"kind":"challenge","challenge":{"kind":kind}}))
-                .await?;
+        let options = match methods(challenge, self.uin) {
+            Ok(options) => options,
+            Err(error) => {
+                self.signer
+                    .login_completed(json!({"kind":"rejected"}))
+                    .await?;
+                return Err(error);
+            }
+        };
+        let Methods {
+            scan,
+            desktop,
+            mobile,
+        } = options;
+        let has_sms = desktop.is_some() || mobile.is_some();
+        let source = Methods {
+            scan: None,
+            desktop,
+            mobile,
         }
-        let result = self.choose_verification(challenge).await;
-        if !active {
+        .select(self.signer);
+        if source.is_none() && scan.is_none() {
             self.signer
                 .login_completed(json!({"kind":"rejected"}))
                 .await?;
-        }
-        let proof = result?;
-        if proof.is_none() {
-            cancellable(self.cancel, self.signer.restart_password(active)).await?;
-        }
-        Ok(proof)
-    }
-
-    async fn choose_verification(
-        &mut self,
-        challenge: DeviceChallenge,
-    ) -> Result<Option<DeviceProof>> {
-        let new_device = matches!(challenge, DeviceChallenge::NewDevice { .. });
-        let Methods {
-            scan,
-            phone,
-            desktop_sig,
-        } = methods(challenge, self.uin)?;
-        let source = desktop_sig
-            .as_deref()
-            .filter(|_| self.signer.supports_nt_sms())
-            .map(|sig| sms::Source::Desktop(sig))
-            .or_else(|| {
-                phone
-                    .as_deref()
-                    .filter(|_| self.signer.supports_login_sms())
-                    .map(sms::Source::Mobile)
+            return Err(Error {
+                code: "LOGIN_SMS_SIGNER_UNAVAILABLE",
             });
-        let mut expires_at = core::clock_micros()? / 1000 + 180_000;
-        if phone.is_some() || source.is_some() {
-            let sms = source.is_some();
-            let use_phone = scan.is_none()
-                || matches!(
-                    self.ask_until(Prompt::DeviceChoice { sms }, None, expires_at)
-                        .await?,
-                    Answer::Phone
-                );
-            if use_phone {
-                let sms_error = if let Some(source) = source {
-                    match self.verify_sms(source, &mut expires_at).await? {
-                        sms::Outcome::Passed(proof) => {
-                            return Ok(new_device.then_some(proof));
-                        }
-                        sms::Outcome::Phone(reason) => reason,
-                    }
-                } else {
-                    let code = if self.signer.is_mac() {
-                        "LOGIN_SMS_PROFILE_UNAVAILABLE"
-                    } else {
-                        "LOGIN_SMS_SIGNER_UNAVAILABLE"
-                    };
-                    self.ui.events.publish(
-                        "login-phone-fallback",
-                        json!({"stage":"choose_verification","code":code}),
-                    );
-                    None
-                };
-                if let Some(url) = phone.as_ref() {
-                    let prompt = Prompt::Phone {
-                        url: url.clone(),
-                        device: scan.is_some(),
-                        sms_error,
-                    };
-                    match self.ask_until(prompt, None, expires_at).await? {
-                        Answer::Continue => return Ok(None),
-                        Answer::Device => {}
-                        _ => {
-                            return Err(Error {
-                                code: "LOGIN_CHALLENGE_MISMATCH",
-                            });
-                        }
+        }
+        let kind = if new_device {
+            "new_device"
+        } else {
+            "account_protection"
+        };
+        self.signer
+            .login_completed(json!({"kind":"challenge","challenge":{"kind":kind}}))
+            .await?;
+        let expires_at = core::clock_micros()? / 1000 + 180_000;
+        let proof = match (scan, source) {
+            (Some(tokens), Some(source)) => {
+                match self
+                    .ask_until(Prompt::DeviceChoice { sms: has_sms }, None, expires_at)
+                    .await?
+                {
+                    Answer::Device => Some(self.verify_device(tokens, expires_at).await?),
+                    Answer::ChooseSms => Some(self.verify_sms(source, expires_at).await?),
+                    _ => {
+                        return Err(Error {
+                            code: "LOGIN_CHALLENGE_MISMATCH",
+                        });
                     }
                 }
             }
-        }
-        let tokens = scan.ok_or(Error {
-            code: "LOGIN_CHALLENGE_UNSUPPORTED",
-        })?;
-        match (self.verify_device(tokens, expires_at).await, phone) {
-            (Ok(proof), _) => Ok(Some(DeviceProof::Succeed(proof))),
-            (
-                Err(Error {
-                    code: "LOGIN_DEVICE_FAILED",
-                }),
-                Some(url),
-            ) => {
-                let answer = self
-                    .ask_until(
-                        Prompt::Phone {
-                            url,
-                            device: false,
-                            sms_error: None,
-                        },
-                        None,
-                        expires_at,
-                    )
-                    .await?;
-                check(
-                    matches!(answer, Answer::Continue),
-                    "LOGIN_CHALLENGE_MISMATCH",
-                )?;
-                Ok(None)
-            }
-            (Err(error), _) => Err(error),
+            (Some(tokens), None) => Some(self.verify_device(tokens, expires_at).await?),
+            (None, Some(source)) => Some(self.verify_sms(source, expires_at).await?),
+            (None, None) => unreachable!(),
+        };
+        if new_device {
+            Ok(proof)
+        } else {
+            cancellable(self.cancel, self.signer.restart_password()).await?;
+            Ok(None)
         }
     }
 
@@ -260,9 +250,13 @@ impl Attempt<'_> {
         &mut self,
         tokens: DeviceTokens,
         expires_at: u64,
-    ) -> Result<Zeroizing<Vec<u8>>> {
+    ) -> Result<DeviceProof> {
         let endpoint = format!(
-            "https://oidb.tim.qq.com/v3/oidbinterface/oidb_0xc9e_8?uid={}&getqrcode=1&sdkappid=39998&actype=2",
+            concat!(
+                "https://oidb.tim.qq.com/v3/oidbinterface/",
+                "oidb_0xc9e_8",
+                "?uid={}&getqrcode=1&sdkappid=39998&actype=2"
+            ),
             self.uin
         );
         let client = reqwest::Client::builder()
@@ -285,22 +279,13 @@ impl Attempt<'_> {
             .ok_or(Error {
                 code: "LOGIN_DEVICE_FAILED",
             })?;
-        let url = qq_url(link)?;
-        check(
-            url.as_str().len() <= QR_URL_LIMIT,
-            "LOGIN_CHALLENGE_INVALID",
-        )?;
-        let value = parameter(&url, "str_url")?;
-        let token = STANDARD.encode(value.replace('*', "+").replace('-', "/").replace("==", ""));
+        let (url, token) = device_qr(link, self.uin)?;
         let now = core::clock_micros()? / 1000;
         check(now < expires_at, "LOGIN_CHALLENGE_EXPIRED")?;
         let deadline = Instant::now() + Duration::from_millis(expires_at - now);
-        let _waiting = self.verification.present(
-            Prompt::Device {
-                url: url.to_string(),
-            },
-            expires_at,
-        );
+        let _waiting = self
+            .verification
+            .present(Prompt::Device { url }, expires_at);
         login_state(
             &self.ui.status,
             &self.ui.events,
@@ -327,10 +312,11 @@ impl Attempt<'_> {
             )
             .await?;
             check(Instant::now() < deadline, "LOGIN_CHALLENGE_EXPIRED")?;
-            if let Some(sig) = reply["str_nt_succ_token"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-            {
+            if let Some(signature) = reply["str_nt_succ_token"].as_str().filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 32768
+                    && value.bytes().all(|byte| byte.is_ascii_graphic())
+            }) {
                 login_state(
                     &self.ui.status,
                     &self.ui.events,
@@ -338,7 +324,9 @@ impl Attempt<'_> {
                     "LOGIN_VERIFICATION_SUBMITTED",
                 )
                 .await;
-                return Ok(Zeroizing::new(sig.as_bytes().to_vec()));
+                return Ok(DeviceProof::Desktop(Zeroizing::new(
+                    signature.as_bytes().to_vec(),
+                )));
             }
         }
     }
@@ -359,24 +347,24 @@ mod tests {
     }
 
     #[test]
-    fn phone_page_keeps_qq_query_and_recognizes_both_token_spellings() {
+    fn new_device_challenge_offers_local_qr_and_preserves_sms_parameters() {
         for token in ["uin-token", "uin_token"] {
             let link = format!(
                 "https://accounts.qq.com/safe/verify?sig=sample%2Bvalue&{token}=test%2Fuser&uin={ACCOUNT}"
             );
             let options = methods(challenge(&link), ACCOUNT).unwrap();
-            assert_eq!(options.phone.as_deref(), Some(link.as_str()));
             let scan = options.scan.unwrap();
             assert_eq!(scan.signature.as_str(), "sample+value");
             assert_eq!(scan.uin_token.as_str(), "test/user");
+            assert_eq!(options.mobile.unwrap().as_str(), link);
             let protected =
                 methods(DeviceChallenge::AccountProtection(vec![link]), ACCOUNT).unwrap();
-            assert!(protected.phone.is_some() && protected.scan.is_none());
+            assert!(protected.scan.is_none() && protected.mobile.is_some());
         }
     }
 
     #[test]
-    fn device_fields_provide_scan_parameters_without_inventing_a_phone_url() {
+    fn challenge_device_fields_supply_scan_and_desktop_sms_inputs() {
         let options = methods(
             DeviceChallenge::NewDevice {
                 urls: vec![],
@@ -386,38 +374,76 @@ mod tests {
             ACCOUNT,
         )
         .unwrap();
-        assert!(options.scan.is_some() && options.phone.is_none());
-        let link = "https://accounts.qq.com/safe/phone/verify?sig=sample";
+        let scan = options.scan.unwrap();
+        assert_eq!(scan.signature.as_str(), "device");
+        assert_eq!(scan.uin_token.as_str(), "user");
+
         let options = methods(
             DeviceChallenge::NewDevice {
-                urls: vec![link.into()],
-                signature: None,
-                uin_token: Some(Zeroizing::new("user".into())),
+                urls: vec![],
+                signature: Some(Zeroizing::new("device".into())),
+                uin_token: None,
             },
             ACCOUNT,
         )
         .unwrap();
-        assert_eq!(options.phone.as_deref(), Some(link));
-        assert_eq!(options.scan.unwrap().uin_token.as_str(), "user");
+        assert!(options.scan.is_none() && options.desktop.is_some());
     }
 
     #[test]
-    fn untrusted_mismatched_or_ambiguous_links_cannot_start_phone_verification() {
+    fn trusted_security_page_without_both_device_tokens_cannot_start_qr_confirmation() {
+        let options = methods(
+            challenge("https://accounts.qq.com/safe/verify?sig=page-signature"),
+            ACCOUNT,
+        )
+        .unwrap();
+        assert!(options.scan.is_none());
+        assert!(options.desktop.is_some() && options.mobile.is_some());
+
+        let options = methods(
+            DeviceChallenge::NewDevice {
+                urls: vec!["https://accounts.qq.com/safe/verify?sig=page-signature".into()],
+                signature: Some(Zeroizing::new("device-signature".into())),
+                uin_token: Some(Zeroizing::new("device-token".into())),
+            },
+            ACCOUNT,
+        )
+        .unwrap();
+        let scan = options.scan.unwrap();
+        assert_eq!(scan.signature.as_str(), "page-signature");
+        assert_eq!(scan.uin_token.as_str(), "device-token");
+    }
+
+    #[test]
+    fn qr_url_requires_qq_confirmation_endpoint_and_single_parameter() {
+        let valid = "https://accounts.qq.com/verify?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq";
+        let (url, token) = device_qr(valid, ACCOUNT).unwrap();
+        assert_eq!(url, valid);
+        assert!(!token.is_empty());
         for link in [
-            "http://accounts.qq.com/safe/verify?sig=test",
-            "https://accounts.qq.com.other.invalid/safe/verify?sig=test",
-            "https://other.qq.com/safe/verify?sig=test",
-            "https://user@accounts.qq.com/safe/verify?sig=test",
-            "https://accounts.qq.com/redirect?sig=test",
-            "https://accounts.qq.com/safe/verify?sig=one&sig=two",
+            "https://evil.qq.com/verify?str_url=test",
+            "https://accounts.qq.com/safe/verify?str_url=test",
+            "https://accounts.qq.com/verify?str_url=one&str_url=two",
+            "https://accounts.qq.com/verify?str_url=test&uin=87654321",
+            "https://accounts.qq.com/verify?str_url=test#fragment",
+        ] {
+            assert!(device_qr(link, ACCOUNT).is_err());
+        }
+    }
+
+    #[test]
+    fn untrusted_mismatched_or_ambiguous_links_cannot_start_device_or_sms_verification() {
+        for link in [
+            "http://accounts.qq.com/safe/verify?sig=test&uin-token=user",
+            "https://accounts.qq.com.other.invalid/safe/verify?sig=test&uin-token=user",
+            "https://other.qq.com/safe/verify?sig=test&uin-token=user",
+            "https://user@accounts.qq.com/safe/verify?sig=test&uin-token=user",
+            "https://accounts.qq.com/redirect?sig=test&uin-token=user",
+            "https://accounts.qq.com/safe/verify?sig=one&sig=two&uin-token=user",
             "https://accounts.qq.com/safe/verify?sig=test&uin-token=one&uin_token=two",
-            "https://accounts.qq.com/safe/verify?sig=test&uin=87654321",
-            "https://accounts.qq.com/safe/verify?sig=%0A",
+            "https://accounts.qq.com/safe/verify?sig=test&uin=87654321&uin-token=user",
+            "https://accounts.qq.com/safe/verify?sig=%0A&uin-token=user",
             "https://accounts.qq.com/safe/verify",
-            &format!(
-                "https://accounts.qq.com/safe/verify?sig={}",
-                "a".repeat(QR_URL_LIMIT)
-            ),
         ] {
             assert!(methods(challenge(link), ACCOUNT).is_err());
         }

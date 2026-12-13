@@ -25,7 +25,6 @@ enum Step {
     AuthNewDevice(Zeroizing<Vec<u8>>),
     DeviceLogin(Zeroizing<Vec<u8>>),
     NewDevice(Zeroizing<Vec<u8>>),
-    Unusual(Zeroizing<Vec<u8>>),
 }
 
 struct Attempt<'a> {
@@ -123,16 +122,15 @@ impl Attempt<'_> {
             Prompt::Captcha { .. } => "waiting-for-captcha",
             Prompt::SmsRequest { .. } => "waiting-for-sms-request",
             Prompt::SmsIssue { .. } => "waiting-for-sms-action",
-            Prompt::VerifyUin { .. } => "waiting-for-verify-uin",
-            Prompt::Sms { .. } => "waiting-for-sms",
             Prompt::DeviceChoice { .. } => "waiting-for-device-choice",
-            Prompt::UplinkSms { .. } => "waiting-for-uplink-sms",
-            Prompt::Phone { .. } => "waiting-for-phone",
             Prompt::Device { .. } => {
                 return Err(Error {
                     code: "LOGIN_CHALLENGE_MISMATCH",
                 });
             }
+            Prompt::VerifyUin { .. } => "waiting-for-verify-uin",
+            Prompt::Sms { .. } => "waiting-for-sms",
+            Prompt::UplinkSms { .. } => "waiting-for-uplink-sms",
         };
         let now = core::clock_micros()? / 1000;
         check(expires_at > now, "LOGIN_CHALLENGE_EXPIRED")?;
@@ -277,7 +275,6 @@ impl Attempt<'_> {
                 Step::AuthNewDevice(sig) => Request::AuthNewDevice(sig),
                 Step::DeviceLogin(sig) => Request::DevicePassword(sig),
                 Step::NewDevice(sig) => Request::NewDevice(sig),
-                Step::Unusual(sig) => Request::Unusual(sig),
             };
             let (operation, command) = request.operation();
             let body = login.request(
@@ -359,7 +356,7 @@ impl Attempt<'_> {
                     if let Some(proof) = self.verify_challenge(challenge).await? {
                         step = match proof {
                             device::DeviceProof::Mobile(proof) => Step::SaltList(proof),
-                            device::DeviceProof::Succeed(signature) => Step::NewDevice(signature),
+                            device::DeviceProof::Desktop(signature) => Step::NewDevice(signature),
                         };
                     } else {
                         login.clear_challenge();
@@ -370,35 +367,6 @@ impl Attempt<'_> {
                         key = self.exchange_key(&guid).await?;
                         step = Step::Password;
                     }
-                }
-                Reply::Unusual(signature) => {
-                    self.signer
-                        .login_completed(
-                            json!({"kind":"challenge","challenge":{"kind":"device_qr"}}),
-                        )
-                        .await?;
-                    let proof = easy::confirm_device(
-                        self.conn,
-                        self.signer,
-                        self.device,
-                        self.uin,
-                        self.started,
-                        self.family,
-                        &mut self.mode,
-                        &signature,
-                        self.ui,
-                        self.cancel,
-                        login::fresh_keys,
-                    )
-                    .await?;
-                    login_state(
-                        &self.ui.status,
-                        &self.ui.events,
-                        "authenticating",
-                        "LOGIN_VERIFICATION_SUBMITTED",
-                    )
-                    .await;
-                    step = Step::Unusual(proof);
                 }
                 Reply::Rejected { code, remote_code } => {
                     self.ui.events.publish(

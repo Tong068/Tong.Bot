@@ -18,7 +18,7 @@ Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 
 
 内置签名服务、签名算法、签名状态机、平台采集器及本地 O3 正文生成器已经删除。`core/signing.rs` 仅保留外部响应 DTO 和设备格式校验；TEA、AES-GCM、ECDH 用于 QQ 登录/封包，仍由客户端持有。
 
-启动不需要签名环境变量；通过网页配置 Tong.sign 地址和密钥，并持久化到私有目录。仅支持 Tong.sign 的 Linux `/api/tong/v1`、Mac `/api/tong/macos/v1` 生命周期及统一 `/api/sign/request`，旧 `/v1` 签名适配已删除，不再提供协议选择。本地不生成 token 或监听签名端口，外部 API 错误不会触发本地回退。主服务 `/v1/contexts*` 及 `/api/sign/*` 返回 404。
+启动不需要签名环境变量。通过网页配置 Tong.sign 地址和密钥，并持久化到私有目录。Linux 和 Mac 的生命周期接口分别位于 `/api/tong/v1` 和 `/api/tong/macos/v1`，两个平台共用 HTTP 签名接口 `/api/sign/request` 和 WebSocket 状态上报接口 `/api/tong/v1/presence`。旧 `/v1` 签名适配已删除，不再提供协议选择。本地不生成 token 或监听签名端口，外部 API 错误不会触发本地回退。主服务 `/v1/contexts*` 及 `/api/sign/*` 返回 404。
 
 登录由 Bot 构造 QQ 请求、绑定实际连接和 sequence、调用外部 API 取得签名，然后发送 QQ 请求，再回交真实登录结果。实际生命周期见 `crates/runtime/src/remote.rs`、`remote/tong.rs`、`login.rs` 和 `account.rs`；回环契约测试位于 `crates/server/tests/tong_sign.rs`。
 
@@ -26,17 +26,17 @@ Tong.Bot 的后端是根 Cargo workspace 下的 Rust 实现。当前 QQ profile 
 
 验证码外层使用固定的 `data:` 文档，来源为不透明来源，无法读取管理页。沙箱允许 `allow-scripts allow-same-origin`，以便腾讯内层页面保留自己的来源。此配置不能与 `srcDoc` 或管理台同源页面搭配使用。登录参数只在首次加载后发给当前窗口，管理台只接受该窗口发来且来源为 `null` 的结果。刷新会替换窗口。组件发出 `ready` 后才隐藏加载提示，加载超时或取消后忽略迟到的回调。
 
-密码登录中的新设备确认、账号保护和独立手机号登录分属不同流程。收到新设备或账号保护挑战后，Bot 仅从本次 QQ 返回的可信安全页和设备参数构造可用入口。手机 QQ 二维码在管理台本地生成。新设备确认由服务端轮询，手机 QQ 安全页则由用户完成后手动继续。独立手机号登录的短信接口不参与密码登录。
+密码登录中的新设备确认、账号保护和独立手机号登录分属不同流程。新设备挑战可以在 QQ 返回完整可信参数时生成手机 QQ 确认二维码，服务器轮询 QQ 的确认结果；如短信也可用，用户可明确选择短信。手机安全验证页面不生成二维码，不接受手动声明通过，也不会因短信失败而切换到该页面。账号保护继续使用其返回的短信方式。仅提供异常设备扫码的 `140022011` 会停止密码登录。独立手机号登录的短信接口不参与密码登录。
 
-Linux 54395 密码登录使用本次挑战的临时加密通道。先升级 Tong.sign，再升级 Bot。新设备登录优先使用签名上下文创建回执中的 `login_sms_nt: 1`。账号保护或仅声明 `login_sms: 1` 的旧签名服务使用手机安全页流程。Mac 和未声明对应能力的签名服务保留手机 QQ 安全页。管理台不访问第三方验证站。
+Linux 和 Mac 的 54395 密码登录使用本次挑战的临时加密通道。先升级 Tong.sign，再升级 Bot。新设备登录优先使用签名上下文创建回执中的 `login_sms_nt: 1`。账号保护或仅声明 `login_sms: 1` 的旧签名服务使用手机安全页的短信流程。若缺少对应签名能力则返回 `LOGIN_SMS_SIGNER_UNAVAILABLE`。管理台不访问第三方验证站。
 
-1. 桌面新设备流程使用 `QueryVerifyMethod` 查询方式，手机安全页流程使用 `QueryVerifyList`。方式 3 为主动发送短信，4 为接收验证码。手机安全页的方式 15 需要先手动输入当前 QQ 号并通过 `SubmitVerifyUin` 核对。未支持的组合或无有效短信信息时保留 QQ 验证二维码。
-2. 上行短信从 `GetSMS` 回包读取脱敏手机提示、目标号码和原始正文。用户手动发送并确认后才请求 `CheckSMS`，未确认时至少等 5 秒再检查。下行短信只在用户请求时发送，验证码以六位字符串提交。用户可切换到手机 QQ 验证。
+1. 桌面新设备流程使用 `QueryVerifyMethod` 查询方式，手机安全页流程使用 `QueryVerifyList`。方式 3 为主动发送短信，4 为接收验证码。手机安全页的方式 15 需要先手动输入当前 QQ 号并通过 `SubmitVerifyUin` 核对。没有可用方式时以 `LOGIN_SMS_UNAVAILABLE` 结束。
+2. 上行短信从 `GetSMS` 回包读取脱敏手机提示、目标号码和原始正文。用户手动发送并确认后才请求 `CheckSMS`，未确认时至少等 5 秒再检查。下行短信只在用户请求时发送，验证码以六位字符串提交。
 3. `verification_progress` 仅完成签名请求。两种桌面短信方式都要求 `CheckSMS` 返回成功状态及有效凭据。新设备挑战通过后，Bot 在同一连接和密钥会话内直接发送 `SsoNTLoginPasswordLoginNewDevice`。账号保护验证通过后重新发起密码认证。收到票据后仍需核对账号和 UID，完成注册和 D2 心跳后才标为在线。
 
 `GetSaltList` 和 `AuthNewDevice` 也出现在同版客户端中。静态分析可见 `passwordLoginWithAccount` 在特定条件下转入取盐流程。Bot 仅在旧版手机安全页的新设备短信分支保留该流程。桌面续登被拒后不会改走这个分支。`140022002` 在新设备阶段对应 `LOGIN_NEW_DEVICE_SYSTEM_FAILED`，在普通密码登录阶段对应 `LOGIN_SYSTEM_FAILED`。单凭错误码无法确定失败字段。
 
-安全验证页的 `result.code` 和 `verify_type` 分别表示处理结果和验证方式。`GetSMS` 失败时，结果码 `4` 表示本次验证中断，单凭该值无法区分中断原因。管理台等待用户主动选择手机 QQ 验证或取消登录。结果码 `3` 允许在有效期内按冷却时间手动重试。`CheckSMS` 返回 `2` 时仍需进一步验证，即使回包携带凭据也不会直接登录。
+安全验证页的 `result.code` 和 `verify_type` 分别表示处理结果和验证方式。`GetSMS` 失败时，结果码 `4` 表示本次验证中断，单凭该值无法区分中断原因。管理台展示脱敏提示，用户可点“返回密码登录”结束尝试。结果码 `3` 允许在有效期内按冷却时间手动重试。`CheckSMS` 返回 `2` 时仍需进一步验证，即使回包携带凭据也不会直接登录。
 
 手机 QQ 安全页流程查询方式时保留链接中的字面加号并解码参数。接收验证码的 `GetSMS` 和 `CheckSMS` 保留链接中 `sig`、`uin-token` 的原始编码，短信接口在响应中单独下发的 `sign` 原样使用。主动发送短信仍按上行页面的格式解析参数。
 
@@ -46,7 +46,7 @@ Linux 54395 密码登录使用本次挑战的临时加密通道。先升级 Tong
 
 本地验证超时或提交已失效的验证 ID 时返回 `LOGIN_CHALLENGE_EXPIRED`。QQ 拒绝验证凭据时，日志会标明请求阶段与 `remote_code`。`140022012` 表示凭据无效，`150022004` 表示验证凭据过期，`150022039` 表示登录凭据过期，`150022040` 表示凭据使用次数达到上限。日志不记录凭据内容、短信验证码或验证链接。
 
-已用 IDA 静态核对项目目标 LinuxQQ 3.2.35-54395 的密码登录、设备确认和独立短信入口。合成回环覆盖 Linux 和 Mac 密码登录、注册及心跳，Linux 另覆盖人机验证、两种短信、账号核对、拒绝回退、过期、重放和取消。
+已用 IDA 静态核对项目目标 LinuxQQ 3.2.35-54395 的密码登录、设备确认和独立短信入口，以及 MacQQ 7.0.3-54395 的新设备登录结构。合成回环覆盖两个平台的密码登录、新设备和账号保护接收短信、缺少签名能力、注册及心跳。Linux 另覆盖人机验证、上行短信、账号核对、拒绝、过期、重放和取消。
 
 **LinuxQQ 新设备接收短信对照（2026-12-12）**
 
@@ -75,7 +75,7 @@ Linux 54395 密码登录使用本次挑战的临时加密通道。先升级 Tong
 
 在 Bot 的桌面短信实测中，`CheckSMS` 成功后，`PasswordLoginNewDevice` 的 SSO 账号、解密并通过认证的 `head.1.1` 都与本次 QQ 号相同。响应没有错误段，`body.1` 的票据校验通过，`body.3` 含字段 2 和 3，未重复下发数字账号字段 1。旧实现把缺少 `body.3.1` 误判为账号不一致。
 
-短信和手机 QQ 扫码确认新设备共用这条续登路径。仅在新设备响应省略 `body.3.1` 时，使用同一响应中已核对的 `head.1.1`。两处都缺失、显式为零、相互冲突、与登录账号不符或已有会话的 UID 不匹配时均停止登录。不能用实例占位值或请求中的账号填补回包。普通密码登录和异常设备登录仍要求结果中的数字账号。
+桌面新设备短信续登仅在响应省略 `body.3.1` 时使用同一响应中已核对的 `head.1.1`。两处都缺失、显式为零、相互冲突、与登录账号不符或已有会话的 UID 不匹配时均停止登录。不能用实例占位值或请求中的账号填补回包。普通密码登录仍要求结果中的数字账号。
 
 2026-12-13 使用 LinuxQQ 3.2.35-54395 协议在管理台完成真实验收。密码登录触发新设备验证后，用户接收并提交短信验证码，Bot 完成续登、注册和首个 D2 心跳，保存会话并绑定正确的账号。此次验收仅覆盖接收短信的路径。
 
@@ -88,6 +88,24 @@ Linux 54395 密码登录使用本次挑战的临时加密通道。先升级 Tong
 签名服务的 `DEVICE_SIGNING_BUSY` / `DEVICE_OWNER_BUSY` 映射为 `SIGNING_DEVICE_BUSY`，表示同一设备仍有未关闭的签名上下文；`SESSION_STORE_BUSY` 映射为 `SIGNING_DEVICE_STORE_BUSY`，与 Bot 本地账号存储锁区分。`sign-http` 日志记录接口类别、HTTP 状态和已知远端错误码，不记录凭据、正文、上下文 ID 或任意远端错误文本。正常结束、停止及登录连接建立失败会等待签名上下文关闭；强制终止后的旧上下文仍需停止旧实例或等待签名服务按其空闲回收配置释放，不通过换设备、重发登录或清除票据绕过占用。
 
 Tong.sign 能力接口的 `profiles` 数组被转换为客户端内部能力结构，按所选 profile 检查 `cold_signing=true`、`full_lifecycle=true`、固定 transport；Mac 另检查固定策略，创建回执必须为 revision 1。它不提供设备模板；Mac 使用固定 Darwin `22.6.0`，GUID 来自独立 Mac SDK owner。Linux 新实例 `osVersion` 使用 `TONG_BOT_DEVICE_OS_VERSION`、本机 Linux kernel release 或非 Linux 宿主默认协议模板 `6.8.0`。该值保存在账号设备中，不声称是远端签名宿主的实际检测结果。已有设备不改写。
+
+## 向 Tong.sign 上报在线状态
+
+首次有结果需要上报时，Bot 读取 `GET /api/tong/v1/capabilities` 中的 `value.presence_ws`，在已配置的签名服务上建立 WebSocket 长连接。路径通常为 `/api/tong/v1/presence`。签名地址仍填 `http://` 或 `https://`，上报分别使用 `ws://` 或 `wss://`。只接受同一主机和端口下的路径，不向旧版 HTTP POST 接口回退。测试签名配置和轮询健康状态不会建立上报连接。
+
+一个 Bot 实例的全部 Linux 和 Mac 账号共用这条连接。握手复用签名服务的 `Authorization: Bearer` 凭据，`X-Tong-Client-Id` 使用随机 UUID，保存在 Bot 私有目录的 `accounts/presence-client-id`。重启或重连沿用原 ID。若文件无法读取或写入，本次使用临时 ID 并记录告警。多个同时运行的 Bot 应分别使用独立的私有目录和实例 ID，同一 ID 会替换旧连接。
+
+Linux 上报 `StatusService.Register` 的结果，Linux 和 Mac 都上报首次及每次后续 `StatusService.SsoHeartBeat` 的结果。实际消息使用 QQ 命令全名。Mac 的注册走 `SsoInfoSync`，沿用 `login_state` 同步。Bot 当前没有独立的 `UnRegister` 请求，停止时关闭上下文。
+
+Bot 在当前连接上匹配命令和包序号，核对 D2 加密、账号、返回码和业务响应后才上报 `success`。已发出的命令被拒绝或等待回包超时会报 `failed`。匿名、身份不匹配、主动取消和未发出的请求不报。账号运行期间的 `Heartbeat.Alive` 仅上报失败。成功保活、签名成功、轮询空闲都不续期。
+
+每条文本消息只包含 `seq`、`profile`、`context_id`、`generation`、`connection_generation`、`cmd`、`outcome`。消息不含服务令牌、QQ 号、密码、QQ 登录票据、设备资料、聊天内容或原始收发包。签名服务可通过既有上下文关联 QQ 号，也能识别同一 Bot 实例的多次连接。管理员能查看账号、协议版本、在线状态和最近确认时间。跨主机部署请使用 HTTPS 并限制管理台和日志访问。Tong.sign 可设置 `TONG_LOG_ACCOUNTS=masked` 遮罩日志中的账号，该选项不限制管理员查询。
+
+每个上下文及两项代次内的 `seq` 从 1 递增，与签名幂等键和 QQ 包序号相互独立。服务按消息顺序回复。Bot 校验 `ok=true`、`context_id` 和 `seq`，接受 `replayed=true` 的重放回执。明确拒绝时记录错误类别，断线、回执超时或不匹配时退避重连，使用原序号和原正文补发每个有效绑定最新一条未确认的事件。连接空闲被关闭后，下一条事件会重新建连。Bot 不额外发送实例心跳。
+
+上报使用有界内存队列。队列满时会丢弃新事件，切换代次或关闭前最多等待 500 毫秒，随后丢弃旧绑定尚未发送或确认的事件。上报失败不触发重新登录、重发 QQ 包或改变 Bot 本地在线判定。
+
+**部署时请检查签名服务的反向代理和 `[management]` 配置。** 代理需要支持 WebSocket Upgrade，透传 `Authorization` 和 `X-Tong-Client-Id`，建议读写空闲超时至少 600 秒。Bot 遵循 QQ 返回的账号心跳间隔，范围为 120–500 秒。新版 Tong.sign 默认 `online_window_seconds = 500`，升级前显式设置的旧值仍会生效。若实际心跳间隔接近 500 秒，可将确认窗口调到 600 秒以留出网络延迟余量，并保持 `context_idle_seconds` 至少等于该值。服务为连接保留的空闲宽限期不会延长 QQ 在线确认时间。
 
 ## Linux O3 生成与转发边界
 
@@ -104,7 +122,7 @@ Bot 通过 `actions next {connection_generation,seq}` 串行取得安全或 O3 �
 
 生命周期 `generation`、SDK `sdk_generation` 和签名 owner 的 `connection_generation` 分开保存。连接回执还绑定实际 TCP 对象身份，账号在线状态中的连接计数不替代服务端代次。创建及具有状态快照的生命周期回执严格校验代次；`next`、`complete_report` 等服务端不提供快照的回执不会要求 Mac `progress`，也不发起补查 GET。
 
-每个逻辑 HTTP 变更持有固定 Idempotency-Key、路径和原始 JSON 字节。响应丢失只用原键、原正文对账，最多 3 次 HTTP 传输、总期限 45 秒；首次收到确定的拒绝不重试；已经出现未知结果后，对账期间的限流或接入拒绝不能证明原操作未执行，仍保留未知状态。等待 future 被取消后，有限对账仍继续，回执用于收尾而不授权再次发送 QQ 包。新逻辑操作才生成新键。对账仍无法确认时保留内存台账并禁止同 endpoint/device 新建 owner，返回 `SIGNING_HTTP_OUTCOME_UNKNOWN` / `SIGNING_OWNER_UNRESOLVED`；不自动 retry/cancel/rebuild 掩盖未知结果。进程退出后不恢复此内存台账或旧安全 token。
+每次签名和生命周期变更持有固定 Idempotency-Key、路径和原始 JSON 字节。响应丢失只用原键、原正文对账，最多 3 次 HTTP 传输、总期限 45 秒。首次收到确定的拒绝不重试。已经出现未知结果后，对账期间的限流或接入拒绝不能证明原操作未执行，仍保留未知状态。等待 future 被取消后，有限对账仍继续，回执用于收尾而不授权再次发送 QQ 包。新逻辑操作才生成新键。对账仍无法确认时保留内存台账并禁止同 endpoint/device 新建 owner，返回 `SIGNING_HTTP_OUTCOME_UNKNOWN` / `SIGNING_OWNER_UNRESOLVED`，不自动 retry/cancel/rebuild 掩盖未知结果。进程退出后不恢复此内存台账或旧安全 token。
 
 DNS/TCP 建连或 TLS 握手失败由 HTTP 库的连接错误分类确认，返回 `SIGNING_SERVER_DISCONNECTED`。若此前没有任何一次结果未知，则创建失败释放设备占用，网络恢复后可在同一 Bot 进程内重新启动实例。普通请求超时、响应体截断、无效 JSON 和缺失回执仍按未知结果处理；此前已出现未知结果时，后续连接失败也不能解除占用。`sign-http` 日志记录固定接口类别、尝试次数、失败阶段、可用的 HTTP 状态及超时标记，不记录原始错误文本、URL、设备身份、幂等键、请求或响应正文。
 

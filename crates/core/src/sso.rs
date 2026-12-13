@@ -471,7 +471,6 @@ pub fn encode_nt_login(r: &Request<'_>, uin: u32, signature: &Signature) -> Resu
                     | crate::login::password::SALT_LIST
                     | crate::login::password::AUTH_NEW_DEVICE
                     | crate::login::password::NEW_DEVICE
-                    | crate::login::password::UNUSUAL
             ),
         "SSO_LIFECYCLE_COMMAND",
     )?;

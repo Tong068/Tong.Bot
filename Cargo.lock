@@ -2603,6 +2603,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tong-core",
  "tracing",

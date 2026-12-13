@@ -12,6 +12,9 @@ mod password_tests;
 enum Case {
     FreshToken,
     CachedToken,
+    PresenceRetry,
+    PresenceRejected,
+    PeriodicHeartbeat,
     Expired,
     InvalidHeartbeat,
     EasyRejected,
@@ -42,6 +45,9 @@ impl Case {
             self,
             Self::FreshToken
                 | Self::CachedToken
+                | Self::PresenceRetry
+                | Self::PresenceRejected
+                | Self::PeriodicHeartbeat
                 | Self::Expired
                 | Self::InvalidHeartbeat
                 | Self::DisconnectRegister
@@ -75,9 +81,22 @@ async fn wait_for(account: &Account, online: bool) {
     .unwrap();
 }
 
+async fn advance_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
 async fn run_case(case: Case) {
     let f = fixture::fixture().await;
     f.state.lock().unwrap().cached_token = case == Case::CachedToken;
+    if case == Case::PresenceRetry {
+        f.state.lock().unwrap().lost = Some("presence-heartbeat".into());
+    }
+    if case == Case::PresenceRejected {
+        f.state.lock().unwrap().reject =
+            Some(("presence".into(), 409, "GENERATION_OR_CONNECTION_MISMATCH"));
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(".private/account");
     let store = Store::acquire(&root).unwrap();
@@ -168,6 +187,16 @@ async fn run_case(case: Case) {
                     }
                 }
                 sso::D2_HEARTBEAT => {
+                    if case == Case::PeriodicHeartbeat
+                        && generation == 0
+                        && observer.status().await.heartbeat_count == 2
+                    {
+                        advance_clock(16).await;
+                        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                        peer = listener.accept().await.unwrap().0;
+                        generation += 1;
+                        continue;
+                    }
                     if generation == 0 && case == Case::InvalidHeartbeat {
                         code = -10003;
                     }
@@ -264,13 +293,30 @@ async fn run_case(case: Case) {
     }
     if case.online() {
         wait_for(&account, true).await;
-        if case == Case::ReconnectOnline {
-            timeout(Duration::from_secs(8), async {
+        if case == Case::PeriodicHeartbeat {
+            advance_clock(125).await;
+            timeout(Duration::from_secs(5), async {
+                while !f.state.lock().unwrap().calls.iter().any(|(path, body, _)| {
+                    path == "/api/tong/v1/presence"
+                        && body["generation"] == 2
+                        && body["cmd"] == sso::D2_HEARTBEAT
+                }) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(account.status().await.heartbeat_count, 2);
+            advance_clock(125).await;
+        }
+        if matches!(case, Case::ReconnectOnline | Case::PeriodicHeartbeat) {
+            timeout(Duration::from_secs(25), async {
                 loop {
                     let s = account.status().await;
                     if s.generation >= 2 && s.online {
                         break;
                     }
+                    assert!(s.running && !peer.is_finished(), "{case:?}: {}", s.code);
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             })
@@ -338,6 +384,7 @@ async fn run_case(case: Case) {
             .iter()
             .any(|(_, v, _)| v["action"]["op"] == "complete_login" && login_count == 0)
     );
+    assert_presence(case, &f.state.lock().unwrap());
     if !matches!(case, Case::Expired | Case::InvalidHeartbeat) {
         assert_eq!(
             crate::store::read_private(&root, "session-state.json")
@@ -347,6 +394,68 @@ async fn run_case(case: Case) {
             "{case:?}"
         );
     }
+}
+
+fn assert_presence(case: Case, state: &fixture::State) {
+    let reports = state
+        .calls
+        .iter()
+        .filter(|(path, _, _)| path == "/api/tong/v1/presence")
+        .map(|(_, event, key)| {
+            (
+                event["cmd"].as_str().unwrap(),
+                event["outcome"].as_str().unwrap(),
+                event["generation"].as_u64().unwrap(),
+                event["connection_generation"].as_u64().unwrap(),
+                key.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let registered = (sso::REGISTER, "success", 1, 1, "1");
+    let confirmed = (sso::D2_HEARTBEAT, "success", 1, 1, "2");
+    let rejected = (sso::REGISTER, "failed", 1, 1, "1");
+    let failed = (sso::D2_HEARTBEAT, "failed", 1, 1, "2");
+    let expected = match case {
+        Case::FreshToken | Case::CachedToken | Case::PresenceRejected | Case::BusinessRejected => {
+            vec![registered, confirmed]
+        }
+        Case::PresenceRetry => vec![registered, confirmed, confirmed],
+        Case::PeriodicHeartbeat => vec![
+            registered,
+            confirmed,
+            (sso::D2_HEARTBEAT, "success", 2, 1, "1"),
+            (sso::D2_HEARTBEAT, "failed", 2, 1, "2"),
+            (sso::REGISTER, "success", 2, 2, "1"),
+            (sso::D2_HEARTBEAT, "success", 2, 2, "2"),
+        ],
+        Case::WrongAccount | Case::CancelRegister | Case::CancelInitialize | Case::WrongDevice => {
+            vec![]
+        }
+        Case::GenericRejection | Case::Malformed | Case::MissingA1 => vec![rejected],
+        Case::EmptyHeartbeat => vec![registered, failed],
+        Case::InvalidHeartbeat => vec![
+            registered,
+            failed,
+            (sso::REGISTER, "success", 2, 1, "1"),
+            (sso::D2_HEARTBEAT, "success", 2, 1, "2"),
+        ],
+        Case::ReconnectOnline => vec![
+            registered,
+            confirmed,
+            (sso::REGISTER, "success", 2, 2, "1"),
+            (sso::D2_HEARTBEAT, "success", 2, 2, "2"),
+        ],
+        Case::ReconnectRejected => {
+            vec![registered, confirmed, (sso::REGISTER, "failed", 2, 2, "1")]
+        }
+        _ => return,
+    };
+    assert_eq!(reports, expected, "{case:?}");
+}
+
+#[tokio::test]
+async fn presence_follows_periodic_heartbeat_timeout_and_new_connection() {
+    run_case(Case::PeriodicHeartbeat).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -361,6 +470,8 @@ async fn linux_saved_success_and_failure_matrix() {
     for case in [
         Case::FreshToken,
         Case::CachedToken,
+        Case::PresenceRetry,
+        Case::PresenceRejected,
         Case::Expired,
         Case::InvalidHeartbeat,
         Case::EasyRejected,

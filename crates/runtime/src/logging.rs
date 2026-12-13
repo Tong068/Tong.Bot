@@ -50,7 +50,14 @@ pub fn set_level(level: &str) -> crate::core::Result<()> {
 }
 fn filter(value: &str) -> EnvFilter {
     let mut f = EnvFilter::try_new(value).unwrap_or_else(|_| EnvFilter::new("info"));
-    for directive in ["hyper=warn", "h2=warn", "reqwest=warn", "rustls=warn"] {
+    for directive in [
+        "hyper=warn",
+        "h2=warn",
+        "reqwest=warn",
+        "rustls=warn",
+        "tungstenite=warn",
+        "tokio_tungstenite=warn",
+    ] {
         f = f.add_directive(directive.parse().unwrap());
     }
     f

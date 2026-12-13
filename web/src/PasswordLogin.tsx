@@ -15,8 +15,8 @@ import captchaDocument from './qq-captcha.html?raw';
 const captchaFrameSrc = `data:text/html;charset=utf-8,${encodeURIComponent(captchaDocument)}`;
 
 export function waitingForVerification(state: string) {
-  return ['waiting-for-captcha', 'waiting-for-sms-request', 'waiting-for-sms-action', 'waiting-for-sms', 'waiting-for-uplink-sms', 'waiting-for-verify-uin',
-    'waiting-for-device-choice', 'waiting-for-phone', 'waiting-for-device'].includes(state);
+  return ['waiting-for-captcha', 'waiting-for-sms-request', 'waiting-for-sms-action', 'waiting-for-sms',
+    'waiting-for-uplink-sms', 'waiting-for-verify-uin', 'waiting-for-device-choice', 'waiting-for-device'].includes(state);
 }
 
 function trustedUrl(value: string) {
@@ -32,6 +32,25 @@ type Submit = (answer: LoginAnswer) => void;
 function fitDeviceQr(svg: SVGSVGElement | null) {
   const modules = svg?.viewBox?.baseVal.width;
   if (svg && modules) svg.style.inlineSize = `round(down, 100%, min(100%, ${modules}px))`;
+}
+
+function VerificationQr({ challenge }: {
+  challenge: Extract<LoginChallenge, { kind: 'device' }>;
+}) {
+  const url = trustedUrl(challenge.url);
+  if (!url || url.hostname !== 'accounts.qq.com' || url.pathname !== '/verify'
+    || url.href.length > 2953 || url.searchParams.getAll('str_url').length !== 1
+    || !url.searchParams.get('str_url')) {
+    return <Notice kind="error">QQ 返回的新设备二维码无效，请取消本次登录后重试。</Notice>;
+  }
+  return <div className="qr-content">
+    <p>请用手机 QQ 扫描二维码并确认新设备；系统会等待 QQ 返回确认结果。</p>
+    <div className="qr-frame">
+      <QRCodeSVG ref={fitDeviceQr} value={url.href} size={240} marginSize={4} bgColor="transparent"
+        role="img" aria-label="手机 QQ 新设备验证二维码" />
+    </div>
+    <p className="muted" role="status">验证通过后将自动继续登录。请勿关闭此窗口。</p>
+  </div>;
 }
 
 function HumanCaptcha({ challenge, submit, busy }: {
@@ -89,42 +108,6 @@ function HumanCaptcha({ challenge, submit, busy }: {
   </>;
 }
 
-function VerificationQr({ challenge, submit, busy }: {
-  challenge: Extract<LoginChallenge, { kind: 'phone' | 'device' }>; submit: Submit; busy: boolean;
-}) {
-  const url = trustedUrl(challenge.url);
-  const phone = challenge.kind === 'phone';
-  const path = url?.pathname.replace(/\/+$/, '');
-  const send = path === '/safe/up/sms/verify' || path === '/safe/uin/up/sms/verify';
-  const receive = path === '/safe/phone/verify';
-  if (!url || url.href.length > 2953 || (phone && (url.hostname !== 'accounts.qq.com'
-    || !(path === '/safe/verify' || send || receive) || !url.searchParams.get('sig')
-    || url.searchParams.getAll('sig').length !== 1))) {
-    return <Notice kind="error">无法生成手机 QQ 验证二维码，请重新登录。</Notice>;
-  }
-  return <div className="qr-content">
-    {phone && challenge.smsError && <Notice kind="warning">
-      {challenge.smsError === 'LOGIN_COOKIE_INVALID' ? 'QQ 未接受短信验证凭据，请扫码继续。' : '本次暂时无法在管理台完成短信验证，请扫码继续。'}
-    </Notice>}
-    <p>{phone ? '用手机 QQ 扫码，按安全验证页的提示操作。' : '请用手机 QQ 扫描二维码，按提示确认新设备。'}</p>
-    <div className="qr-frame">
-      <QRCodeSVG ref={fitDeviceQr} value={url.href} size={240} marginSize={4} bgColor="transparent"
-        role="img" aria-label={phone ? '手机 QQ 安全验证二维码' : '手机 QQ 新设备验证二维码'} />
-    </div>
-    {phone ? <>
-      <div className="phone-instructions">
-        {!receive && <p><strong>主动发送短信</strong>请用绑定手机号，按手机 QQ 显示的号码和内容发送。</p>}
-        {!send && <p><strong>接收验证码</strong>请在手机 QQ 中获取并填写短信验证码。</p>}
-      </div>
-      <p className="muted">等手机 QQ 提示验证成功后，再继续登录。</p>
-      <div className="verification-actions">
-        <button className="primary" disabled={busy} onClick={() => submit({ kind: 'continue' })}>已完成验证，继续登录</button>
-        {challenge.device && <button disabled={busy} onClick={() => submit({ kind: 'device' })}>改用手机 QQ 扫码确认</button>}
-      </div>
-    </> : <p className="muted" role="status">等待手机确认，验证通过后将自动继续登录。</p>}
-  </div>;
-}
-
 function SmsIssue({ challenge, submit, busy, now }: {
   challenge: Extract<LoginChallenge, { kind: 'sms_issue' }>; submit: Submit; busy: boolean; now: number;
 }) {
@@ -148,12 +131,9 @@ function SmsIssue({ challenge, submit, busy, now }: {
     </Notice>
     <p className="muted">{step}（QQ 返回码 {remoteCode}）</p>
     <div className="verification-actions">
-      {retry && <button className="primary" disabled={busy || seconds > 0} onClick={() => submit({ kind: 'retry_sms' })}>
+      {retry ? <button className="primary" disabled={busy || seconds > 0} onClick={() => submit({ kind: 'retry_sms' })}>
         {seconds ? `${seconds} 秒后重试` : method === 'receive' ? '重新获取短信验证码' : '重新获取短信内容'}
-      </button>}
-      <button className={retry ? undefined : 'primary'} disabled={busy} onClick={() => submit({ kind: 'phone' })}>
-        <QrCode size={16} />改用手机 QQ 验证
-      </button>
+      </button> : <button className="primary" disabled={busy} onClick={() => submit({ kind: 'dismiss_sms' })}>返回密码登录</button>}
     </div>
   </>;
 }
@@ -165,10 +145,7 @@ function UplinkSms({ challenge, submit, busy, now }: {
   if (typeof sendTo !== 'string' || !/^\+?[0-9]{3,32}$/.test(sendTo)
     || typeof sms !== 'string' || !sms.trim() || new TextEncoder().encode(sms).length > 4096
     || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(sms)) {
-    return <>
-      <Notice kind="error">QQ 返回的短信信息不完整，请改用手机 QQ 验证。</Notice>
-      <button disabled={busy} onClick={() => submit({ kind: 'phone' })}>改用手机 QQ 验证</button>
-    </>;
+    return <Notice kind="error">QQ 返回的短信信息不完整，请取消本次登录后重试。</Notice>;
   }
   const seconds = Math.max(0, Math.ceil((retryAt - now) / 1000));
   return <div className="uplink-sms">
@@ -189,7 +166,6 @@ function UplinkSms({ challenge, submit, busy, now }: {
       <button className="primary" disabled={busy || seconds > 0} onClick={() => submit({ kind: 'check_uplink' })}>
         {busy ? '正在检查…' : seconds ? `${seconds} 秒后再次检查` : retryAt > 0 ? '再次检查' : '已发送短信，点击验证'}
       </button>
-      <button disabled={busy} onClick={() => submit({ kind: 'phone' })}>改用手机 QQ 验证</button>
     </div>
   </div>;
 }
@@ -206,9 +182,15 @@ function VerificationForm({ challenge, submit, busy }: { challenge: LoginChallen
   if (challenge.kind === 'sms_issue') return <SmsIssue challenge={challenge} submit={submit} busy={busy} now={now} />;
   if (challenge.kind === 'uplink_sms') return <UplinkSms challenge={challenge} submit={submit} busy={busy} now={now} />;
   if (challenge.kind === 'captcha') return <HumanCaptcha challenge={challenge} submit={submit} busy={busy} />;
-  if (challenge.kind === 'device' || challenge.kind === 'phone') {
-    return <VerificationQr challenge={challenge} submit={submit} busy={busy} />;
-  }
+  if (challenge.kind === 'device') return <VerificationQr challenge={challenge} />;
+  if (challenge.kind === 'device_choice') return <div className="verification-methods">
+    <button disabled={busy} onClick={() => submit({ kind: 'device' })}>
+      <QrCode size={21} /><span>手机 QQ 扫码确认<small>仅用于确认本次新设备登录，确认结果由 QQ 自动返回。</small></span>
+    </button>
+    {challenge.sms && <button disabled={busy} onClick={() => submit({ kind: 'choose_sms' })}>
+      <MessageSquareText size={21} /><span>短信验证<small>按 QQ 提供的方式继续验证。</small></span>
+    </button>}
+  </div>;
   if (challenge.kind === 'verify_uin') return <form onSubmit={event => {
     event.preventDefault();
     const uin = String(new FormData(event.currentTarget).get('uin')).trim();
@@ -221,27 +203,16 @@ function VerificationForm({ challenge, submit, busy }: { challenge: LoginChallen
     </Field>
     <div className="verification-actions">
       <button className="primary" disabled={busy}>核对并查看短信</button>
-      <button type="button" disabled={busy} onClick={() => submit({ kind: 'phone' })}>改用手机 QQ 验证</button>
     </div>
   </form>;
-  if (challenge.kind === 'device_choice') return <div className="verification-methods">
-    <button disabled={busy} onClick={() => submit({ kind: 'device' })}>
-      <QrCode size={21} /><span>手机 QQ 扫码确认<small>确认新设备后自动继续登录。</small></span>
-    </button>
-    <button disabled={busy} onClick={() => submit({ kind: 'phone' })}>
-      <MessageSquareText size={21} /><span>{challenge.sms ? '短信验证' : '短信等其他验证方式'}
-        <small>{challenge.sms ? '查看 QQ 允许的短信验证方式。' : '扫码打开手机 QQ 安全验证页。'}</small>
-      </span>
-    </button>
-  </div>;
   if (challenge.kind === 'sms_request') return <>
     <p>请使用绑定手机{challenge.phoneNum && <strong> {challenge.phoneNum} </strong>}完成验证。</p>
     <div className="verification-actions">
       {challenge.uplink && <button disabled={busy} onClick={() => submit({ kind: 'request_uplink' })}><MessageSquareText size={16} />主动发送短信</button>}
       {challenge.receive && <button className="primary" disabled={busy} onClick={() => submit({kind: 'send_sms'})}><Smartphone size={16} />获取短信验证码</button>}
-      <button disabled={busy} onClick={() => submit({ kind: 'phone' })}>改用手机 QQ 验证</button>
     </div>
   </>;
+  if (challenge.kind !== 'sms') return <Notice kind="error">暂不支持此验证方式，请取消本次登录。</Notice>;
   const seconds = Math.max(0, Math.ceil((challenge.resendAt - now) / 1000));
   return <form onSubmit={event => {
     event.preventDefault();
@@ -258,7 +229,6 @@ function VerificationForm({ challenge, submit, busy }: { challenge: LoginChallen
     </div>
     <div className="verification-actions">
       <button className="primary" disabled={busy || code.length !== 6}>验证并继续登录</button>
-      <button type="button" disabled={busy} onClick={() => submit({ kind: 'phone' })}>改用手机 QQ 验证</button>
     </div>
   </form>;
 }

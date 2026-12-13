@@ -65,6 +65,8 @@ Linux 发布二进制位于 `target/release/tong-server`。将 `web/dist` 与二
 
 现行 Linux 适配要求 Tong.sign 提供 `POST /api/sign/request` 及 `actions next`。更新服务后停止旧账号尝试，再由现有网页配置启动新尝试；已有 `sign.json` 地址和密钥继续使用，无需新增协议选择或签名环境变量。只读能力/健康测试继续调用 `/api/tong/v1/capabilities`，不登记实例、不发实例 heartbeat、不查询上下文明细；健康成功不等于实际 QQ 登录或安全 token 认证。
 
+在线状态上报需要 Tong.sign 在能力列表中声明 `presence_ws`。签名服务的反向代理应允许 `/api/tong/v1/presence` 升级为 WebSocket，透传 `Authorization` 和 `X-Tong-Client-Id`，建议读写空闲超时至少 600 秒。跨主机部署使用 HTTPS，Bot 自动通过 WSS 上报。复制私有目录部署另一台并行运行的 Bot 时，请排除 `accounts/presence-client-id`，让新实例自动生成独立的 ID，避免同一 ID 的新连接替换旧连接。详见[上报协议和确认窗口](protocol.md#向-tongsign-上报在线状态)。
+
 每 owner 的空闲任务拉取从 10 秒逐步退避到最多 60 秒，取到任务后至少间隔 5 秒再拉取。按账号数量和运行时间规划 Tong.sign 请求台账；429 明确停止推进，保留 close。HTTP 结果未知最多原键对账 3 次、45 秒，仍未知则保留内存记录并阻止同设备自动重建。需要运维排查或有计划地停止客户端和签名服务；重启不导入旧 pending/token，不宣称恢复未知结果。
 
 创建签名上下文时若报 `SIGNING_SERVER_DISCONNECTED`，修复 DNS、TCP 或 TLS 连接问题后可直接重新启动实例，无需重启整个 Bot。该分类仅适用于确定未发出的请求。若报 `SIGNING_HTTP_OUTCOME_UNKNOWN`，先检查相邻 `operation=sign-http` 日志的 `stage`、`attempt`、`http_status` 和 `timeout`：`connect` 为建连/握手失败，`request` 为请求或等待响应失败，`response-body` 为响应读取失败，`response-json` / `response-envelope` 为回执格式异常。对账过程中的连接失败不会抹掉此前的未知结果。

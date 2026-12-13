@@ -3,7 +3,7 @@ use crate::{
     Error, Result, check,
     codec::{self, bytes, sized16},
     crypto::tea_encrypt,
-    message_actions::{nested, rows, text},
+    message_actions::{rows, text},
     profile::Profile,
 };
 use md5::{Digest, Md5};
@@ -13,7 +13,6 @@ pub const PASSWORD: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLogin"
 pub const SALT_LIST: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginGetSaltList";
 pub const AUTH_NEW_DEVICE: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginAuthNewDevice";
 pub const NEW_DEVICE: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLoginNewDevice";
-pub const UNUSUAL: &str = "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLoginUnusualDevice";
 
 pub struct Login {
     profile: Profile,
@@ -42,7 +41,6 @@ pub enum Request<'a> {
     AuthNewDevice(&'a [u8]),
     DevicePassword(&'a [u8]),
     NewDevice(&'a [u8]),
-    Unusual(&'a [u8]),
 }
 
 impl Request<'_> {
@@ -54,7 +52,6 @@ impl Request<'_> {
             Self::AuthNewDevice(_) => ("auth_new_device", AUTH_NEW_DEVICE),
             Self::DevicePassword(_) => ("password", PASSWORD),
             Self::NewDevice(_) => ("new_device", NEW_DEVICE),
-            Self::Unusual(_) => ("unusual_device", UNUSUAL),
         }
     }
 }
@@ -84,7 +81,6 @@ pub enum Reply {
     Captcha(String),
     Verify(DeviceChallenge),
     DeviceAuthorized(Zeroizing<Vec<u8>>),
-    Unusual(Zeroizing<Vec<u8>>),
     Rejected {
         code: &'static str,
         remote_code: u64,
@@ -364,17 +360,12 @@ impl Login {
                 body.extend(bytes(5, bytes(1, [1])));
                 None
             }
-            Request::NewDevice(proof) | Request::Unusual(proof) => {
+            Request::NewDevice(proof) => {
                 check(
                     !proof.is_empty() && proof.len() <= 32768,
                     "LOGIN_CHALLENGE_INVALID",
                 )?;
-                if matches!(request, Request::Unusual(_)) {
-                    body.extend(bytes(1, &*self.a1));
-                    body.extend(bytes(2, proof));
-                } else {
-                    body.extend(bytes(1, proof));
-                }
+                body.extend(bytes(1, proof));
                 None
             }
         };
@@ -446,7 +437,6 @@ impl Login {
                 let account_tag = match command {
                     PASSWORD => 4,
                     NEW_DEVICE => 3,
-                    UNUSUAL => 2,
                     _ => {
                         return Err(Error {
                             code: "SSO_LIFECYCLE_COMMAND",
@@ -506,19 +496,11 @@ impl Login {
                 Ok(Reply::Verify(DeviceChallenge::AccountProtection(urls)))
             }
             140022010 if command == PASSWORD => device_challenge(&error, &body),
-            UNUSUAL_DEVICE if command == PASSWORD => {
-                let protect = nested(&body, 3)?;
-                let signature = codec::blob(&protect, 2)?
-                    .filter(|value| !value.is_empty() && value.len() <= 32768)
-                    .ok_or(Error {
-                        code: "LOGIN_CHALLENGE_INVALID",
-                    })?;
-                Ok(Reply::Unusual(Zeroizing::new(signature.to_vec())))
-            }
             _ => {
                 self.clear_challenge();
                 Ok(Reply::Rejected {
                     code: match (command, code) {
+                        (PASSWORD, UNUSUAL_DEVICE) => "LOGIN_CHALLENGE_UNSUPPORTED",
                         (AUTH_NEW_DEVICE | NEW_DEVICE, 140022002) => {
                             "LOGIN_NEW_DEVICE_SYSTEM_FAILED"
                         }
@@ -559,6 +541,29 @@ mod tests {
                 Ok(Reply::Verify(_))
             ));
         }
+    }
+
+    #[test]
+    fn new_device_reply_preserves_server_scan_tokens() {
+        let body = codec::decode(
+            &bytes(
+                3,
+                [bytes(1, "device-signature"), bytes(4, "device-token")].concat(),
+            ),
+            8,
+        )
+        .unwrap();
+        let reply = device_challenge(&[], &body).unwrap();
+        let Reply::Verify(DeviceChallenge::NewDevice {
+            signature,
+            uin_token,
+            ..
+        }) = reply
+        else {
+            panic!("expected a new-device challenge");
+        };
+        assert_eq!(signature.unwrap().as_str(), "device-signature");
+        assert_eq!(uin_token.unwrap().as_str(), "device-token");
     }
 
     #[test]

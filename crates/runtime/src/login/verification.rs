@@ -29,6 +29,12 @@ pub(super) enum Prompt {
         #[serde(skip_serializing_if = "Option::is_none")]
         retry_at: Option<u64>,
     },
+    DeviceChoice {
+        sms: bool,
+    },
+    Device {
+        url: String,
+    },
     VerifyUin {
         #[serde(skip)]
         expected: u32,
@@ -40,9 +46,6 @@ pub(super) enum Prompt {
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    DeviceChoice {
-        sms: bool,
-    },
     UplinkSms {
         phone_num: Option<String>,
         send_to: String,
@@ -50,15 +53,6 @@ pub(super) enum Prompt {
         retry_at: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
-    },
-    Phone {
-        url: String,
-        device: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sms_error: Option<&'static str>,
-    },
-    Device {
-        url: String,
     },
 }
 
@@ -80,10 +74,10 @@ pub enum Answer {
     RetrySms,
     VerifyUin { uin: String },
     Sms { code: String },
-    Device,
-    Phone,
+    DismissSms,
     CheckUplink,
-    Continue,
+    Device,
+    ChooseSms,
 }
 
 struct Pending {
@@ -160,17 +154,9 @@ impl Verification {
             }
             (Prompt::SmsRequest { receive: true, .. }, Answer::SendSms)
             | (Prompt::SmsRequest { uplink: true, .. }, Answer::RequestUplink)
-            | (
-                Prompt::SmsRequest { .. }
-                | Prompt::SmsIssue { .. }
-                | Prompt::VerifyUin { .. }
-                | Prompt::UplinkSms { .. }
-                | Prompt::Sms { .. },
-                Answer::Phone,
-            )
-            | (Prompt::DeviceChoice { .. }, Answer::Device | Answer::Phone)
-            | (Prompt::Phone { .. }, Answer::Continue)
-            | (Prompt::Phone { device: true, .. }, Answer::Device) => {}
+            | (Prompt::SmsIssue { retry_at: None, .. }, Answer::DismissSms)
+            | (Prompt::DeviceChoice { .. }, Answer::Device)
+            | (Prompt::DeviceChoice { sms: true }, Answer::ChooseSms) => {}
             (Prompt::VerifyUin { expected }, Answer::VerifyUin { uin }) => {
                 check(*uin == expected.to_string(), "LOGIN_VERIFY_UIN_MISMATCH")?
             }
@@ -230,7 +216,7 @@ mod tests {
             "LOGIN_CHALLENGE_EXPIRED"
         );
         assert_eq!(
-            instance.submit(id, Answer::Device).unwrap_err().code,
+            instance.submit(id, Answer::DismissSms).unwrap_err().code,
             "LOGIN_CHALLENGE_MISMATCH"
         );
         assert_eq!(
@@ -255,61 +241,45 @@ mod tests {
     }
 
     #[test]
-    fn phone_answers_are_bound_to_the_current_step_and_cannot_confirm_device_qr() {
-        let now = core::clock_micros().unwrap() / 1000;
+    fn only_device_choice_accepts_a_scan_or_sms_selection() {
+        for kind in ["phone", "continue"] {
+            assert!(serde_json::from_value::<Answer>(json!({"kind":kind})).is_err());
+        }
         let instance = Verification::default();
-        let url = "https://accounts.qq.com/safe/verify?sig=fixture".to_owned();
-        let phone = |device| Prompt::Phone {
-            url: url.clone(),
-            device,
-            sms_error: None,
-        };
-        let expired = instance.present(phone(true), now);
-        assert_eq!(
-            instance
-                .submit(expired.id, Answer::Continue)
-                .unwrap_err()
-                .code,
-            "LOGIN_CHALLENGE_EXPIRED"
-        );
-        let choice = instance.present(Prompt::DeviceChoice { sms: false }, now + 180_000);
-        drop(expired);
-        for answer in [Answer::SendSms, Answer::Continue] {
-            assert_eq!(
-                instance.submit(choice.id, answer).unwrap_err().code,
-                "LOGIN_CHALLENGE_MISMATCH"
-            );
-        }
-        instance.submit(choice.id, Answer::Phone).unwrap();
-        let prompt = instance.present(phone(false), now + 180_000);
-        drop(choice);
-        for answer in [
-            Answer::Device,
-            Answer::SendSms,
-            Answer::Sms {
-                code: "123456".into(),
+        let waiting = instance.present(
+            Prompt::Device {
+                url: "https://accounts.qq.com/verify?str_url=test".into(),
             },
-        ] {
-            assert_eq!(
-                instance.submit(prompt.id, answer).unwrap_err().code,
-                "LOGIN_CHALLENGE_MISMATCH"
-            );
-        }
-        instance.submit(prompt.id, Answer::Continue).unwrap();
-        assert_eq!(
-            instance
-                .submit(prompt.id, Answer::Continue)
-                .unwrap_err()
-                .code,
-            "LOGIN_CHALLENGE_EXPIRED"
+            core::clock_micros().unwrap() / 1000 + 180_000,
         );
-        let switch = instance.present(phone(true), now + 180_000);
-        instance.submit(switch.id, Answer::Device).unwrap();
-        let scan = instance.present(Prompt::Device { url }, now + 180_000);
+        let id = instance.current().unwrap().unwrap().id;
         assert_eq!(
-            instance.submit(scan.id, Answer::Continue).unwrap_err().code,
+            instance.submit(id, Answer::Device).unwrap_err().code,
             "LOGIN_CHALLENGE_MISMATCH"
         );
+        assert_eq!(
+            instance.submit(id, Answer::ChooseSms).unwrap_err().code,
+            "LOGIN_CHALLENGE_MISMATCH"
+        );
+        drop(waiting);
+        let mut choice = instance.present(
+            Prompt::DeviceChoice { sms: true },
+            core::clock_micros().unwrap() / 1000 + 180_000,
+        );
+        let id = instance.current().unwrap().unwrap().id;
+        instance.submit(id, Answer::ChooseSms).unwrap();
+        assert!(matches!(choice.receiver.try_recv(), Ok(Answer::ChooseSms)));
+
+        let choice = instance.present(
+            Prompt::DeviceChoice { sms: false },
+            core::clock_micros().unwrap() / 1000 + 180_000,
+        );
+        let id = instance.current().unwrap().unwrap().id;
+        assert_eq!(
+            instance.submit(id, Answer::ChooseSms).unwrap_err().code,
+            "LOGIN_CHALLENGE_MISMATCH"
+        );
+        drop(choice);
     }
 
     #[test]

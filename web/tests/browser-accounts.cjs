@@ -100,7 +100,11 @@ async function run() {
         const payload = route.request().postDataJSON();
         assert.equal(payload.id, challenge.id);
         answers.push(payload.answer);
-        if (payload.answer.kind === 'check_uplink') {
+        if (payload.answer.kind === 'device') {
+          account = { ...account, state: 'waiting-for-device', connected: true, online: false };
+          challenge = { id: 'device-qr', kind: 'device', expiresAt: Date.now() + 180000,
+            url: 'https://accounts.qq.com/verify?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq' };
+        } else if (payload.answer.kind === 'check_uplink') {
           if (challenge.retryAt === 0) {
             challenge = { ...challenge, id: 'uplink-retry', retryAt: Date.now() + 2000 };
           } else {
@@ -108,17 +112,9 @@ async function run() {
             account.state = 'authenticating';
             challenge = null;
           }
-        } else if (payload.answer.kind === 'phone') {
-          account.state = 'waiting-for-phone';
-          challenge = { id: 'phone-1', kind: 'phone', device: true, expiresAt: Date.now() + 180000,
-            url: `https://accounts.qq.com/safe/verify?uin-token=test&sig=${'sample-qr-'.repeat(23)}` };
-        } else if (payload.answer.kind === 'continue') {
-          account.state = 'authenticating';
+        } else if (payload.answer.kind === 'dismiss_sms') {
+          account = { ...account, state: 'stopped', connected: false, online: false, error: 'LOGIN_SMS_INTERRUPTED' };
           challenge = null;
-        } else if (payload.answer.kind === 'device') {
-          account.state = 'waiting-for-device';
-          challenge = { id: 'device-1', kind: 'device', expiresAt: Date.now() + 180000,
-            url: `https://accounts.qq.com/verify?str_url=one%2Ftwo%2Bthree${'sample-qr-'.repeat(23)}%3D%3D&from=qq` };
         } else if (answers.length === 1) {
           account.state = 'waiting-for-sms-request';
           challenge = { id: 'sms-1', kind: 'sms_request', receive: true, uplink: false, phoneNum: '138****5678', expiresAt: Date.now() + 180000 };
@@ -221,49 +217,33 @@ async function run() {
     assert.deepEqual(answers.slice(1), [{ kind: 'send_sms' }, { kind: 'sms', code: '012345' }, { kind: 'sms', code: '654321' }]);
     await dialog.getByRole('button', { name: '完成', exact: true }).click();
     account = { ...account, state: 'waiting-for-device-choice', connected: true, online: false };
-    challenge = { id: 'device-choice', kind: 'device_choice', expiresAt: Date.now() + 180000 };
+    challenge = { id: 'device-choice', kind: 'device_choice', sms: true, expiresAt: Date.now() + 180000 };
     await page.evaluate(() => window.accountChanged());
     await page.getByRole('button', { name: '继续验证' }).click();
-    assert.equal(await dialog.getByRole('button', { name: '获取短信验证码' }).count(), 0);
-    await dialog.getByRole('button', { name: /短信等其他验证方式/ }).click();
-    const phoneQr = dialog.getByRole('img', { name: '手机 QQ 安全验证二维码' });
-    await phoneQr.waitFor();
-    await dialog.getByText('主动发送短信').waitFor();
-    await dialog.getByText('接收验证码').waitFor();
-    assert.equal(await dialog.getByRole('link').count(), 0);
-    assert.equal(await dialog.getByRole('textbox').count(), 0);
-    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
-    await page.getByRole('button', { name: '继续验证' }).click();
-    await phoneQr.waitFor();
-    assert.deepEqual(answers.slice(4), [{ kind: 'phone' }]);
-    async function checkQrSize(qr) {
-      for (const width of [375, 320, 1280]) {
-        await page.setViewportSize({ width, height: 720 });
-        assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
-        const bounds = await qr.boundingBox();
-        assert.ok(bounds.width >= 200 && Math.abs(bounds.width - bounds.height) < 1);
-        const modules = await qr.evaluate(element => element.viewBox.baseVal.width);
-        assert.equal(bounds.width % modules, 0);
-      }
-    }
-    await checkQrSize(phoneQr);
-    await dialog.getByRole('button', { name: '已完成验证，继续登录' }).click();
-    await dialog.getByText('登录认证中，请稍候…').waitFor();
-    assert.equal(await phoneQr.count(), 0);
-    assert.deepEqual(answers.slice(4), [{ kind: 'phone' }, { kind: 'continue' }]);
-    account.state = 'waiting-for-device-choice';
-    challenge = { id: 'device-choice-2', kind: 'device_choice', expiresAt: Date.now() + 180000 };
-    await page.evaluate(() => window.accountChanged());
     await dialog.getByRole('button', { name: /手机 QQ 扫码确认/ }).click();
     const deviceQr = dialog.getByRole('img', { name: '手机 QQ 新设备验证二维码' });
     await deviceQr.waitFor();
-    assert.deepEqual(answers.slice(6), [{ kind: 'device' }]);
     assert.equal(await dialog.getByRole('link').count(), 0);
-    await checkQrSize(deviceQr);
-    account.state = 'waiting-for-uplink-sms';
+    assert.equal(await dialog.getByRole('button', { name: /已完成|继续登录|安全验证/ }).count(), 0);
+    for (const width of [1280, 375, 320]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+      const bounds = await deviceQr.boundingBox();
+      assert.ok(bounds.width >= 200 && Math.abs(bounds.width - bounds.height) < 1);
+    }
+    assert.deepEqual(answers.slice(4), [{ kind: 'device' }]);
+    account = { ...account, state: 'authenticating' };
+    challenge = null;
+    await page.evaluate(() => window.accountChanged());
+    await dialog.getByText('登录认证中，请稍候…').waitFor();
+    assert.equal(await deviceQr.count(), 0);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    account = { ...account, state: 'waiting-for-uplink-sms', connected: true, online: false };
     challenge = { id: 'uplink-1', kind: 'uplink_sms', expiresAt: Date.now() + 180000,
       phoneNum: '138****5678', sendTo: '001234567890123', sms: '0012 A+B', retryAt: 0 };
     await page.evaluate(() => window.accountChanged());
+    await page.getByRole('button', { name: '继续验证' }).click();
     await dialog.getByText('0012 A+B').waitFor();
     assert.equal(await dialog.getByRole('img', { name: /二维码/ }).count(), 0);
     assert.equal(await dialog.locator('.qr-frame').count(), 0);
@@ -275,36 +255,31 @@ async function run() {
         element.clientHeight <= Math.ceil(parseFloat(getComputedStyle(element).lineHeight))), true);
       if (process.env.LOGIN_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.LOGIN_SCREENSHOTS, `login-uplink-${width}.png`) });
     }
-    assert.equal(answers.length, 7);
+    assert.equal(answers.length, 5);
     await dialog.getByRole('button', { name: '已发送短信，点击验证' }).click();
     await dialog.getByText(/QQ 暂未确认收到短信/).waitFor();
     assert.equal(await dialog.getByRole('button', { name: /秒后再次检查/ }).isDisabled(), true);
     await dialog.getByRole('button', { name: '再次检查', exact: true }).click();
     await dialog.getByText('登录认证中，请稍候…').waitFor();
-    assert.deepEqual(answers.slice(7), [{ kind: 'check_uplink' }, { kind: 'check_uplink' }]);
+    assert.deepEqual(answers.slice(5), [{ kind: 'check_uplink' }, { kind: 'check_uplink' }]);
     account.state = 'waiting-for-sms-action';
     challenge = { id: 'sms-break', kind: 'sms_issue', stage: 'get_security_sms', method: 'receive', remoteCode: 4,
       message: '请在手机 QQ 查看安全提示。', expiresAt: Date.now() + 60000 };
     await page.evaluate(() => window.accountChanged());
     await dialog.getByText('QQ 已中断本次短信验证。').waitFor();
     await dialog.getByText(challenge.message).waitFor();
-    assert.equal(answers.length, 9);
+    assert.equal(answers.length, 7);
     assert.equal(await dialog.getByRole('img', { name: /二维码/ }).count(), 0);
     assert.equal(await dialog.locator('.qr-frame').count(), 0);
     assert.equal(await dialog.getByRole('link').count(), 0);
     assert.equal(await dialog.getByRole('button', { name: /重试|获取|已完成/ }).count(), 0);
     assert.equal(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), true);
     if (process.env.LOGIN_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.LOGIN_SCREENSHOTS, 'login-sms-break-320.png') });
-    await dialog.getByRole('button', { name: '改用手机 QQ 验证' }).click();
-    await phoneQr.waitFor();
-    assert.deepEqual(answers.slice(9), [{ kind: 'phone' }]);
-    await page.setViewportSize({ width: 1280, height: 720 });
-    account = { ...account, state: 'online-verified', online: true };
-    challenge = null;
-    await page.evaluate(() => window.accountChanged());
-    await dialog.getByRole('heading', { name: 'QQ 已登录' }).waitFor();
-    assert.equal(await deviceQr.count(), 0);
-    await dialog.getByRole('button', { name: '完成', exact: true }).click();
+    assert.equal(await dialog.getByRole('button', { name: /扫码|手机 QQ/ }).count(), 0);
+    await dialog.getByRole('button', { name: '返回密码登录' }).click();
+    await dialog.getByText(/QQ 已中断短信验证，请稍后重新登录/).waitFor();
+    assert.deepEqual(answers.slice(7), [{ kind: 'dismiss_sms' }]);
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await page.setViewportSize({ width: 1280, height: 720 });
     assert.equal(await page.getByRole('button', { name: '退出 QQ', exact: true }).count(), 0);
     await page.getByRole('button', { name: '删除', exact: true }).click();
@@ -315,7 +290,7 @@ async function run() {
     await dialog.getByRole('button', { name: '确认删除' }).click();
     await page.getByRole('heading', { name: '创建你的第一个实例' }).waitFor();
     assert.equal(deletes, 1); assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, checks: ['pending QR', 'QR_READY event to PNG', 'online event without manual refresh', 'password', 'isolated manual captcha', 'mobile layout', 'SMS retry', 'uplink details and manual retry', 'interrupted SMS and explicit switch to phone', 'phone verification QR and explicit continue', 'device QR and confirmation', 'delete confirmation and cancel', 'DELETE and list refresh'], qrReadyMs, onlineMs, qrReads, starts, deletes }));
+    console.log(JSON.stringify({ passed: true, checks: ['pending QR', 'QR_READY event to PNG', 'online event without manual refresh', 'password', 'isolated manual captcha', 'mobile layout', 'SMS retry', 'new-device QR confirmation', 'uplink details and manual retry', 'interrupted SMS without security QR fallback', 'delete confirmation and cancel', 'DELETE and list refresh'], qrReadyMs, onlineMs, qrReads, starts, deletes }));
   } finally {
     if (browser) await browser.close();
     child.kill();

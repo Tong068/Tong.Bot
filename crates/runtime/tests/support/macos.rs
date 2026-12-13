@@ -9,10 +9,13 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinHandle,
 };
+#[path = "presence.rs"]
+pub(crate) mod presence;
 pub const PROFILE: &str = "macos-x64-7.0.3-54395";
 pub const GUID: &str = "0123456789abcdef0123456789abcdef";
 pub const UIN: u32 = 12345678;
 pub const ESTABLISH: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey";
+pub const ACCESS: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureAccess";
 pub const A2_ESTABLISH: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoSecureA2Establish";
 pub const REPORT: &str = "trpc.o3.report.Report.SsoReport";
 pub fn signature() -> String {
@@ -52,6 +55,8 @@ pub struct State {
     pending: Option<(String, String, u32)>,
     pub token: bool,
     pub logged_in: bool,
+    pub login_sms: bool,
+    pub login_sms_nt: bool,
     pub force_refresh: bool,
     pub empty_sign: bool,
     pub task_command: Option<String>,
@@ -103,22 +108,48 @@ impl State {
             self.initialized = false;
             self.used.clear();
             self.pending = None;
-            return json!({"context_id":self.id,"boot_id":format!("synthetic-{}",self.boot),"profile":PROFILE,"qua":"V1_MAC_NQ_7.0.3_54395_GW_B","guid":GUID,"connection_generation":1,"detection_policy":"macos-fixed-no-hit-v1","detection_policy_revision":1});
+            let mut receipt = json!({"context_id":self.id,"boot_id":format!("synthetic-{}",self.boot),"profile":PROFILE,"qua":"V1_MAC_NQ_7.0.3_54395_GW_B","guid":GUID,"connection_generation":1,"detection_policy":"macos-fixed-no-hit-v1","detection_policy_revision":1});
+            if self.login_sms {
+                receipt["login_sms"] = json!(1);
+            }
+            if self.login_sms_nt {
+                receipt["login_sms_nt"] = json!(1);
+            }
+            return receipt;
         }
         assert!(!self.closed, "operation after close");
+        if path == presence::PATH {
+            assert!(!self.identity.is_empty());
+            return presence::record(v, PROFILE, &self.id, self.generation, self.connection);
+        }
         let mut result = if path == "/api/sign/request" {
-            fields(
-                v,
-                &[
-                    "profile",
-                    "context_id",
-                    "generation",
-                    "connection_generation",
-                    "command",
-                    "seq",
-                    "body",
-                ],
-            );
+            let mut expected = vec![
+                "profile",
+                "context_id",
+                "generation",
+                "connection_generation",
+                "command",
+                "seq",
+                "body",
+            ];
+            let command = v["command"].as_str().unwrap();
+            if command.starts_with("trpc.o3.") {
+                expected.push("operation");
+                assert!(!self.logged_in && self.identity == UIN.to_string());
+                assert!(match (v["operation"].as_str().unwrap(), command) {
+                    ("query_verify_method", ESTABLISH) | ("check_verify_type", ACCESS) => {
+                        self.login_sms_nt
+                    }
+                    ("query_verify_list", ESTABLISH) | ("submit_verify_uin", ACCESS) => {
+                        self.login_sms
+                    }
+                    ("get_security_sms" | "check_security_sms", ACCESS) => {
+                        self.login_sms || self.login_sms_nt
+                    }
+                    _ => false,
+                });
+            }
+            fields(v, &expected);
             assert_eq!(v["profile"], PROFILE);
             assert_eq!(v["context_id"], self.id);
             assert_eq!(v["generation"], self.generation);
@@ -127,7 +158,6 @@ impl State {
                 self.initialized && self.token,
                 "Mac sign requires owned authenticated token"
             );
-            assert!(!v["command"].as_str().unwrap().starts_with("trpc.o3."));
             let seq = v["seq"].as_u64().unwrap();
             assert!(seq <= i32::MAX as u64);
             assert!(
@@ -326,9 +356,31 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
             let mut lines = h.lines();
             let first = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
             let path = first[1].to_string();
-            if first[0] == "GET" && path == "/healthz" {
-                let body = json!({"code":0,"message":"OK","value":{"boot_id":format!("synthetic-{}",shared.lock().unwrap().boot)}})
-                    .to_string();
+            if path == presence::PATH {
+                let shared = shared.clone();
+                presence::serve(stream, &h, move |input| {
+                    let mut state = shared.lock().unwrap();
+                    state.calls.push((
+                        presence::PATH.into(),
+                        input.clone(),
+                        input["seq"].to_string(),
+                    ));
+                    if input["context_id"] != state.id {
+                        return Some(json!({"ok":false,"error":"CONTEXT_OR_HANDLE_NOT_FOUND"}));
+                    }
+                    Some(state.apply(presence::PATH, &input))
+                });
+                continue;
+            }
+            if first[0] == "GET" {
+                let value = match path.as_str() {
+                    "/healthz" => {
+                        json!({"boot_id":format!("synthetic-{}",shared.lock().unwrap().boot)})
+                    }
+                    "/api/tong/v1/capabilities" => json!({"presence_ws":presence::PATH}),
+                    _ => panic!("unexpected GET {path}"),
+                };
+                let body = json!({"code":0,"message":"OK","value":value}).to_string();
                 let _ = stream
                     .write_all(
                         format!(

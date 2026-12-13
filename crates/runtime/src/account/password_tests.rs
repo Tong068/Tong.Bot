@@ -2,8 +2,6 @@ use super::*;
 use crate::core::login::password::{AUTH_NEW_DEVICE, NEW_DEVICE, PASSWORD, SALT_LIST};
 use crate::login::{Answer, Challenge, Credentials};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
@@ -11,6 +9,7 @@ use zeroize::Zeroizing;
 const LINK: &str = "https://t.captcha.qq.com/example?sid=sample%2Bsid&aid=1234";
 const PHONE_LINK: &str =
     "https://accounts.qq.com/safe/verify?uin-token=test-account&sig=test-device";
+const PHONE_LINK_WITHOUT_DEVICE_TOKEN: &str = "https://accounts.qq.com/safe/verify?sig=test-device";
 const PASSWORD_TEXT: &str = "local-fixture-secret";
 
 struct Peer {
@@ -18,7 +17,7 @@ struct Peer {
     signer: fixture::Fixture,
     account: Arc<Account>,
     stream: TcpStream,
-    channel: Option<([u8; 32], Vec<u8>)>,
+    channel: sms_tests::Channel,
     initial_header: Option<Vec<u8>>,
 }
 
@@ -103,7 +102,7 @@ impl Peer {
             signer,
             account,
             stream,
-            channel: None,
+            channel: Default::default(),
             initial_header: None,
         };
         peer.next(sso::ALIVE, 4u32.to_be_bytes().to_vec()).await;
@@ -206,8 +205,7 @@ impl Peer {
             .await;
         if code == 140022010 {
             let choice = self.challenge("device_choice").await;
-            assert_eq!(json!(choice)["sms"], true);
-            self.account.verify(choice.id, Answer::Phone).unwrap();
+            self.account.verify(choice.id, Answer::ChooseSms).unwrap();
         }
         let data = self
             .security(
@@ -226,57 +224,8 @@ impl Peer {
 
     async fn security(&mut self, method: &str, response: Value) -> Value {
         let (seq, command, wire) = request(&mut self.stream).await;
-        let fields = codec::decode(&wire, 12).unwrap();
-        let field = |tag| codec::blob(&fields, tag).unwrap().unwrap();
-        assert_eq!(field(1), method.as_bytes());
-        let query = matches!(method, "QueryVerifyList" | "QueryVerifyMethod");
-        let payload = serde_json::to_vec(&response).unwrap();
-        let (clear, reply) = if query {
-            assert_eq!(command, fixture::SECURITY);
-            let peer = p256::SecretKey::from_slice(&[42; 32]).unwrap();
-            let public = p256::PublicKey::from_sec1_bytes(field(2)).unwrap();
-            let shared = p256::ecdh::diffie_hellman(peer.to_nonzero_scalar(), public.as_affine());
-            let mut key = [0; 32];
-            shared
-                .extract::<sha2::Sha256>(None)
-                .expand(&[], &mut key)
-                .unwrap();
-            let plain = core::security::decrypt(&key, field(5)).unwrap();
-            let inner = codec::decode(&plain, 8).unwrap();
-            assert_eq!(codec::blob(&inner, 3).unwrap(), Some(field(6)));
-            let challenge = codec::scalar(&inner, 1).unwrap().unwrap();
-            let statement = [
-                peer.public_key().to_encoded_point(true).as_bytes(),
-                &challenge.to_be_bytes(),
-                &123u64.to_be_bytes(),
-            ]
-            .concat();
-            let signature: Signature = SigningKey::from(peer).sign(&statement);
-            let reply = [
-                b(1, signature.to_bytes()),
-                u(2, 123),
-                u(3, core::clock_micros().unwrap() / 1_000_000 + 180),
-                b(4, payload),
-            ]
-            .concat();
-            self.channel = Some((key, field(6).to_vec()));
-            (codec::blob(&inner, 2).unwrap().unwrap().to_vec(), reply)
-        } else {
-            assert_eq!(command, fixture::ACCESS);
-            let (key, id) = self.channel.as_ref().unwrap();
-            assert_eq!(field(3), id);
-            (core::security::decrypt(key, field(2)).unwrap(), payload)
-        };
-        let (key, id) = self.channel.as_ref().unwrap();
-        let mut body = b(
-            1,
-            core::security::encrypt(key, &core::random().unwrap(), &reply).unwrap(),
-        );
-        if !query {
-            body.extend(b(3, id));
-        }
+        let (input, body) = self.channel.reply(&command, &wire, method, response);
         self.reply(seq, &command, body).await;
-        let input: Value = serde_json::from_slice(&clear).unwrap();
         let state = self.signer.state.lock().unwrap();
         let desktop = state.login_sms_nt && state.phase == "new_device";
         assert_eq!(input["busi_type"], if desktop { 1 } else { 7 });
@@ -293,8 +242,7 @@ impl Peer {
         )
         .await;
         let choice = self.challenge("device_choice").await;
-        assert_eq!(json!(choice)["sms"], true);
-        self.account.verify(choice.id, Answer::Phone).unwrap();
+        self.account.verify(choice.id, Answer::ChooseSms).unwrap();
         let query = self
             .security(
                 "QueryVerifyMethod",
@@ -436,6 +384,19 @@ impl Peer {
         }
     }
 
+    async fn assert_stopped(&self, reason: &str) {
+        wait_for(&self.account, false).await;
+        let status = self.account.status().await;
+        assert_eq!(status.code, reason);
+        assert!(!status.online);
+        assert!(self.account.verification().unwrap().is_none());
+        assert!(
+            crate::store::read_private(&self.account.root, "session-state.json")
+                .unwrap()
+                .is_none()
+        );
+    }
+
     async fn captcha(&mut self) -> Vec<u8> {
         let body = self.login(PASSWORD, 140022008, b(2, b(3, LINK))).await;
         let challenge = self.challenge("captcha").await;
@@ -523,130 +484,35 @@ async fn password_captcha_resumes_original_attempt_and_registers() {
 }
 
 #[tokio::test]
-async fn phone_verification_requires_fresh_authentication_before_registration() {
+async fn missing_sms_capabilities_and_qr_only_challenges_stop_password_login() {
     timeout(Duration::from_secs(12), async {
-        let mut peer = Peer::open(false).await;
-        let original = peer
-            .login_response(PASSWORD, 140022010, b(5, PHONE_LINK), vec![])
-            .await;
-        let choice = peer.challenge("device_choice").await;
-        assert!(json!(choice).get("url").is_none());
-        assert_eq!(
-            peer.account
-                .verify(choice.id, Answer::SendSms)
-                .unwrap_err()
-                .code,
-            "LOGIN_CHALLENGE_MISMATCH"
-        );
-        peer.account.verify(choice.id, Answer::Phone).unwrap();
-        let phone = peer.challenge("phone").await;
-        assert_eq!(json!(phone)["url"], PHONE_LINK);
-        assert_eq!(json!(phone)["device"], true);
-        assert!(
-            !json!(peer.account.status().await)
-                .to_string()
-                .contains("test-device")
-        );
-        peer.account.verify(phone.id, Answer::Continue).unwrap();
-        peer.exchange().await;
-        assert!(!peer.account.status().await.online);
-        assert!(
-            crate::store::read_private(&peer.account.root, "session-state.json")
-                .unwrap()
-                .is_none()
-        );
-        let repeated = peer
-            .login_response(
-                PASSWORD,
+        for (code, sms, detail, reason) in [
+            (
                 140022010,
-                b(
-                    7,
-                    b(
-                        2,
-                        "https://accounts.qq.com/safe/up/sms/verify?sig=test-device&uin=12345678",
-                    ),
-                ),
-                vec![],
-            )
-            .await;
-        assert_eq!(original, repeated);
-        let next = peer.challenge("phone").await;
-        assert_eq!(json!(next)["device"], false);
-        assert_eq!(
-            peer.account
-                .verify(phone.id, Answer::Continue)
-                .unwrap_err()
-                .code,
-            "LOGIN_CHALLENGE_EXPIRED"
-        );
-        peer.account.verify(next.id, Answer::Continue).unwrap();
-        peer.exchange().await;
-        assert_eq!(
-            peer.login(PASSWORD, 0, success("u_synthetic", 4)).await,
-            original
-        );
-        let operations = peer
-            .signer
-            .state
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter_map(|(_, value, _)| {
-                value
-                    .get("operation")
-                    .and_then(|op| op.as_str())
-                    .map(str::to_owned)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            operations,
-            [
-                "key_exchange",
-                "password",
-                "key_exchange",
-                "password",
-                "key_exchange",
-                "password"
-            ]
-        );
-        assert!(
-            !json!(peer.account.events.recent_logs())
-                .to_string()
-                .contains("test-device")
-        );
-        peer.finish().await;
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn account_protection_only_offers_the_official_page_and_respects_login_rejection() {
-    timeout(Duration::from_secs(12), async {
-        let mut peer = Peer::open(false).await;
-        let detail = [
-            b(7, b(2, "https://accounts.qq.com/help")),
-            b(7, b(2, PHONE_LINK)),
-        ]
-        .concat();
-        peer.login_response(PASSWORD, 140022007, detail, vec![])
-            .await;
-        let phone = peer.challenge("phone").await;
-        assert_eq!(json!(phone)["url"], PHONE_LINK);
-        assert_eq!(json!(phone)["device"], false);
-        peer.account.verify(phone.id, Answer::Continue).unwrap();
-        peer.exchange().await;
-        peer.login(PASSWORD, 140022007, vec![]).await;
-        wait_for(&peer.account, false).await;
-        assert_eq!(peer.account.status().await.code, "LOGIN_ACCOUNT_PROTECTED");
-        assert!(peer.account.verification().unwrap().is_none());
-        assert!(
-            crate::store::read_private(&peer.account.root, "session-state.json")
-                .unwrap()
-                .is_none()
-        );
-        peer.account.stop().await.unwrap();
+                false,
+                b(5, PHONE_LINK_WITHOUT_DEVICE_TOKEN),
+                "LOGIN_SMS_SIGNER_UNAVAILABLE",
+            ),
+            (
+                140022007,
+                false,
+                b(7, b(2, PHONE_LINK)),
+                "LOGIN_SMS_SIGNER_UNAVAILABLE",
+            ),
+            (140022007, true, vec![], "LOGIN_ACCOUNT_PROTECTED"),
+            (140022010, true, vec![], "LOGIN_SMS_UNAVAILABLE"),
+            (140022011, true, vec![], "LOGIN_CHALLENGE_UNSUPPORTED"),
+        ] {
+            let mut peer = Peer::with_sms(false, sms, sms).await;
+            peer.login_response(PASSWORD, code, detail, b(3, b(2, "test-device")))
+                .await;
+            peer.assert_stopped(reason).await;
+            peer.assert_no_sms_requested();
+            assert!(peer.account.qr().await.is_err());
+            let logs = json!(peer.account.events.recent_logs()).to_string();
+            assert!(!logs.contains("test-device"));
+            peer.account.stop().await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -752,8 +618,7 @@ async fn desktop_sms_malformed_proof_cannot_advance_login() {
             json!({"result":{"state":1,"code":1},"verify_sign":"invalid!base64"}),
         )
         .await;
-        let phone = peer.challenge("phone").await;
-        assert_eq!(json!(phone)["smsError"], "LOGIN_SMS_RESPONSE_INVALID");
+        peer.assert_stopped("LOGIN_SMS_RESPONSE_INVALID").await;
         let logs = peer.account.events.recent_logs();
         assert!(!logs.iter().any(|log| log.code == "LOGIN_SMS_VERIFIED"));
         assert!(!json!(logs).to_string().contains("invalid!base64"));
@@ -1011,15 +876,16 @@ async fn desktop_type_rejection_or_missing_sign_never_sends_sms_or_reuses_list_s
                 let issue = peer.challenge("sms_issue").await;
                 assert_eq!(json!(issue)["stage"], "check_verify_type");
                 assert_eq!(json!(issue)["remoteCode"], 4);
-                peer.account.verify(issue.id, Answer::Phone).unwrap();
+                peer.account.verify(issue.id, Answer::DismissSms).unwrap();
+                peer.assert_stopped("LOGIN_SMS_INTERRUPTED").await;
+            } else {
+                peer.assert_stopped("LOGIN_SMS_RESPONSE_INVALID").await;
             }
-            let phone = peer.challenge("phone").await;
-            assert_eq!(json!(phone)["url"], PHONE_LINK);
             let logs = peer.account.events.recent_logs();
             let event = logs
                 .iter()
                 .find(|log| {
-                    log.operation == "login-rejected" || log.operation == "login-phone-fallback"
+                    log.operation == "login-rejected" || log.operation == "login-sms-failed"
                 })
                 .unwrap();
             assert_eq!(event.details["stage"], "check_verify_type");
@@ -1039,9 +905,9 @@ async fn desktop_capability_keeps_account_protection_on_the_mobile_flow() {
         let mut peer = Peer::with_sms(false, true, true).await;
         peer.sms_offer(140022007, &[4]).await;
         let choice = peer.challenge("sms_request").await;
-        peer.account.verify(choice.id, Answer::Phone).unwrap();
-        let phone = peer.challenge("phone").await;
-        assert_eq!(json!(phone)["url"], PHONE_LINK);
+        assert_eq!(json!(choice)["receive"], true);
+        assert!(json!(choice).get("url").is_none());
+        peer.assert_no_sms_requested();
         peer.account.stop().await.unwrap();
     })
     .await
@@ -1196,7 +1062,7 @@ async fn uplink_waits_for_qq_confirmation_and_then_reauthenticates() {
         assert_eq!(public["sms"], "0012 A+B");
         assert_eq!(public["retryAt"], 0);
         assert!(!public.to_string().contains("sign"));
-        assert_eq!(peer.account.verify(prompt.id, Answer::Continue).unwrap_err().code, "LOGIN_CHALLENGE_MISMATCH");
+        assert_eq!(peer.account.verify(prompt.id, Answer::DismissSms).unwrap_err().code, "LOGIN_CHALLENGE_MISMATCH");
         peer.account.verify(prompt.id, Answer::CheckUplink).unwrap();
         assert_eq!(peer.account.verify(prompt.id, Answer::CheckUplink).unwrap_err().code, "LOGIN_CHALLENGE_EXPIRED");
         let request = peer.security("CheckSMS", json!({"result":{"state":2,"code":3}})).await;
@@ -1224,19 +1090,20 @@ async fn uplink_waits_for_qq_confirmation_and_then_reauthenticates() {
 }
 
 #[tokio::test]
-async fn unsupported_methods_use_phone_and_cancelled_uplink_cannot_resume() {
+async fn unsupported_methods_stop_and_cancelled_uplink_cannot_resume() {
     timeout(Duration::from_secs(12), async {
         for offered in [false, true] {
             let mut peer = Peer::start(false, true).await;
             peer.sms_offer(140022007, if offered { &[3] } else { &[10] }).await;
-            let prompt = if offered {
+            if offered {
                 peer.security("GetSMS", json!({"result":{"state":1},"sign":"check-sign","send_to":"00123","sms":"0007"})).await;
-                peer.challenge("uplink_sms").await
+                let prompt = peer.challenge("uplink_sms").await;
+                peer.account.stop().await.unwrap();
+                assert!(peer.account.verify(prompt.id, Answer::CheckUplink).is_err());
             } else {
-                peer.challenge("phone").await
-            };
-            peer.account.stop().await.unwrap();
-            assert!(peer.account.verify(prompt.id, Answer::CheckUplink).is_err());
+                peer.assert_stopped("LOGIN_SMS_UNAVAILABLE").await;
+                peer.assert_no_sms_requested();
+            }
             assert!(peer.account.verification().unwrap().is_none());
             assert!(crate::store::read_private(&peer.account.root, "session-state.json").unwrap().is_none());
         }
@@ -1252,12 +1119,8 @@ async fn sms_rejection_reports_qq_code_and_stage_without_replaying_the_request()
         peer.account.verify(prompt.id, Answer::SendSms).unwrap();
         peer.security("GetSMS", json!({"result":{"state":2,"code":140022012}}))
             .await;
-        let phone = peer.challenge("phone").await;
-        assert_eq!(phone.expires_at, prompt.expires_at);
-        assert_eq!(json!(phone)["smsError"], "LOGIN_COOKIE_INVALID");
-        assert_eq!(json!(phone)["url"], PHONE_LINK);
-        assert!(!peer.account.status().await.online);
-        assert!(peer.account.verify(phone.id, Answer::SendSms).is_err());
+        peer.assert_stopped("LOGIN_COOKIE_INVALID").await;
+        assert!(peer.account.verify(prompt.id, Answer::SendSms).is_err());
         let logs = peer.account.events.recent_logs();
         let log = logs
             .iter()
@@ -1277,7 +1140,7 @@ async fn sms_rejection_reports_qq_code_and_stage_without_replaying_the_request()
 }
 
 #[tokio::test]
-async fn sms_break_waits_for_explicit_phone_selection_and_keeps_the_reason_private() {
+async fn sms_break_only_allows_ending_login_and_keeps_the_reason_private() {
     timeout(Duration::from_secs(12), async {
         let mut peer = Peer::start(false, true).await;
         peer.sms_offer(140022010, &[3, 4]).await;
@@ -1305,7 +1168,6 @@ async fn sms_break_waits_for_explicit_phone_selection_and_keeps_the_reason_priva
             Answer::SendSms,
             Answer::RetrySms,
             Answer::RequestUplink,
-            Answer::Continue,
             Answer::Sms {
                 code: "123456".into(),
             },
@@ -1319,7 +1181,6 @@ async fn sms_break_waits_for_explicit_phone_selection_and_keeps_the_reason_priva
         assert_eq!(status.state, "waiting-for-sms-action");
         assert!(!status.online);
         let logs = peer.account.events.recent_logs();
-        assert!(!logs.iter().any(|log| log.operation == "login-phone-fallback"));
         let log = logs
             .iter()
             .find(|log| log.operation == "login-rejected")
@@ -1343,12 +1204,9 @@ async fn sms_break_waits_for_explicit_phone_selection_and_keeps_the_reason_priva
         ] {
             assert!(!public.contains(secret));
         }
-        peer.account.verify(issue.id, Answer::Phone).unwrap();
-        let phone = peer.challenge("phone").await;
-        assert_eq!(phone.expires_at, choice.expires_at);
-        assert_eq!(json!(phone)["url"], PHONE_LINK);
-        assert!(json!(phone).get("smsError").is_none());
-        assert!(peer.account.verify(issue.id, Answer::Phone).is_err());
+        peer.account.verify(issue.id, Answer::DismissSms).unwrap();
+        peer.assert_stopped("LOGIN_SMS_INTERRUPTED").await;
+        assert!(peer.account.verify(issue.id, Answer::DismissSms).is_err());
         peer.account.stop().await.unwrap();
     })
     .await
@@ -1423,8 +1281,7 @@ async fn uin_uplink_requires_manual_account_confirmation_and_server_approval() {
             assert!(submit["login_sig"].get("uin").is_none());
             assert!(submit.get("sign").is_none());
             if !verified {
-                let phone = peer.challenge("phone").await;
-                assert_eq!(json!(phone)["smsError"], "LOGIN_SMS_UNAVAILABLE");
+                peer.assert_stopped("LOGIN_SMS_UNAVAILABLE").await;
                 peer.account.stop().await.unwrap();
                 continue;
             }
@@ -1482,36 +1339,27 @@ async fn incomplete_sms_replies_never_authorize_login_or_display_untrusted_instr
                 assert_eq!(json!(issue)["remoteCode"], 2);
                 assert_eq!(json!(issue)["stage"], "check_security_sms");
                 assert!(!json!(issue).to_string().contains("login-proof"));
-                assert!(peer.account.verify(issue.id, Answer::Continue).is_err());
                 assert!(peer.account.verify(issue.id, Answer::RetrySms).is_err());
-                assert!(!peer.account.status().await.online);
+                peer.account.verify(issue.id, Answer::DismissSms).unwrap();
+                peer.assert_stopped("LOGIN_SMS_CONTINUE").await;
                 peer.account.stop().await.unwrap();
                 continue;
             }
-            let phone = peer.challenge("phone").await;
-            assert_eq!(json!(phone)["smsError"], "LOGIN_SMS_RESPONSE_INVALID");
+            peer.assert_stopped("LOGIN_SMS_RESPONSE_INVALID").await;
             let logs = peer.account.events.recent_logs();
             assert!(!logs.iter().any(|log| log.code == "LOGIN_SMS_VERIFIED"));
-            let fallback = logs
+            let failure = logs
                 .iter()
-                .find(|log| log.operation == "login-phone-fallback")
+                .find(|log| log.operation == "login-sms-failed")
                 .unwrap();
-            assert_eq!(fallback.code, "LOGIN_SMS_RESPONSE_INVALID");
+            assert_eq!(failure.code, "LOGIN_SMS_RESPONSE_INVALID");
             assert_eq!(
-                fallback.details["stage"],
+                failure.details["stage"],
                 match stage {
                     "query" => "query_verify_list",
                     "details" => "get_security_sms",
                     _ => "check_security_sms",
                 }
-            );
-            assert_eq!(json!(phone)["url"], PHONE_LINK);
-            assert!(json!(phone).get("sms").is_none());
-            assert!(!peer.account.status().await.online);
-            assert!(
-                crate::store::read_private(&peer.account.root, "session-state.json")
-                    .unwrap()
-                    .is_none()
             );
             peer.account.stop().await.unwrap();
         }

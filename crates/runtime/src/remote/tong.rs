@@ -5,14 +5,16 @@ pub(super) mod http;
 use http::LogicalRequest;
 
 pub(super) async fn capabilities(endpoint: &Endpoint) -> Result<Value> {
-    http::send(
+    let value = http::send(
         endpoint,
         reqwest::Method::GET,
         "/api/tong/v1/capabilities",
         None,
         1,
     )
-    .await
+    .await?;
+    endpoint.presence.observe_path(&value["presence_ws"]);
+    Ok(value)
 }
 fn signature(v: &Value, single: bool) -> Result<Signature> {
     let field = |key: &str, empty: bool| -> Result<String> {
@@ -71,11 +73,11 @@ struct Journal {
 }
 pub(super) struct Owner {
     endpoint: Endpoint,
-    id: String,
+    pub(super) id: String,
     device: String,
-    generation: u64,
+    pub(super) generation: u64,
     sdk_generation: u64,
-    connection: u64,
+    pub(super) connection: u64,
     pub uin: u32,
     pub login_sms: bool,
     pub login_sms_nt: bool,
@@ -459,11 +461,9 @@ impl Owner {
         )?;
         Ok(verification_id(&receipt)?.to_owned())
     }
-    pub async fn restart_password(&mut self, cancel_challenge: bool) -> Result<()> {
+    pub async fn restart_password(&mut self) -> Result<()> {
         check(self.pending.is_none(), "SIGNING_PENDING_REQUEST")?;
-        if cancel_challenge {
-            self.action(json!({"op":"cancel"})).await?;
-        }
+        self.action(json!({"op":"cancel"})).await?;
         self.action(json!({"op":"retry"})).await?;
         Ok(())
     }

@@ -1,6 +1,7 @@
 use crate::{
     Events,
     core::{self, Error, Result, check, codec, sso},
+    remote::Presence,
     store::Store,
     transport::{Connection, Delivery, RequestError},
 };
@@ -30,6 +31,8 @@ mod recent;
 mod recent_ids;
 use recent_ids::RecentIds;
 mod saved;
+#[cfg(all(test, not(feature = "synthetic-peer")))]
+mod sms_tests;
 #[cfg(test)]
 mod web_tests;
 #[cfg(test)]
@@ -1093,6 +1096,7 @@ impl Account {
             conn.close().await;
             return Err(convert(error));
         }
+        let mut presence = Presence::bind(initial_signer.as_ref(), &conn, s);
         let signer = Arc::new(Mutex::new(initial_signer.take()));
         let boot = signer.lock().await.as_ref().map(|s| s.boot_id.clone());
         let health = async {
@@ -1157,8 +1161,9 @@ impl Account {
         > = None;
         let result=async {
             if reused {self.status.lock().unwrap().transport_heartbeat_count=1;conn.resume_after_reply();}
-            else {let seq=conn.sequence()?;let wire=if self.profile==core::profile::Profile::Mac {sso::alive_mac(seq,&s.device_id,started,None,s.uin.parse().unwrap())} else {sso::alive_for(self.profile,seq,&s.device_id,started,None)}.map_err(convert)?;
-            let r=conn.exchange(seq,sso::ALIVE,wire,Duration::from_secs(3),cancel).await?;(if self.profile==core::profile::Profile::Mac {sso::check_alive_mac(&r,s.uin.parse().unwrap())} else {sso::check_alive(&r)}).map_err(convert)?;self.status.lock().unwrap().transport_heartbeat_count+=1;
+            else {
+                exchange_alive(&conn, s, started, None, cancel, &mut presence).await?;
+                self.status.lock().unwrap().transport_heartbeat_count+=1;
             }
             self.state("registering","REGISTER_STARTED").await;
             let mac=s.profile==core::profile::Profile::Mac.id();
@@ -1175,9 +1180,17 @@ impl Account {
             } else { None };
             let registration_at = Instant::now();
             let (session_id,mode)=metadata.lock().unwrap().snapshot();
-            let r=exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,register_command,&registration,cancel,registration_seq).await?;
-            saved::require_d2(&r,s,*saved_unverified)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
-            let interval=(if mac {sso::mac::registration_response(&r.body).map(|_|120)} else {sso::registration_interval(&r.body)}).map_err(|e|saved::rejection(e,*saved_unverified && mac))?;self.status.lock().unwrap().heartbeat_interval_seconds=interval;
+            let registration_result = exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,register_command,&registration,cancel,registration_seq).await.and_then(|response| {
+                saved::require_d2(&response, s, *saved_unverified)?;
+                metadata.lock().unwrap().observe(&response, true).map_err(convert)?;
+                if mac {
+                    sso::mac::registration_response(&response.body).map(|_| 120)
+                } else {
+                    sso::registration_interval(&response.body)
+                }.map_err(|error| saved::rejection(error, *saved_unverified && mac))
+            });
+            presence.record(register_command, &registration_result);
+            self.status.lock().unwrap().heartbeat_interval_seconds=registration_result?;
             tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="registration",elapsed_ms=registration_at.elapsed().as_millis() as u64,requests=1,code="OK");
             let token_ready=signer.lock().await.as_ref().is_some_and(|o|o.token_ready());self.status.lock().unwrap().token_ready=token_ready;
             self.status.lock().unwrap().registered=true;self.state("registered-awaiting-heartbeat","REGISTER_OK").await;
@@ -1220,10 +1233,19 @@ impl Account {
                 let (session_id,mode)=metadata.lock().unwrap().snapshot();
             let heartbeat_at=Instant::now();
             let heartbeat_seq=if let Some((seq,_))=&recovery {*seq} else {conn.sequence()?};
-            let r=exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&if mac {sso::mac::heartbeat()} else {sso::heartbeat(trigger)},cancel,heartbeat_seq).await?;
-                saved::require_d2(&r,s,*saved_unverified)?;metadata.lock().unwrap().observe(&r,true).map_err(convert)?;
-                if recovery.is_some() {check(codec::scalar(&codec::decode(&r.body,1000).map_err(convert)?,3).map_err(convert)?.is_some(),"SAVED_HEARTBEAT_INCOMPLETE").map_err(convert)?;}
-                let interval=sso::heartbeat_interval(&r.body,3).map_err(convert)?;let now=core::clock_micros().map_err(convert)?/1000;
+                let heartbeat = if mac {sso::mac::heartbeat()} else {sso::heartbeat(trigger)};
+                let heartbeat_result = exchange_at(&conn,s,&key,&d2,&tgt,&uid,&session_id,started,family,mode,sso::D2_HEARTBEAT,&heartbeat,cancel,heartbeat_seq).await.and_then(|response| {
+                    saved::require_d2(&response, s, *saved_unverified)?;
+                    metadata.lock().unwrap().observe(&response, true).map_err(convert)?;
+                    let invalid = |error| saved::rejection(error, false);
+                    if recovery.is_some() {
+                        let fields = codec::decode(&response.body, 1000).map_err(invalid)?;
+                        check(codec::scalar(&fields, 3).map_err(invalid)?.is_some(), "SAVED_HEARTBEAT_INCOMPLETE").map_err(invalid)?;
+                    }
+                    sso::heartbeat_interval(&response.body, 3).map_err(invalid)
+                });
+                presence.record(sso::D2_HEARTBEAT, &heartbeat_result);
+                let interval=heartbeat_result?;let now=core::clock_micros().map_err(convert)?/1000;
                 if self.status.lock().unwrap().heartbeat_count == 0 {tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="first_d2_heartbeat",elapsed_ms=heartbeat_at.elapsed().as_millis() as u64,requests=1,code="OK");}
                 if *saved_unverified {tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="saved_ticket_online",code="D2_AUTHENTICATED");*saved_unverified=false;}
                 if mac && self.status.lock().unwrap().heartbeat_count == 0 {
@@ -1236,8 +1258,10 @@ impl Account {
                     // failures must never cause a login fallback.
                     self.status.lock().unwrap().verified_at=Some(now);
                     self.state("restoring-signature","SAVED_SESSION_VERIFIED").await;
+                    presence.finish().await;
                     {let mut guard=signer.lock().await;let owner=guard.as_mut().ok_or(Error{code:"CONTEXT_CLOSED"}).map_err(convert)?;
-                    crate::remote::cancellable(cancel,owner.verify_recovery(&conn,proof)).await.map_err(convert)?;}
+                    crate::remote::cancellable(cancel,owner.verify_recovery(&conn,proof)).await.map_err(convert)?;
+                    presence = Presence::bind(Some(owner), &conn, s);}
                     channel().verify_signing_ready().await?;
                 }
                 if self.status.lock().unwrap().heartbeat_count == 0 {
@@ -1300,8 +1324,9 @@ impl Account {
                     if job.cancel.is_cancelled(){let _=job.reply.send(Err(RequestError{code:"ABORTED",delivery:Delivery::NotSent}));continue}
                     work=Some(Box::pin(crate::business::work(channel(),Some(job))));
                 },
-                _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){let seq=conn.sequence()?;let r=conn.exchange(seq,sso::ALIVE,if self.profile==core::profile::Profile::Mac {sso::alive_mac(seq,&s.device_id,started,Some(&uid),s.uin.parse().unwrap())} else {sso::alive_for(self.profile,seq,&s.device_id,started,Some(&uid))}.map_err(convert)?,Duration::from_secs(3),cancel).await?;
-                    (if self.profile==core::profile::Profile::Mac {sso::check_alive_mac(&r,s.uin.parse().unwrap())} else {sso::check_alive(&r)}).map_err(convert)?;self.status.lock().unwrap().transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
+                _=tick.tick()=>{if conn.idle().await>Duration::from_secs(10){
+                    exchange_alive(&conn, s, started, Some(&uid), cancel, &mut presence).await?;
+                    self.status.lock().unwrap().transport_heartbeat_count+=1;tracing::debug!(operation="alive",code="ALIVE_OK",generation);}
                     self.owner_pushes.reap_idle();
                     seen.expire(Instant::now());
                     let status = self.status().await;
@@ -1436,6 +1461,7 @@ impl Account {
         *self.packets.lock().await = None;
         *self.sender.lock().await = None;
         conn.close().await;
+        presence.finish().await;
         // A TCP reconnect retains this owner's authenticated signing SDK.
         // The next connection advances its generation; run awaits final close.
         *initial_signer = signer.lock().await.take();
@@ -1449,6 +1475,41 @@ impl Account {
         result
     }
 }
+async fn exchange_alive(
+    conn: &Connection,
+    session: &Session,
+    started: u64,
+    uid: Option<&str>,
+    cancel: &CancellationToken,
+    presence: &mut Presence,
+) -> std::result::Result<(), RequestError> {
+    let sequence = conn.sequence()?;
+    let mac = session.profile == core::profile::Profile::Mac.id();
+    let uin = session.uin.parse().expect("validated session");
+    let wire = if mac {
+        sso::alive_mac(sequence, &session.device_id, started, uid, uin)
+    } else {
+        sso::alive(sequence, &session.device_id, started, uid)
+    }
+    .map_err(|error| RequestError {
+        code: error.code,
+        delivery: Delivery::NotSent,
+    })?;
+    let result = conn
+        .exchange(sequence, sso::ALIVE, wire, Duration::from_secs(3), cancel)
+        .await
+        .and_then(|response| {
+            if mac {
+                sso::check_alive_mac(&response, uin)
+            } else {
+                sso::check_alive(&response)
+            }
+            .map_err(|error| saved::rejection(error, false))
+        });
+    presence.record(sso::ALIVE, &result);
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_push_response(
     c: &Connection,
@@ -1554,8 +1615,11 @@ async fn exchange_at(
         None,
     )
     .map_err(convert)?;
-    c.exchange(seq, command, frame, Duration::from_secs(15), cancel)
-        .await
+    let response = c
+        .exchange(seq, command, frame, Duration::from_secs(15), cancel)
+        .await?;
+    check(response.protocol == 12, "SSO_AUTHENTICATION_MISMATCH").map_err(convert)?;
+    Ok(response)
 }
 fn registration(s: &Session, store: &Store) -> Result<Vec<u8>> {
     let device = crate::device::Device::load(store)?;

@@ -66,6 +66,16 @@ pub async fn run_with_extra(mut extra: Value) {
             }
             let header = String::from_utf8(header).unwrap();
             let path = header.split_whitespace().nth(1).unwrap();
+            if path == fixture::presence::PATH {
+                fixture::presence::serve(socket, &header, move |input| {
+                    let mut states = states.lock().unwrap();
+                    let state = states
+                        .get_mut(input["context_id"].as_str().unwrap())
+                        .unwrap();
+                    Some(state.apply(fixture::presence::PATH, &input))
+                });
+                return;
+            }
             let len = header
                 .lines()
                 .filter_map(|line| line.split_once(':'))
@@ -81,6 +91,8 @@ pub async fn run_with_extra(mut extra: Value) {
             };
             let value = if path == "/healthz" {
                 json!({"boot_id":"synthetic-0"})
+            } else if path == "/api/tong/v1/capabilities" {
+                json!({"presence_ws":fixture::presence::PATH})
             } else if path == "/benchmark/push" {
                 pushes
                     .send((

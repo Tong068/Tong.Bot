@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[path = "presence.rs"]
+mod presence;
 pub const ID: &str = "11111111-1111-4111-8111-111111111111";
 pub const REPORT: &str = "trpc.o3.report.Report.SsoReport";
 pub const SECURITY: &str = "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey";
@@ -122,6 +124,17 @@ impl State {
                     _ => panic!("unsupported fixture flow"),
                 }
                 json!({"context_id":self.context_id(),"boot_id":format!("synthetic-{}",self.boot),"generation":1,"sdk_generation":1,"connection_generation":0,"login_sms":u8::from(self.login_sms),"login_sms_nt":u8::from(self.login_sms_nt)})
+            }
+            presence::PATH => {
+                assert_ne!(self.phase, "Closed");
+                assert!(self.uin > 0 && self.connection > 0);
+                presence::record(
+                    v,
+                    "linux-x64-3.2.35-54395",
+                    &self.context_id(),
+                    self.generation,
+                    self.connection,
+                )
             }
             "/api/sign/request" => {
                 let mut names = vec![
@@ -489,8 +502,39 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
                 continue;
             }
             if first[0] == "GET" && first[1] == "/api/tong/v1/capabilities" {
-                let body=json!({"code":0,"message":"OK","value":{"profiles":[{"profile":"linux-x64-3.2.35-54395","full_lifecycle":true,"session_recovery":{"revision":1,"verification":"host-d2-register-heartbeat"}}]}}).to_string();
+                let body=json!({"code":0,"message":"OK","value":{"presence_ws":presence::PATH,"profiles":[{"profile":"linux-x64-3.2.35-54395","full_lifecycle":true,"session_recovery":{"revision":1,"verification":"host-d2-register-heartbeat"}}]}}).to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+                continue;
+            }
+            if first[1] == presence::PATH {
+                let shared = shared.clone();
+                presence::serve(stream, &h, move |input| {
+                    let mut state = shared.lock().unwrap();
+                    let seq = input["seq"].to_string();
+                    let replay = state
+                        .calls
+                        .last()
+                        .is_some_and(|(_, body, _)| body == &input);
+                    state
+                        .calls
+                        .push((presence::PATH.into(), input.clone(), seq));
+                    if input["context_id"] != state.context_id() {
+                        return Some(json!({"ok":false,"error":"CONTEXT_OR_HANDLE_NOT_FOUND"}));
+                    }
+                    let mut reply = state.apply(presence::PATH, &input);
+                    if let Some((_, _, error)) = state.reject.as_ref().filter(|v| v.0 == "presence")
+                    {
+                        reply["ok"] = false.into();
+                        reply["error"] = json!(error);
+                    } else if replay {
+                        reply["replayed"] = true.into();
+                    }
+                    if state.lost.as_deref() == Some("presence-heartbeat") && input["seq"] == 2 {
+                        state.lost = None;
+                        return None;
+                    }
+                    Some(reply)
+                });
                 continue;
             }
             assert_eq!(first[0], "POST");
