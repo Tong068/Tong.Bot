@@ -10,3 +10,4 @@ wwwroot/
 artifacts/
 **/__pycache__/
 *.pyc
+cookies.txt
