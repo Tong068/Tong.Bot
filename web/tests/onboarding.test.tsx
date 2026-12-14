@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { Login } from '../src/Auth';
 import { SignForm, Settings } from '../src/Settings';
-import { api, ApiError, errorText } from '../src/api';
+import { api, ApiError, errorText, type SignTestResult } from '../src/api';
 import { passwordError, signUrlError } from '../src/FormFields';
 
 describe('browser onboarding and settings', () => {
@@ -15,14 +15,15 @@ describe('browser onboarding and settings', () => {
     for (const value of ['ftp://localhost', 'http://name:secret@localhost', 'http://localhost/path', 'http://localhost?token=value']) expect(signUrlError(value)).toContain('HTTP(S)');
   });
   it('cancels a signing test and ignores its late result after editing', async () => {
-    const user = userEvent.setup(); let resolve!: (value: { healthy: boolean; profile: string }) => void;
+    const user = userEvent.setup(); let resolve!: (value: SignTestResult) => void;
+    vi.spyOn(api, 'signQuota').mockResolvedValue({ configured: true, quota: null });
     const test = vi.spyOn(api, 'testSignSettings').mockImplementation(() => new Promise(done => { resolve = done; }));
     render(<SignForm value={{ url: 'http://localhost:8081', hasToken: true, configured: true, revision: 1 }} onSaved={vi.fn()} />);
     await user.click(screen.getByRole('button', { name: '测试连接' }));
     expect(screen.getByRole('button', { name: '取消测试' })).toBeEnabled();
     await user.type(screen.getByLabelText('签名 API 地址'), '/api');
     expect(test.mock.calls[0][1]?.aborted).toBe(true);
-    await act(async () => resolve({ healthy: true, profile: 'linux' }));
+    await act(async () => resolve({ healthy: true, profile: 'linux', profiles: [], quota: null }));
     expect(screen.queryByText('连接测试通过，当前签名服务可用。')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '测试连接' })).toBeEnabled();
   });
@@ -91,7 +92,8 @@ describe('browser onboarding and settings', () => {
   });
   it('tests without saving, requires a token for a new host, and clears it after save', async () => {
     const user = userEvent.setup(); const value = { url: 'http://127.0.0.1:8081', hasToken: true, configured: true, revision: 2 };
-    const save = vi.spyOn(api, 'saveSignSettings').mockResolvedValue({ ...value, revision: 3 }); const test = vi.spyOn(api, 'testSignSettings').mockResolvedValue({ healthy: true, profile: 'linux' });
+    vi.spyOn(api, 'signQuota').mockResolvedValue({ configured: true, quota: null });
+    const save = vi.spyOn(api, 'saveSignSettings').mockResolvedValue({ ...value, revision: 3 }); const test = vi.spyOn(api, 'testSignSettings').mockResolvedValue({ healthy: true, profile: 'linux', profiles: [], quota: null });
     const onSaved = vi.fn(); render(<SignForm value={value} onSaved={onSaved} />);
     expect(screen.queryByRole('radio')).not.toBeInTheDocument();
     expect(screen.getByLabelText('签名 API 密钥')).toHaveAttribute('minlength', '4');

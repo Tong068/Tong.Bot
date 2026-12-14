@@ -1,8 +1,12 @@
-import type { ActionDescriptor, ConnectionInput, ConnectionView, DefaultConnections, DefaultConnectionsInput, InstanceStatus, MigrationPreview, NodeStatus, OneBotCatalogAction, OneBotResponse, QqLog, Session, SignStatus } from './types';
+import type { ActionDescriptor, ConnectionInput, ConnectionView, DefaultConnections, DefaultConnectionsInput, InstanceStatus, MigrationPreview, NodeStatus, OneBotCatalogAction, OneBotResponse, QqLog, Session, SignQuota, SignStatus } from './types';
+export type { SignQuota } from './types';
 
 export const API_ROOT = '/admin/api';
 export interface SignSettings { url: string; hasToken: boolean; configured: boolean; revision: number }
 export interface SignInput { url: string; token?: string; revision: number }
+export interface SignQuotaResult { quota: SignQuota | null; quotaError?: string }
+export interface SavedSignQuota extends SignQuotaResult { configured: boolean }
+export interface SignTestResult extends SignQuotaResult { healthy: boolean; profile: string; profiles: SignStatus['profiles'] }
 export interface MusicSettings { musicSignUrl: string; defaultUrl: string; revision: number }
 export interface AuthSession { csrf: string; username: string }
 export type LoginChallenge = { id: string; expiresAt: number } & (
@@ -103,10 +107,11 @@ export const api = {
   setup: (username: string, password: string) => post<AuthSession & { initialized: boolean }>('/setup', { username, password }),
   changePassword: (currentPassword: string, newPassword: string) => post<void>('/auth/password', { currentPassword, newPassword }),
   signSettings: () => request<SignSettings>('/settings/sign'),
+  signQuota: () => request<SavedSignQuota>('/settings/sign/quota', { timeoutMs: 10_000 }),
   musicSettings: () => request<MusicSettings>('/settings/music'),
   saveMusicSettings: (value: Pick<MusicSettings, 'musicSignUrl' | 'revision'>) => request<MusicSettings>('/settings/music', { method: 'PUT', body: JSON.stringify(value) }),
   saveSignSettings: (value: SignInput) => request<SignSettings>('/settings/sign', { method: 'PUT', body: JSON.stringify(value) }),
-  testSignSettings: (value: SignInput, signal?: AbortSignal) => request<{ healthy: boolean; profile: string }>('/settings/sign/test', { method: 'POST', body: JSON.stringify(value), signal, timeoutMs: 12_000 }),
+  testSignSettings: (value: SignInput, signal?: AbortSignal) => request<SignTestResult>('/settings/sign/test', { method: 'POST', body: JSON.stringify(value), signal, timeoutMs: 12_000 }),
   logout: () => post<void>('/auth/logout'),
   instances: () => request<InstanceStatus[]>('/instances'),
   create: (displayName: string, profile: string, deviceName?: string) => post<InstanceStatus>('/instances', { displayName, profile, deviceName: deviceName || undefined }),
@@ -171,6 +176,10 @@ const statusErrors: Record<string, string> = {
   signing_server_disconnected: '无法连接签名服务，请检查地址和服务状态。',
   signing_server_timeout: '签名服务连接超时，请检查网络后重试。',
   signing_unauthorized: '签名服务拒绝认证，请检查密钥。',
+  signing_quota_required: '个人 Key 尚无账号额度，请先在 Tong.sign 用户页面申请。',
+  signing_quota_exceeded: '账号额度已用完，请解绑闲置账号或联系管理员增加额度。',
+  signing_account_revoked: '签名授权已撤销，请检查当前 Key 和账号绑定。',
+  signing_identity_required: '登录身份尚未确认，不能使用账号签名。',
   device_profile_mismatch: '设备与实例的 QQ 协议不匹配，请保留原数据并创建独立实例。',
   session_profile_mismatch: '登录票据与设备的 QQ 协议不匹配，不能跨协议复用。',
   mac_device_guid_mismatch: 'Mac SDK 的设备 GUID 与保存数据不一致，请恢复配对的签名服务缓存。',

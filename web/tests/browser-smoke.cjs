@@ -18,6 +18,9 @@ const profile = 'linux-x64-3.2.35-54395';
 const fixture = http.createServer((req, res) => {
   res.setHeader('content-type', 'application/json');
   if (req.headers.authorization !== `Bearer ${signToken}`) { res.writeHead(401); return res.end('{}'); }
+  if (req.method === 'GET' && req.url === '/api/tong/v1/account/quota') {
+    return res.end(JSON.stringify({ code: 0, value: { kind: 'personal', quota: 3, used: 1, remaining: 2, any_account: false } }));
+  }
   if (req.method !== 'GET' || req.url !== '/api/tong/v1/capabilities') { res.writeHead(404); return res.end('{}'); }
   res.end(JSON.stringify({ code: 0, value: { profiles: [{ profile, cold_signing: true, full_lifecycle: true, transport: '/api/tong/v1/contexts' }] } }));
 });
@@ -102,6 +105,8 @@ async function unusedPort() {
       await page.getByRole('link', { name: '运行概览', exact: true }).click();
     }
     await page.getByRole('heading', { name: '运行概览' }).waitFor(); await page.getByText('服务健康', { exact: true }).waitFor();
+    const quotaSummary = '个人 Key：已用 1 / 总额度 3，剩余 2';
+    await page.getByText(quotaSummary).waitFor();
     await shot('overview-desktop'); await assertFit();
     await page.getByRole('link', { name: '账号与实例', exact: true }).click();
     await page.getByRole('button', { name: '创建实例', exact: true }).click();
@@ -120,6 +125,8 @@ async function unusedPort() {
     if (await page.getByLabel('签名 API 密钥', { exact: true }).inputValue()) throw new Error('Stored secret reflected');
     await page.getByRole('button', { name: '测试连接', exact: true }).click();
     await page.getByText('连接测试通过，当前签名服务可用。').waitFor();
+    await page.getByText(quotaSummary).waitFor();
+    if (requests.filter(path => path === '/admin/api/settings/sign/quota').length !== 1) throw new Error('Quota request was not shared');
     await shot('settings-desktop');
     await page.getByRole('button', { name: '深色', exact: true }).click(); await shot('settings-dark');
     await page.reload(); await page.getByLabel('签名 API 地址', { exact: true }).waitFor();

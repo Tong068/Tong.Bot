@@ -69,10 +69,12 @@ body { -webkit-font-smoothing: antialiased; }
 .settings-nav button { border: 0; background: transparent; justify-content: start; min-height: 44px; padding-inline: 12px; }
 .settings-nav button[aria-current='page'] { background: var(--brand-soft); color: var(--brand-accent); }
 .settings-panel { min-height: 300px; }
+.sign-quota { display: flex; align-items: center; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 .settings-about { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 24px; font-size: .8125rem; }
 .settings-about p { margin-block: 10px; color: var(--text-muted); }
 .notice a { font-weight: 600; text-decoration: underline; }
 .notice a, .notice button { margin-inline: 5px; }
+.sign-quota button { flex-shrink: 0; margin-inline: auto 0; }
 @media (max-width: 760px) {
   .app-shell.sidebar-expanded { --sidebar-width: 0px; }
   .tong-shell .workspace, .tong-shell.sidebar-pinned .workspace { margin-inline-start: 0; }

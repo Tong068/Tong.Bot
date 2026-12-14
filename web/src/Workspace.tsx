@@ -5,6 +5,7 @@ import { useLiveStore, useLiveSelector, type LiveState } from './stream';
 import { connectionNodes, instanceOneBotStatus } from './nodeStatus';
 import { Modal, Notice, useOperation } from './ui';
 import { useResource } from './workspaceData';
+import { useSignQuota } from './signQuota';
 import { readRoute } from './navigation';
 import { NavigationProvider } from './tong/contexts/NavigationContext';
 import { MainLayout, NAV_ITEMS } from './tong/components/layout/main-layout';
@@ -26,6 +27,8 @@ function WorkspaceContent({ username, onLogout }: { username: string; onLogout: 
   const accounts = useResource(api.instances);
   const connections = useResource(api.connections);
   const sign = useResource(api.signStatus);
+  const quota = useSignQuota();
+  const { load: loadQuota } = quota;
   const liveStore = useLiveStore();
   const liveStatus = useLiveSelector(liveStore, selectStatus);
   useEffect(() => liveStore.subscribeAccounts(() => {
@@ -33,6 +36,9 @@ function WorkspaceContent({ username, onLogout }: { username: string; onLogout: 
   }), [liveStore, accounts.refresh]);
   const op = useOperation();
   const page = route.page;
+  useEffect(() => {
+    if (page === 'overview' && sign.data?.configured) loadQuota();
+  }, [page, sign.data?.configured, loadQuota]);
   const nodes = useMemo(() => connectionNodes(connections.data ?? []), [connections.data]);
   const instances = useMemo(() => (accounts.data ?? []).map(instance => {
     const status = instanceOneBotStatus(instance.id, nodes);
@@ -49,8 +55,8 @@ function WorkspaceContent({ username, onLogout }: { username: string; onLogout: 
       {page !== 'nodes' && <Notice kind="error">{connections.error && <>连接读取失败：{connections.error}。{connections.data !== null && '正在显示上次数据。'} <button className="small" onClick={() => void connections.refresh()}>重试连接</button></>}</Notice>}
       {page !== 'settings' && sign.data && !sign.data.configured && <Notice kind="warning">尚未配置签名服务。<a href="#settings">前往系统设置</a>，填写签名 API 后即可启动账号。</Notice>}
       <Suspense fallback={<p role="status">正在加载页面…</p>}>
-      {page === 'settings' && <Settings username={username} onPasswordChanged={onLogout} onSignSaved={() => void sign.refresh()} />}
-      {page === 'overview' && <Overview instances={accounts.data === null ? null : instances} connections={connections.data} accountsError={accounts.error} connectionsError={connections.error} sign={sign.data} signError={sign.error} store={liveStore} />}
+      {page === 'settings' && <Settings username={username} onPasswordChanged={onLogout} onSignSaved={() => void sign.refresh(true)} quota={quota} />}
+      {page === 'overview' && <Overview instances={accounts.data === null ? null : instances} connections={connections.data} accountsError={accounts.error} connectionsError={connections.error} sign={sign.data && { ...sign.data, quota: quota.loading || quota.error ? null : quota.data?.quota }} signError={sign.error} store={liveStore} />}
       {page === 'accounts' && <Accounts key={route.account} initialAccount={route.account} sign={sign.data} instances={instances} nodes={nodes} loading={accounts.loading} unavailable={accounts.data === null} refresh={async () => { await Promise.all([accounts.refresh(true), connections.refresh()]); }} />}
       {page === 'nodes' && <Connections key={route.account} initialAccount={route.account} instances={instances} resource={connections} />}
       {page === 'debug' && <Debug instances={instances} />}

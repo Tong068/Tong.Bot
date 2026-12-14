@@ -1,8 +1,12 @@
-use super::{Endpoint, Report};
+use super::{Client, Endpoint, Report};
 use crate::remote::tong;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::{
     net::TcpStream,
     sync::mpsc,
@@ -79,6 +83,33 @@ struct Receipt {
     error: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Control {
+    Revoke { uin: serde_json::Value },
+}
+
+fn handle_control(client: &Weak<Client>, text: &str) -> Result<bool, &'static str> {
+    let Ok(Control::Revoke { uin }) = serde_json::from_str(text) else {
+        return Ok(false);
+    };
+    let account = match uin {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(value) => Some(
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|uin| *uin > 0 && uin.to_string() == value)
+                .ok_or("PRESENCE_CONTROL_INVALID")?,
+        ),
+        _ => return Err("PRESENCE_CONTROL_INVALID"),
+    };
+    if let Some(client) = client.upgrade() {
+        client.revoke(account);
+    }
+    Ok(true)
+}
+
 fn acknowledge(report: &Report, text: &str) -> Result<(), &'static str> {
     let reply: Receipt = serde_json::from_str(text).map_err(|_| "PRESENCE_RECEIPT_INVALID")?;
     if reply.seq.is_some_and(|seq| seq != report.seq)
@@ -91,6 +122,22 @@ fn acknowledge(report: &Report, text: &str) -> Result<(), &'static str> {
             return Err("PRESENCE_RECEIPT_INVALID");
         }
     } else {
+        if reply.context_id == Some(report.context_id)
+            && reply.seq == Some(report.seq)
+            && matches!(
+                reply.error.as_deref(),
+                Some("ACCOUNT_REVOKED" | "ACCESS_TOKEN_INVALID" | "ACCOUNT_QUOTA_REQUIRED")
+            )
+            && let Some(endpoint) = report.binding.upgrade()
+            && let Some(target) = endpoint
+                .presence
+                .targets
+                .lock()
+                .unwrap()
+                .get(&report.context_id)
+        {
+            target.revoked.cancel();
+        }
         let code = match reply.error.as_deref() {
             Some(
                 known @ ("IDEMPOTENCY_CONFLICT"
@@ -113,6 +160,7 @@ fn acknowledge(report: &Report, text: &str) -> Result<(), &'static str> {
 
 async fn exchange(
     mut socket: Socket,
+    client: Weak<Client>,
     receiver: &mut mpsc::Receiver<Report>,
     pending: &mut VecDeque<Report>,
     delay: &mut Duration,
@@ -139,6 +187,7 @@ async fn exchange(
             _ = sleep_until(deadline), if in_flight > 0 => return Err("PRESENCE_RECEIPT_TIMEOUT"),
             frame = socket.next() => match frame {
                 Some(Ok(Message::Text(text))) => {
+                    if handle_control(&client, &text)? { continue; }
                     acknowledge(pending.front().ok_or("PRESENCE_UNEXPECTED_RECEIPT")?, &text)?;
                     let _ = pending.pop_front().unwrap().done.send(());
                     in_flight -= 1;
@@ -185,9 +234,10 @@ pub(super) async fn run(mut receiver: mpsc::Receiver<Report>) {
         let connected = timeout(TIMEOUT, connect(&endpoint))
             .await
             .unwrap_or(Err("PRESENCE_CONNECT_TIMEOUT"));
+        let client = Arc::downgrade(&endpoint.presence);
         drop(endpoint);
         let result = match connected {
-            Ok(socket) => exchange(socket, &mut receiver, &mut pending, &mut delay).await,
+            Ok(socket) => exchange(socket, client, &mut receiver, &mut pending, &mut delay).await,
             Err(code) => Err(code),
         };
         let Err(code) = result else { return };

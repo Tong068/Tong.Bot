@@ -83,7 +83,12 @@ export interface DefaultConnections {
 export interface DefaultConnectionsInput {
   revision: number; connections: (ConnectionInput & { id: string })[];
 }
+export type SignQuota =
+  | { kind: 'personal'; quota: number; used: number; remaining: number; any_account: false }
+  | { kind: 'personal'; quota: number; used: number; remaining: null; any_account: true }
+  | { kind: 'shared'; quota: null; used: null; remaining: null; any_account: true };
 export interface SignStatus {
+  quota?: SignQuota | null;
   state?: 'unconfigured' | 'checking' | 'healthy' | 'unhealthy'; checkedAt?: number | null;
   configured: boolean; healthy: boolean; error: string | null; hostOs?: string | null; hostArch?: string | null;
   remoteHostOs?: string | null; remoteHostArch?: string | null;

@@ -68,6 +68,19 @@ impl Startup {
 }
 
 impl Manager {
+    pub(crate) fn clear_denied_startup(self: Arc<Self>, id: uuid::Uuid, task: tokio::task::Id) {
+        tokio::spawn(async move {
+            let _operation = self.operation.lock().await;
+            let account = self.accounts.lock().await.get(&id).cloned();
+            if let Some(account) = account
+                && account.owns_task(task).await
+                && let Err(error) = self.remember_running(id, false).await
+            {
+                tracing::error!(operation = "clear-denied-startup", code = error.code);
+            }
+        });
+    }
+
     // All intent changes are serialized by Manager::operation. Keep this separate
     // from accounts.json so older versions can still read the account registry.
     pub(super) async fn remember_running(&self, id: uuid::Uuid, running: bool) -> Result<()> {

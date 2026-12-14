@@ -86,6 +86,36 @@ async fn settled(binding: &mut Presence) {
 }
 
 #[tokio::test]
+async fn revocation_targets_one_or_all_without_consuming_a_receipt() {
+    let (listener, endpoint) = fixture().await;
+    let context = Uuid::new_v4();
+    let mut linux = bind(&endpoint, Profile::Linux, context, 1);
+    let register = |id, uin| {
+        let revoked = tokio_util::sync::CancellationToken::new();
+        endpoint.presence.targets.lock().unwrap().insert(
+            id,
+            super::super::RevokeTarget {
+                uin,
+                revoked: revoked.clone(),
+            },
+        );
+        revoked
+    };
+    let first = register(context, 10001);
+    let second = register(Uuid::new_v4(), 10002);
+    linux.record(sso::REGISTER, &Ok(()));
+    let (mut socket, _) = accept(&listener).await;
+    assert!(read(&mut socket).await.is_text());
+    reply(&mut socket, json!({"type":"revoke","uin":"10001"})).await;
+    reply(&mut socket, json!({"ok":true,"seq":1,"context_id":context})).await;
+    settled(&mut linux).await;
+    assert!(first.is_cancelled());
+    assert!(!second.is_cancelled());
+    reply(&mut socket, json!({"type":"revoke","uin":null})).await;
+    timeout(TIMEOUT, second.cancelled()).await.unwrap();
+}
+
+#[tokio::test]
 async fn profiles_share_one_socket_and_each_context_has_its_own_seq() {
     let (listener, endpoint) = fixture().await;
     let linux_id = Uuid::new_v4();

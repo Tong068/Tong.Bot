@@ -873,6 +873,14 @@ impl Account {
                     this.run(session, &store, &cancel, signer, connection).await
                 }
                 .await;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| crate::remote::authorization_denied(error.code))
+                    && let Some((manager, id)) = &this.manager
+                    && let Some(manager) = manager.upgrade()
+                {
+                    manager.clear_denied_startup(*id, tokio::task::id());
+                }
                 {
                     *this.sender.lock().await = None;
                     let mut s = this.status.lock().unwrap();
@@ -897,6 +905,13 @@ impl Account {
             .instrument(span),
         )));
         Ok(())
+    }
+    pub(crate) async fn owns_task(&self, id: tokio::task::Id) -> bool {
+        self.task
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|task| task.id() == id)
     }
     pub async fn stop(&self) -> Result<()> {
         let mut task = self.task.lock().await;
@@ -1096,7 +1111,8 @@ impl Account {
             conn.close().await;
             return Err(convert(error));
         }
-        let mut presence = Presence::bind(initial_signer.as_ref(), &conn, s);
+        let revoked = CancellationToken::new();
+        let mut presence = Presence::bind(initial_signer.as_ref(), &conn, s, &revoked);
         let signer = Arc::new(Mutex::new(initial_signer.take()));
         let boot = signer.lock().await.as_ref().map(|s| s.boot_id.clone());
         let health = async {
@@ -1261,7 +1277,7 @@ impl Account {
                     presence.finish().await;
                     {let mut guard=signer.lock().await;let owner=guard.as_mut().ok_or(Error{code:"CONTEXT_CLOSED"}).map_err(convert)?;
                     crate::remote::cancellable(cancel,owner.verify_recovery(&conn,proof)).await.map_err(convert)?;
-                    presence = Presence::bind(Some(owner), &conn, s);}
+                    presence = Presence::bind(Some(owner), &conn, s, &revoked);}
                     channel().verify_signing_ready().await?;
                 }
                 if self.status.lock().unwrap().heartbeat_count == 0 {
@@ -1274,6 +1290,7 @@ impl Account {
                 self.state("online-verified","D2_AUTHENTICATED").await;trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
             }
             tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
+                _=revoked.cancelled()=>return Err(convert(Error{code:"SIGNING_ACCOUNT_REVOKED"})),
                 result=&mut health=>{result.map_err(convert)?;return Ok(())},
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
@@ -1313,7 +1330,7 @@ impl Account {
                 },
                 complete=async{work.as_mut().unwrap().await},if work.is_some()=>{
                     work=None;let (reply,result)=complete;
-                    let recovery_error=result.as_ref().err().filter(|e|crate::remote::recoverable(e.code)).cloned();
+                    let recovery_error=result.as_ref().err().filter(|error|crate::remote::recoverable(error.code) || crate::remote::authorization_denied(error.code)).cloned();
                     if let Some(reply)=reply{let _=reply.send(result);} else if let Err(e)=result {
                         tracing::warn!(operation="sign-task",code=e.code);
                         return Err(e);
@@ -1462,13 +1479,21 @@ impl Account {
         *self.sender.lock().await = None;
         conn.close().await;
         presence.finish().await;
+        let result = if revoked.is_cancelled() {
+            Err(convert(Error {
+                code: "SIGNING_ACCOUNT_REVOKED",
+            }))
+        } else {
+            result
+        };
         // A TCP reconnect retains this owner's authenticated signing SDK.
         // The next connection advances its generation; run awaits final close.
         *initial_signer = signer.lock().await.take();
         if let Some(owner) = initial_signer.as_mut()
-            && !result
-                .as_ref()
-                .is_err_and(|e| crate::remote::recoverable(e.code))
+            && !result.as_ref().is_err_and(|error| {
+                crate::remote::recoverable(error.code)
+                    || crate::remote::authorization_denied(error.code)
+            })
         {
             owner.unresolved().await.map_err(convert)?;
         }

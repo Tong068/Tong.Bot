@@ -17,6 +17,17 @@ pub(crate) fn recoverable(code: &str) -> bool {
     )
 }
 
+pub(crate) fn authorization_denied(code: &str) -> bool {
+    matches!(
+        code,
+        "SIGNING_UNAUTHORIZED"
+            | "SIGNING_ACCOUNT_REVOKED"
+            | "SIGNING_QUOTA_REQUIRED"
+            | "SIGNING_QUOTA_EXCEEDED"
+            | "SIGNING_IDENTITY_REQUIRED"
+    )
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     http: reqwest::Client,

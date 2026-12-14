@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tong_server::{Config, open_client, router};
 
+#[path = "setup/quota.rs"]
+mod quota;
+
 async fn launch(root: &Path) -> (Arc<tong_server::App>, String, tokio::task::JoinHandle<()>) {
     let app = open_client(Config {
         private_dir: root.join(".private/client"),
@@ -226,7 +229,26 @@ async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_sig
     let available = mac_available.clone();
     let unexpected = writes.clone();
     let sign_task = tokio::spawn(async move {
-        axum::serve(listener,Router::new().route("/api/tong/v1/capabilities",get(move |headers:axum::http::HeaderMap| {let available=available.clone();async move {assert_eq!(headers["authorization"],"Bearer fixture");Json(json!({"code":0,"value":{"host_os":"linux","host_arch":"x86_64","profiles":[{"profile":tong_runtime::core::PROFILE,"cold_signing":true,"full_lifecycle":true,"transport":"/api/tong/v1/contexts"},{"profile":"macos-x64-7.0.3-54395","cold_signing":available.load(Ordering::SeqCst),"full_lifecycle":available.load(Ordering::SeqCst),"transport":"/api/tong/macos/v1/contexts","policy":"macos-fixed-no-hit-v1"}]}}))}})).fallback(move ||{let writes=unexpected.clone();async move {writes.fetch_add(1,Ordering::SeqCst);StatusCode::NOT_FOUND}})).await.unwrap();
+        let routes = Router::new()
+            .route("/api/tong/v1/capabilities", get(move |headers: axum::http::HeaderMap| {
+                let available = available.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture");
+                    Json(json!({"code":0,"value":{"host_os":"linux","host_arch":"x86_64","profiles":[
+                        {"profile":tong_runtime::core::PROFILE,"cold_signing":true,"full_lifecycle":true,"transport":"/api/tong/v1/contexts"},
+                        {"profile":"macos-x64-7.0.3-54395","cold_signing":available.load(Ordering::SeqCst),"full_lifecycle":available.load(Ordering::SeqCst),"transport":"/api/tong/macos/v1/contexts","policy":"macos-fixed-no-hit-v1"}
+                    ]}}))
+                }
+            }))
+            .route("/api/tong/v1/account/quota", get(|| async { StatusCode::NOT_FOUND }))
+            .fallback(move || {
+                let writes = unexpected.clone();
+                async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NOT_FOUND
+                }
+            });
+        axum::serve(listener, routes).await.unwrap();
     });
     let (app, base, task) = launch(root.path()).await;
     let response = write(
@@ -267,6 +289,9 @@ async fn linux_mac_admin_profiles_capability_gates_and_restart_do_not_create_sig
     assert_eq!(test.status(), 200);
     let value: Value = test.json().await.unwrap();
     assert_eq!(value["profiles"][1]["available"], true);
+    assert_eq!(value["healthy"], true);
+    assert_eq!(value["quota"], Value::Null);
+    assert_eq!(value["quotaError"], "QUOTA_ENDPOINT_UNAVAILABLE");
     assert_eq!(app.manager.as_ref().unwrap().records().await.len(), 0);
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert_eq!(

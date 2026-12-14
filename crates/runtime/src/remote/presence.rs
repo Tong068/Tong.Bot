@@ -7,6 +7,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
@@ -21,6 +22,12 @@ pub(super) struct Client {
     id: OnceLock<Uuid>,
     path: Mutex<Option<String>>,
     sender: OnceLock<mpsc::Sender<Report>>,
+    targets: Mutex<BTreeMap<Uuid, RevokeTarget>>,
+}
+
+struct RevokeTarget {
+    uin: u32,
+    revoked: CancellationToken,
 }
 
 impl Client {
@@ -75,6 +82,14 @@ impl Client {
             .try_send(report)
             .is_ok()
     }
+
+    fn revoke(&self, uin: Option<u32>) {
+        for target in self.targets.lock().unwrap().values() {
+            if uin.is_none_or(|uin| uin == target.uin) {
+                target.revoked.cancel();
+            }
+        }
+    }
 }
 
 struct Binding {
@@ -100,7 +115,12 @@ struct Report {
 pub(crate) struct Presence(Option<Binding>);
 
 impl Presence {
-    pub(crate) fn bind(owner: Option<&Context>, conn: &Connection, session: &Session) -> Self {
+    pub(crate) fn bind(
+        owner: Option<&Context>,
+        conn: &Connection,
+        session: &Session,
+        revoked: &CancellationToken,
+    ) -> Self {
         let Some(owner) = owner else {
             return Self::default();
         };
@@ -136,6 +156,13 @@ impl Presence {
             return Self::default();
         };
         let mut endpoint = owner.endpoint.clone();
+        endpoint.presence.targets.lock().unwrap().insert(
+            context_id,
+            RevokeTarget {
+                uin,
+                revoked: revoked.clone(),
+            },
+        );
         endpoint.events = None;
         Self(Some(Binding {
             endpoint: Arc::new(endpoint),
@@ -206,5 +233,16 @@ impl Binding {
         } else {
             tracing::warn!(operation = "presence", code = "PRESENCE_QUEUE_UNAVAILABLE");
         }
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.endpoint
+            .presence
+            .targets
+            .lock()
+            .unwrap()
+            .remove(&self.context_id);
     }
 }

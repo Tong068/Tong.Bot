@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use tong_runtime::remote::Endpoint;
 use zeroize::Zeroizing;
 pub(super) mod music;
+mod quota;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -125,6 +126,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .merge(music::routes())
         .route("/admin/api/settings/sign", get(read).put(save))
+        .route("/admin/api/settings/sign/quota", get(quota::read))
         .route("/admin/api/settings/sign/test", post(test))
 }
 async fn read(State(app): State<Arc<App>>) -> Json<Value> {
@@ -196,10 +198,17 @@ async fn save(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<Json<Value>
 }
 async fn test(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<Json<Value>> {
     let input = serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
-    let endpoint = {
+    let config = {
         let saved = app.settings.lock().await;
-        candidate(input, &saved)?.endpoint()?
+        candidate(input, &saved)?
     };
+    let endpoint = config.endpoint()?;
+    let (health, quota) = tokio::try_join!(test_capabilities(&endpoint), async {
+        Ok(quota::fetch(&config).await)
+    })?;
+    Ok(quota::response(health, quota))
+}
+async fn test_capabilities(endpoint: &Endpoint) -> ApiResult<Value> {
     let caps = tokio::time::timeout(
         Duration::from_secs(10),
         endpoint.capabilities(&Uuid::new_v4().to_string()),
@@ -210,9 +219,7 @@ async fn test(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<Json<Value>
         caps["role"] == "signing-service" && caps["profile"] == core::PROFILE,
         "SIGN_PROFILE_UNAVAILABLE",
     )?;
-    Ok(Json(
-        json!({"healthy":true,"profile":core::PROFILE,"profiles":caps["profiles"]}),
-    ))
+    Ok(json!({"healthy":true,"profile":core::PROFILE,"profiles":caps["profiles"]}))
 }
 
 #[cfg(test)]

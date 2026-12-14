@@ -10,7 +10,8 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/setup` | POST `{username,password}`，仅首次成功；返回 `{initialized:true,username,csrf}` 并签发管理会话 Cookie，无需再次登录；并发或重复初始化返回 409 |
 | `/auth/password` | POST `{currentPassword,newPassword}`，成功后撤销全部会话 |
 | `/settings/sign` | GET 返回 url/hasToken/configured/revision，仅适配 Tong.sign，不返回密钥；PUT `{url,token?,revision}` 保存并应用 |
-| `/settings/sign/test` | POST 同保存参数，仅测试不保存；密钥省略只允许保留同地址的已存密钥 |
+| `/settings/sign/quota` | GET 使用已保存的密钥读取额度，返回 `{configured,quota,quotaError?}`。未配置时 `configured=false`、`quota=null` |
+| `/settings/sign/test` | POST 同保存参数，仅测试不保存，密钥省略只允许保留同地址的已存密钥。返回 `{healthy,profile,profiles,quota,quotaError?}`，额度失败不改变能力检测结果 |
 | `/auth/login` | POST `{username,password}`，返回 csrf、username |
 | `/auth/logout` | POST 撤销当前会话与迁移预览 |
 | `/sign/status` | GET Tong.sign 配置、健康状态和固定协议路径；后台探测并共享 15 秒缓存，首次立即返回 `state:checking`；`state` 为 `unconfigured/checking/healthy/unhealthy`，`checkedAt` 为最近完成检测的 Unix 毫秒时间或 null；失败不回退本地 |
@@ -42,6 +43,8 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/instances/{id}/export` | POST `{password,stopSource:true}`，停止并挂起源账号，下载 Tong Envelope `.tongaccount` |
 | `/migration/preview` | POST multipart `file`、`password`，验证后返回 10 分钟会话绑定 previewId |
 | `/migration/import` | POST `{previewId}`；只创建新实例，QQ 或设备冲突会拒绝，不覆盖 |
+
+额度查询由后端携带 Bearer 密钥请求 Tong.sign 的 `GET /api/tong/v1/account/quota`，超时 8 秒。`quota` 保留上游的 `kind`、`quota`、`used`、`remaining`、`any_account`。个人 Key（`personal`）的已用数为固定绑定数，任意账号模式下为活跃账号数。共享令牌（`shared`）与任意账号模式均不限额，`remaining=null`。旧版服务返回 404 时，`quota=null` 且 `quotaError=QUOTA_ENDPOINT_UNAVAILABLE`。额度读取失败不会令管理会话失效。
 
 响应失败包含稳定错误码，不回显异常消息、请求正文或签名返回秘密。未知 JSON 顶层字段及重复字段被拒绝。迁移文件最大 2 MiB，账号数据、加密方式与错误码见[登录态迁移](migration.md)。上传不接收路径，不读取客户端指定主机文件。
 

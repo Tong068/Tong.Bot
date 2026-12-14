@@ -573,6 +573,14 @@ async fn quota_conflicts_and_context_expiry_are_stable_and_close_remains_availab
             "SIGNING_CONTEXT_EXPIRED",
         ),
         (429, "RESOURCE_LIMIT", "SIGNING_RESOURCE_EXHAUSTED"),
+        (403, "ACCOUNT_QUOTA_REQUIRED", "SIGNING_QUOTA_REQUIRED"),
+        (403, "ACCOUNT_QUOTA_EXCEEDED", "SIGNING_QUOTA_EXCEEDED"),
+        (403, "ACCOUNT_REVOKED", "SIGNING_ACCOUNT_REVOKED"),
+        (
+            403,
+            "ACCOUNT_IDENTITY_REQUIRED",
+            "SIGNING_IDENTITY_REQUIRED",
+        ),
     ] {
         let f = fixture().await;
         let mut c = open(&f, false).await;
