@@ -306,7 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_device_can_use_the_authenticated_header_only_if_the_result_omits_its_number() {
+    fn login_can_use_the_authenticated_header_only_if_the_result_omits_its_number() {
         use crate::login::password::{Login, NEW_DEVICE, PASSWORD, Reply};
 
         let uin = 3_200_000_001u32;
@@ -335,12 +335,19 @@ mod tests {
                 security::encrypt(&session.key, &[1; 12], &plain).unwrap(),
             )
         };
-        for number in [&[][..], account.as_slice()] {
-            let wire = reply(&user, number, "u_synthetic", 3);
-            assert!(matches!(
-                login.response(&session, NEW_DEVICE, &wire),
-                Ok(Reply::Accepted(auth)) if auth.uid == "u_synthetic"
-            ));
+        for (command, tag) in [(PASSWORD, 4), (NEW_DEVICE, 3)] {
+            for number in [&[][..], account.as_slice()] {
+                let wire = reply(&user, number, "u_synthetic", tag);
+                assert!(matches!(
+                    login.response(&session, command, &wire),
+                    Ok(Reply::Accepted(auth)) if auth.uid == "u_synthetic"
+                ));
+            }
+            let wire = reply(&user, &[], "", tag);
+            assert_eq!(
+                login.response(&session, command, &wire).err().unwrap().code,
+                "SESSION_UID_INVALID"
+            );
         }
         for (header, number, expected) in [
             (vec![], vec![], "LOGIN_RESULT_ACCOUNT_MISSING"),
@@ -377,22 +384,11 @@ mod tests {
                 "PROTO_DUPLICATE",
             ),
         ] {
-            let wire = reply(&header, &number, "u_synthetic", 3);
-            let result = login.response(&session, NEW_DEVICE, &wire);
-            assert_eq!(result.err().unwrap().code, expected);
-        }
-        for (command, wire, expected) in [
-            (NEW_DEVICE, reply(&user, &[], "", 3), "SESSION_UID_INVALID"),
-            (
-                PASSWORD,
-                reply(&user, &[], "u_synthetic", 4),
-                "LOGIN_RESULT_ACCOUNT_MISSING",
-            ),
-        ] {
-            assert_eq!(
-                login.response(&session, command, &wire).err().unwrap().code,
-                expected
-            );
+            for (command, tag) in [(PASSWORD, 4), (NEW_DEVICE, 3)] {
+                let wire = reply(&header, &number, "u_synthetic", tag);
+                let result = login.response(&session, command, &wire);
+                assert_eq!(result.err().unwrap().code, expected);
+            }
         }
     }
 

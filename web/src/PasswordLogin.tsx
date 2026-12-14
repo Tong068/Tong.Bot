@@ -38,7 +38,8 @@ function VerificationQr({ challenge }: {
   challenge: Extract<LoginChallenge, { kind: 'device' }>;
 }) {
   const url = trustedUrl(challenge.url);
-  if (!url || url.hostname !== 'accounts.qq.com' || url.pathname !== '/verify'
+  if (!url || url.hostname !== 'accounts.qq.com' || url.href.includes('#')
+    || !['/verify', '/safe/scanresult'].includes(url.pathname)
     || url.href.length > 2953 || url.searchParams.getAll('str_url').length !== 1
     || !url.searchParams.get('str_url')) {
     return <Notice kind="error">QQ 返回的新设备二维码无效，请取消本次登录后重试。</Notice>;
