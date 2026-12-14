@@ -156,7 +156,7 @@ fn device_qr(link: &str, uin: u32) -> Result<(String, String)> {
     let url = qq_url(link)?;
     check(
         url.host_str() == Some("accounts.qq.com")
-            && url.path() == "/verify"
+            && matches!(url.path(), "/verify" | "/safe/scanresult")
             && url.fragment().is_none()
             && url.as_str().len() <= QR_URL_LIMIT,
         error.code,
@@ -173,6 +173,14 @@ fn device_qr(link: &str, uin: u32) -> Result<(String, String)> {
     let value = parameter(&url, "str_url")?;
     let token = STANDARD.encode(value.replace('*', "+").replace('-', "/").replace("==", ""));
     Ok((url.to_string(), token))
+}
+
+fn device_success_token(reply: &Value) -> Option<Zeroizing<Vec<u8>>> {
+    let value = reply.get("str_nt_succ_token")?.as_str()?;
+    if value.is_empty() || value.len() > 32768 {
+        return None;
+    }
+    Some(Zeroizing::new(value.as_bytes().to_vec()))
 }
 
 impl Attempt<'_> {
@@ -312,11 +320,7 @@ impl Attempt<'_> {
             )
             .await?;
             check(Instant::now() < deadline, "LOGIN_CHALLENGE_EXPIRED")?;
-            if let Some(signature) = reply["str_nt_succ_token"].as_str().filter(|value| {
-                !value.is_empty()
-                    && value.len() <= 32768
-                    && value.bytes().all(|byte| byte.is_ascii_graphic())
-            }) {
+            if let Some(signature) = device_success_token(&reply) {
                 login_state(
                     &self.ui.status,
                     &self.ui.events,
@@ -324,9 +328,7 @@ impl Attempt<'_> {
                     "LOGIN_VERIFICATION_SUBMITTED",
                 )
                 .await;
-                return Ok(DeviceProof::Desktop(Zeroizing::new(
-                    signature.as_bytes().to_vec(),
-                )));
+                return Ok(DeviceProof::Desktop(signature));
             }
         }
     }
@@ -415,14 +417,47 @@ mod tests {
     }
 
     #[test]
+    fn device_success_token_preserves_non_ascii_and_control_bytes() {
+        let reply: Value =
+            serde_json::from_str(r#"{"str_nt_succ_token":"\u0001签名\u0000"}"#).unwrap();
+        let expected = "\u{0001}签名\0";
+        let token = device_success_token(&reply).unwrap();
+        assert_eq!(token.as_slice(), expected.as_bytes());
+    }
+
+    #[test]
+    fn device_success_token_rejects_missing_empty_wrong_type_and_oversized_values() {
+        for reply in [
+            json!({}),
+            json!({"str_nt_succ_token":""}),
+            json!({"str_nt_succ_token":false}),
+            json!({"str_nt_succ_token":[1,2,3]}),
+            json!({"str_nt_succ_token":"x".repeat(32769)}),
+        ] {
+            assert!(device_success_token(&reply).is_none());
+        }
+
+        let maximum = json!({"str_nt_succ_token":"x".repeat(32768)});
+        assert_eq!(device_success_token(&maximum).unwrap().len(), 32768);
+    }
+
+    #[test]
     fn qr_url_requires_qq_confirmation_endpoint_and_single_parameter() {
-        let valid = "https://accounts.qq.com/verify?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq";
-        let (url, token) = device_qr(valid, ACCOUNT).unwrap();
-        assert_eq!(url, valid);
-        assert!(!token.is_empty());
+        for path in ["/verify", "/safe/scanresult"] {
+            let valid =
+                format!("https://accounts.qq.com{path}?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq");
+            let (url, token) = device_qr(&valid, ACCOUNT).unwrap();
+            assert_eq!(url, valid);
+            assert!(!token.is_empty());
+        }
         for link in [
             "https://evil.qq.com/verify?str_url=test",
             "https://accounts.qq.com/safe/verify?str_url=test",
+            "https://accounts.qq.com/safe/scanresult/other?str_url=test",
+            "https://accounts.qq.com/safe/scanresult?str_url=one&str_url=two",
+            "https://accounts.qq.com/safe/scanresult?str_url=test&uin=87654321",
+            "https://accounts.qq.com/safe/scanresult?str_url=test#fragment",
+            "https://evil.qq.com/safe/scanresult?str_url=test",
             "https://accounts.qq.com/verify?str_url=one&str_url=two",
             "https://accounts.qq.com/verify?str_url=test&uin=87654321",
             "https://accounts.qq.com/verify?str_url=test#fragment",

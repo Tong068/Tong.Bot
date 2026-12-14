@@ -444,13 +444,9 @@ impl Login {
                     }
                 };
                 let account = optional(&body, account_tag)?;
-                // New-device success can carry only UID and profile in body.3.
-                // Only a matching account in this authenticated reply can supply
-                // an omitted number. An explicit value always takes precedence.
-                let mut number = codec::scalar(&account, 1)?;
-                if command == NEW_DEVICE && number.is_none() {
-                    number = verified_header_uin.map(u64::from);
-                }
+                // 密码登录和新设备续登都可能只在已认证的响应头中返回数字账号。
+                // 仅在正文省略该字段时使用已核对的响应头，显式零值仍须拒绝。
+                let number = codec::scalar(&account, 1)?.or(verified_header_uin.map(u64::from));
                 let uin = number.filter(|number| *number != 0).ok_or(Error {
                     code: "LOGIN_RESULT_ACCOUNT_MISSING",
                 })?;

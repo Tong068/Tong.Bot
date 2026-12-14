@@ -65,9 +65,9 @@ describe('account login and deletion', () => {
     expect(screen.queryByTitle('腾讯人机验证码')).not.toBeInTheDocument();
   });
 
-  it('restores the QQ new-device QR and waits for the server result', async () => {
+  it.each(['/verify', '/safe/scanresult'])('restores the QQ new-device QR for %s and waits for the server result', async path => {
     const user = userEvent.setup();
-    const url = 'https://accounts.qq.com/verify?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq';
+    const url = `https://accounts.qq.com${path}?str_url=one%2Ftwo%2Bthree%3D%3D&from=qq`;
     vi.spyOn(api, 'verification')
       .mockResolvedValueOnce({ challenge: { id: 'choice', kind: 'device_choice', sms: true, expiresAt: Date.now() + 60000 } })
       .mockResolvedValue({ challenge: { id: 'device-qr', kind: 'device', url, expiresAt: Date.now() + 60000 } });
@@ -88,6 +88,10 @@ describe('account login and deletion', () => {
   it.each([
     'https://evil.qq.com/verify?str_url=test',
     'https://accounts.qq.com/safe/verify?str_url=test',
+    'https://accounts.qq.com/safe/scanresult/other?str_url=test',
+    'https://accounts.qq.com/safe/scanresult?str_url=one&str_url=two',
+    'https://accounts.qq.com/safe/scanresult?str_url=test#fragment',
+    'https://evil.qq.com/safe/scanresult?str_url=test',
     'https://accounts.qq.com/verify?str_url=one&str_url=two',
     'https://accounts.qq.com/verify?str_url=',
   ])('rejects unsafe new-device QR input %s', async url => {
