@@ -54,6 +54,13 @@ struct Registry {
     selected: Option<uuid::Uuid>,
     accounts: Vec<Record>,
 }
+#[derive(Default, Serialize)]
+pub struct OneBotStatus {
+    pub online: bool,
+    pub good: bool,
+    pub time: u64,
+}
+
 pub struct Manager {
     startup: startup::Startup,
     self_ref: std::sync::Weak<Self>,
@@ -158,15 +165,30 @@ impl Manager {
             .or_insert_with(|| crate::messages::Database::new(&root));
         root
     }
+    /// Schedule a competing lookup in transport tests without exposing the map.
+    #[cfg(feature = "test-util")]
+    pub async fn hold_accounts_for_test(&self) -> impl Drop + '_ {
+        self.accounts.lock().await
+    }
     pub async fn onebot_status(&self, record: &Record) -> Value {
+        json!(self.onebot_health(record).await)
+    }
+    /// Poll without cloning the device list, login profile or building JSON.
+    pub async fn onebot_health(&self, record: &Record) -> OneBotStatus {
         let account = self.accounts.lock().await.get(&record.id).cloned();
-        match account {
-            Some(account) => {
-                let status = account.status().await;
-                json!({"online":status.online,"good":account.receive_healthy(&status),"time":account.uptime()})
-            }
-            None => json!({"online":false,"good":false,"time":0}),
+        let Some(account) = account else {
+            return OneBotStatus::default();
+        };
+        let generation = account.online_generation();
+        OneBotStatus {
+            online: generation.is_some(),
+            good: generation.is_some_and(|g| account.generation_healthy(g)),
+            time: account.uptime(),
         }
+    }
+    pub async fn online_generation(&self, record: &Record) -> Option<u64> {
+        let account = self.accounts.lock().await.get(&record.id).cloned()?;
+        account.online_generation()
     }
     pub async fn active_status(&self, record: &Record) -> Option<crate::account::Status> {
         let account = self.accounts.lock().await.get(&record.id).cloned();

@@ -148,7 +148,7 @@ export function ConnectionEditor({ kind: initialKind, original, instances, initi
       <details className="advanced-settings"><summary>高级设置</summary><fieldset disabled={op.busy}><legend className="sr-only">连接行为</legend>
         <Field label="心跳间隔（秒）"><input name="heartbeatSeconds" type="number" min={5} max={3600} step={1} required value={fields.heartbeatSeconds || ''} onChange={e => set('heartbeatSeconds', Number(e.target.value))} /></Field>
         <Field label="重连间隔（秒）" hint="用于反向 WebSocket 断线后的重连。"><input name="reconnectSeconds" type="number" min={1} max={300} step={1} required value={fields.reconnectSeconds || ''} onChange={e => set('reconnectSeconds', Number(e.target.value))} /></Field>
-        <Field label="请求超时（秒）" hint="用于反向 WebSocket 握手与 HTTP 事件上报。"><input name="requestTimeoutSeconds" type="number" min={1} max={120} step={1} required value={fields.requestTimeoutSeconds || ''} onChange={e => set('requestTimeoutSeconds', Number(e.target.value))} /></Field>
+        <Field label="请求超时（秒）" hint="用于正反向 WebSocket 单帧写入、反向握手和 HTTP 事件上报，不改变动作执行时限。"><input name="requestTimeoutSeconds" type="number" min={1} max={120} step={1} required value={fields.requestTimeoutSeconds || ''} onChange={e => set('requestTimeoutSeconds', Number(e.target.value))} /></Field>
         <div className="connection-check"><input id={selfId} name="reportSelfMessage" type="checkbox" checked={fields.reportSelfMessage} onChange={e => set('reportSelfMessage', e.target.checked)} /><label htmlFor={selfId}>上报自身消息</label></div><p className="footnote">消息格式：OneBot 消息段数组。</p>
       </fieldset></details>
       <Notice>{message}</Notice><div ref={errorSummary} tabIndex={-1}><Notice kind="error">{op.error}</Notice></div>
