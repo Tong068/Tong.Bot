@@ -230,6 +230,15 @@ impl Default for Status {
     }
 }
 impl Status {
+    fn online_now(&self) -> bool {
+        self.running
+            && self.state == "online-verified"
+            && self.registered
+            && self.verified_at.is_some_and(|t| {
+                let now = core::clock_micros().unwrap_or(0) / 1000;
+                now.saturating_sub(t) <= (self.heartbeat_interval_seconds + 15) * 1000
+            })
+    }
     pub fn failure_code(&self) -> Option<&str> {
         (!self.running && !matches!(self.code.as_str(), "ACCOUNT_STOPPED" | "ABORTED"))
             .then_some(self.code.as_str())
@@ -286,13 +295,18 @@ impl Account {
         self.events.set_log_identity(uin, name);
     }
     pub fn receive_healthy(&self, status: &Status) -> bool {
-        status.online
-            && self
-                .traffic
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|traffic| traffic.receive_healthy(status.generation))
+        status.online && self.generation_healthy(status.generation)
+    }
+    pub(crate) fn online_generation(&self) -> Option<u64> {
+        let status = self.status.lock().unwrap();
+        status.online_now().then_some(status.generation)
+    }
+    pub(crate) fn generation_healthy(&self, generation: u64) -> bool {
+        self.traffic
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|traffic| traffic.receive_healthy(generation))
     }
     pub fn owner_pushes(&self) -> tokio::sync::broadcast::Receiver<(u64, OwnerPush)> {
         self.owner_pushes.subscribe()
@@ -431,13 +445,7 @@ impl Account {
     pub async fn status(&self) -> Status {
         let mut s = self.status.lock().unwrap().clone();
         s.token_ready &= s.running && s.registered;
-        let now = core::clock_micros().unwrap_or(0) / 1000;
-        s.online = s.running
-            && s.state == "online-verified"
-            && s.registered
-            && s.verified_at.is_some_and(|t| {
-                now.saturating_sub(t) <= (s.heartbeat_interval_seconds + 15) * 1000
-            });
+        s.online = s.online_now();
         s
     }
     async fn state(&self, state: &str, code: &str) {

@@ -17,43 +17,54 @@ pub(super) fn heartbeat(ep: &Endpoint, status: Value) -> Value {
 /// Polling also detects missed notifications and receive-health changes. Ignore
 /// uptime when comparing states, or a healthy account would emit every second.
 pub(super) struct StatusFeed {
-    events: tokio::sync::broadcast::Receiver<Arc<tong_runtime::Event>>,
+    changes: tokio::sync::watch::Receiver<()>,
     poll: tokio::time::Interval,
-    last: Value,
+    next_due: tokio::time::Instant,
+    last: Option<(bool, bool)>,
+    dirty: bool,
 }
 impl StatusFeed {
     pub(super) fn new(ep: &Endpoint) -> Self {
-        let events = ep.app.events.subscribe();
-        let mut poll = tokio::time::interval(Duration::from_secs(1));
+        let now = tokio::time::Instant::now();
+        let mut poll = tokio::time::interval_at(now, Duration::from_secs(1));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
-            events,
+            changes: ep
+                .app
+                .events
+                .subscribe_account_changes(Some(&ep.record.id.to_string())),
             poll,
-            last: Value::Null,
+            next_due: now + Duration::from_secs(ep.settings.heartbeat_seconds),
+            last: None,
+            dirty: false,
         }
-    }
-    fn state(status: &Value) -> Value {
-        json!({"online":status["online"],"good":status["good"]})
-    }
-    pub(super) fn observe(&mut self, status: &Value) {
-        self.last = Self::state(status);
     }
     pub(super) async fn next(&mut self, ep: &Endpoint) -> Option<Value> {
         loop {
-            tokio::select! {
-                _ = self.poll.tick() => {},
-                event = self.events.recv() => match event {
-                    Ok(event) if matches!(event.kind.as_str(), "account" | "accounts-changed") => {},
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                    _ => continue,
-                },
+            if !self.dirty {
+                tokio::select! {
+                    _ = self.poll.tick() => {},
+                    change = self.changes.changed() => change.ok()?,
+                }
+                // A competing reply may cancel next() during the lookup. Keep
+                // the wakeup, but never hold a lock reservation across a write.
+                self.dirty = true;
             }
-            let status = ep.app.manager.as_ref()?.onebot_status(&ep.record).await;
-            if self.last != Self::state(&status) {
-                self.observe(&status);
-                return Some(status);
+            let status = ep.app.manager.as_ref()?.onebot_health(&ep.record).await;
+            self.dirty = false;
+            let state = (status.online, status.good);
+            let now = tokio::time::Instant::now();
+            if now >= self.next_due {
+                let period = Duration::from_secs(ep.settings.heartbeat_seconds);
+                self.next_due += period;
+                if self.next_due <= now {
+                    self.next_due = now + period;
+                }
+            } else if self.last == Some(state) {
+                continue;
             }
+            self.last = Some(state);
+            return Some(json!(status));
         }
     }
 }

@@ -46,5 +46,7 @@ tempfile = "3"
 scraper = { version = "0.24", default-features = false }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tong-runtime = { path = "../runtime", features = ["test-util"] }
 tracing-subscriber.workspace = true
 tower = { version = "0.5", features = ["util"] }
