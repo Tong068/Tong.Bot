@@ -111,12 +111,20 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             "MESSAGE_IDENTITY_CONFLICT",
         )?;
         same_temporary_route(&old, &event)?;
-        // A later decoder may understand an element previously recorded as
-        // unsupported. Refresh that body without publishing a duplicate event.
-        if event["message"]
+        // A history fetch can arrive before the live push, or replace its
+        // body with more segments. Keep the richer body and the known ID.
+        let richer_body = event["message"]
             .as_array()
-            .is_some_and(|p| p.len() > old["message"].as_array().map_or(0, Vec::len))
-        {
+            .is_some_and(|p| p.len() > old["message"].as_array().map_or(0, Vec::len));
+        let prior_app = old["sub_appid"].as_u64();
+        let app = prior_app.or_else(|| event["sub_appid"].as_u64());
+        if richer_body || app != prior_app {
+            if !richer_body {
+                event = old;
+            }
+            if let Some(app) = app {
+                event["sub_appid"] = app.into();
+            }
             tx.execute(
                 "UPDATE messages SET event=?1 WHERE id=?2",
                 params![event.to_string(), id],
@@ -136,6 +144,9 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
                 code: "MESSAGE_INDEX_INVALID",
             })?;
             same_temporary_route(&old, &event)?;
+            if let Some(id) = old.get("sub_appid") {
+                event["sub_appid"] = id.clone();
+            }
             if old["post_type"] == "message_sent" && event["post_type"] == "message" {
                 event["client_sequence"] = old["client_sequence"].clone();
                 if old["message"].as_array().map_or(0, Vec::len)
@@ -235,6 +246,9 @@ fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Valu
     event["unsupportedDetails"] = json!(m.unsupported_details);
     event["nt_sequence"] = json!(m.nt_sequence);
     event["message_random"] = m.random.into();
+    if let Some(id) = m.sub_app_id {
+        event["sub_appid"] = id.into();
+    }
     event["qq_message_id"] = m.message_id.clone().into();
     if let Some(uid) = &m.message_uid {
         event["qq_message_uid"] = uid.clone().into();

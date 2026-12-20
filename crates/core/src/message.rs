@@ -54,6 +54,9 @@ pub struct Message {
     pub kind: &'static str,
     pub sender_uin: Option<String>,
     pub sender_uid: Option<String>,
+    /// Sender's client ID on this message. Some history responses omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_app_id: Option<u32>,
     pub recipient_uin: Option<String>,
     pub recipient_uid: Option<String>,
     pub group_uin: Option<String>,
@@ -788,6 +791,14 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
     let routing = fields(required(&msg, 1)?)?;
     let sender_uin = uin(&routing, 1)?;
     let sender_uid = uid(&routing, 2)?;
+    // MsgPush 1.1.4 is optional. An unrecognised representation must not
+    // drop a valid message or be confused with content head 4 (random).
+    let sub_app_id = match codec::unique(&routing, 4) {
+        Ok(Some(Value::UInt(n))) => u32::try_from(*n).ok(),
+        Ok(Some(Value::Fixed32(bytes))) => Some(u32::from_le_bytes(*bytes)),
+        _ => None,
+    }
+    .filter(|&n| n != 0);
     let recipient_uin = uin(&routing, 5)?;
     let recipient_uid = uid(&routing, 6)?;
     let group = codec::blob(&routing, 8)?.map(fields).transpose()?;
@@ -1199,6 +1210,7 @@ fn decode_kind_depth(raw: &[u8], forward: bool, depth: usize) -> Result<Message>
         },
         sender_uin,
         sender_uid,
+        sub_app_id,
         recipient_uin,
         recipient_uid,
         group_uin,

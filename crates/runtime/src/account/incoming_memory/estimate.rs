@@ -52,6 +52,7 @@ fn message_heap(message: &Message) -> usize {
         kind: _,
         sender_uin,
         sender_uid,
+        sub_app_id: _,
         recipient_uin,
         recipient_uid,
         group_uin,

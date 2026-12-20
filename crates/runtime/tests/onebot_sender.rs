@@ -15,10 +15,14 @@ const OWNER: &str = "999";
 const SENDER: u64 = 3457153885;
 
 fn group_message(sequence: u64, card: &str) -> Message {
+    group_with_app(sequence, card, vec![])
+}
+
+fn group_with_app(sequence: u64, card: &str, app: Vec<u8>) -> Message {
     let group = [u(1, 123456), b(4, card)].concat();
     message::decode(
         &[
-            b(1, [u(1, SENDER), b(8, group)].concat()),
+            b(1, [u(1, SENDER), app, b(8, group)].concat()),
             b(
                 2,
                 [u(1, 82), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
@@ -33,7 +37,10 @@ fn group_message(sequence: u64, card: &str) -> Message {
 fn private_message(sequence: u64) -> Message {
     message::decode(
         &[
-            b(1, [u(1, SENDER), u(5, OWNER.parse().unwrap())].concat()),
+            b(
+                1,
+                [u(1, SENDER), u(4, 537403723), u(5, OWNER.parse().unwrap())].concat(),
+            ),
             b(
                 2,
                 [u(1, 166), u(4, sequence), u(5, sequence), u(6, 100)].concat(),
@@ -94,8 +101,68 @@ fn private_message_senders_keep_only_their_nickname() {
         event["sender"],
         json!({"user_id": SENDER, "nickname": "好友昵称"})
     );
+    assert_eq!(event["sub_appid"], 537403723);
     assert!(event.get("anonymous").is_none());
     assert!(event.get("group_id").is_none());
+}
+
+#[test]
+fn private_sub_app_id_survives_history_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let event = messages::receive(&root, OWNER, &private_message(6))
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["sub_appid"], 537403723);
+    let replay = messages::history_message(&root, OWNER, &private_message(6)).unwrap();
+    assert_eq!(replay["sub_appid"], 537403723);
+    assert_eq!(
+        messages::get(&root, event["message_id"].as_i64().unwrap()).unwrap()["sub_appid"],
+        537403723
+    );
+}
+
+#[test]
+fn group_sub_app_id_survives_get_msg_and_history_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let msg = group_with_app(4, "card", u(4, 537395438));
+    let event = messages::receive(&root, OWNER, &msg).unwrap().unwrap();
+    assert_eq!(event["sub_appid"], 537395438);
+    assert_eq!(event["message_random"], 4);
+    let id = event["message_id"].as_i64().unwrap();
+    let history = group_message(4, "card");
+    let replay = messages::history_message(&root, OWNER, &history).unwrap();
+    assert_eq!(replay["sub_appid"], 537395438);
+    assert_eq!(messages::get(&root, id).unwrap()["sub_appid"], 537395438);
+}
+
+#[test]
+fn late_push_enriches_history_without_a_second_event() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private");
+    let event = messages::history_message(&root, OWNER, &group_message(5, "card")).unwrap();
+    assert!(event.get("sub_appid").is_none());
+    let id = event["message_id"].as_i64().unwrap();
+    let fixed = [vec![0x25], 537403723u32.to_le_bytes().to_vec()].concat();
+    let msg = group_with_app(5, "card", fixed);
+    assert!(messages::receive(&root, OWNER, &msg).unwrap().is_none());
+    assert_eq!(messages::get(&root, id).unwrap()["sub_appid"], 537403723);
+}
+
+#[test]
+fn absent_or_invalid_sub_app_ids_do_not_drop_or_mislabel_messages() {
+    for field in [
+        vec![],
+        u(4, 0),
+        u(4, 1 << 32),
+        b(4, "unknown"),
+        [u(4, 1), u(4, 2)].concat(),
+    ] {
+        let msg = group_with_app(537403723, "card", field);
+        assert_eq!(msg.sub_app_id, None);
+        assert_eq!(msg.random, 537403723);
+    }
 }
 
 #[test]
