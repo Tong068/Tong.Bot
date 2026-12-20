@@ -35,7 +35,7 @@ async fn status_change_reports_authoritative_offline_state_not_management_payloa
     let (_temp, ep) = fixture().await;
     let mut feed = StatusFeed::new(&ep);
     // Synthetic preceding state; the next read must use the real offline manager.
-    feed.observe(&json!({"online":true,"good":true,"time":1}));
+    feed.last = Some((true, true));
     ep.app
         .events
         .scoped(&ep.record.id.to_string())
@@ -50,7 +50,6 @@ async fn status_change_reports_authoritative_offline_state_not_management_payloa
     );
     assert_eq!(heartbeat(&ep, status)["status"]["online"], false);
     // Changing uptime is not a status transition.
-    feed.observe(&json!({"online":false,"good":false,"time":999}));
     assert!(
         tokio::time::timeout(Duration::from_millis(80), feed.next(&ep))
             .await
@@ -119,3 +118,5 @@ async fn forward_ws_reports_connect_and_repeated_offline_heartbeats_without_qq_l
     adapter.stop().await;
     ep.app.close().await.unwrap();
 }
+
+mod liveness;

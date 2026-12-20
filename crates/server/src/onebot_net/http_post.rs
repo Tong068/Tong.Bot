@@ -115,14 +115,11 @@ pub(super) async fn report(ep: Endpoint) {
         .scoped(&ep.record.id.to_string())
         .onebot_events(&ep.record.uin);
     let meta = ep.settings.event_types.contains("meta_event");
-    let mut status_feed = StatusFeed::new(&ep);
     let drive = async {
         if meta {
             post_event(&ep, &client, &lifecycle(&ep, "enable")).await;
         }
-        let mut tick = tokio::time::interval(Duration::from_secs(ep.settings.heartbeat_seconds));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await;
+        let mut status_feed = meta.then(|| StatusFeed::new(&ep));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -134,13 +131,8 @@ pub(super) async fn report(ep: Endpoint) {
                     },
                     Err(_) => break,
                 },
-                status = status_feed.next(&ep), if meta => {
+                status = async { status_feed.as_mut().unwrap().next(&ep).await }, if meta => {
                     let Some(status) = status else { break };
-                    post_event(&ep, &client, &heartbeat(&ep, status)).await;
-                },
-                _ = tick.tick(), if meta => {
-                    let status = ep.app.manager.as_ref().unwrap().onebot_status(&ep.record).await;
-                    status_feed.observe(&status);
                     post_event(&ep, &client, &heartbeat(&ep, status)).await;
                 },
             }

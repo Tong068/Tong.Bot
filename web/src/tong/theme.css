@@ -3,128 +3,181 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* ──────────────────────────────────────────────
-   Theme tokens (mascot lavender accent)
-   ────────────────────────────────────────────── */
+/* ──────────────────────────────────────────────────────────────
+   Tong.Bot Aurora Precision 设计令牌（OKLCH 浅色 / 深色统一系统）
+   ────────────────────────────────────────────────────────────── */
 :root {
-  --radius: 0.75rem;
+  --radius: 0.875rem;
 
-  /* Neutral surfaces carry a small amount of the active accent. Keep text
-     neutral and use sidebar-primary separately to respect sidebar-only scope.
-     Named palettes and host overlays still replace these semantic tokens. */
-  --background: color-mix(in oklab, var(--primary) 3%, oklch(100% 0 0));
-  --foreground: oklch(20% 0 0);
+  /* 动效缓动曲线 */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  --card: color-mix(in oklab, var(--primary) 1%, oklch(100% 0 0));
-  --card-foreground: oklch(20% 0 0);
+  /* 品牌主色：清透靛紫 */
+  --primary: oklch(54% 0.185 276);
+  --primary-foreground: oklch(99% 0.005 276);
+  --brand-grad-start: oklch(58% 0.19 266);
+  --brand-grad-end: oklch(53% 0.21 294);
 
-  --popover: color-mix(in oklab, var(--primary) 1%, oklch(100% 0 0));
-  --popover-foreground: oklch(20% 0 0);
+  /* 浅色表面层级：微雾画布 + 洁白浮层卡片 */
+  --background: oklch(97.6% 0.007 276);
+  --foreground: oklch(18.5% 0.015 276);
 
-  /* A deeper lavender keeps light-mode button labels readable. */
-  --primary: oklch(57% 0.14 300);
-  --primary-foreground: oklch(99% 0 0);
+  --card: oklch(100% 0 0);
+  --card-foreground: oklch(18.5% 0.015 276);
 
-  --secondary: color-mix(in oklab, var(--primary) 4%, oklch(97% 0 0));
-  --secondary-foreground: oklch(25% 0 0);
+  --popover: oklch(100% 0 0);
+  --popover-foreground: oklch(18.5% 0.015 276);
 
-  --muted: color-mix(in oklab, var(--primary) 4%, oklch(97% 0 0));
-  --muted-foreground: oklch(50% 0 0);
+  --secondary: oklch(95.2% 0.012 276);
+  --secondary-foreground: oklch(26% 0.02 276);
 
-  --accent: oklch(94% 0.03 300);
-  --accent-foreground: oklch(35% 0.07 300);
+  --muted: oklch(94.8% 0.011 276);
+  --muted-foreground: oklch(47% 0.018 276);
 
-  --destructive: oklch(60% 0.22 27);
-  --destructive-foreground: oklch(99% 0.005 240);
+  --accent: oklch(93.8% 0.032 276);
+  --accent-foreground: oklch(39% 0.12 276);
 
-  --success: oklch(70% 0.15 160);
-  --warning: oklch(78% 0.16 80);
+  --destructive: oklch(57% 0.21 22);
+  --destructive-foreground: oklch(99% 0.005 22);
 
-  /* Log-level TEXT colors. The accent tokens above are tuned as fills (white
-     text on them passes AA); as small text on the light canvas they fail WCAG
-     AA (info 2.6:1, success 2.4:1, warn 2.0:1, error 4.3:1). These darker
-     variants restore >=4.5:1 for the log viewer without darkening the app-wide
-     accent. Dark theme keeps the bright values (they already pass on dark). */
-  --log-info: oklch(50% 0.155 230);
-  --log-success: oklch(50% 0.15 160);
-  --log-warn: oklch(52% 0.16 80);
-  --log-error: oklch(55% 0.22 27);
+  --success: oklch(62% 0.16 158);
+  --warning: oklch(72% 0.16 74);
 
-  --border: color-mix(in oklab, var(--primary) 5%, oklch(94% 0 0));
-  --input: color-mix(in oklab, var(--primary) 4%, oklch(96% 0 0));
-  --ring: oklch(57% 0.14 300);
+  /* 日志与语义高对比文本色（浅色背景通过 WCAG AA） */
+  --log-info: oklch(48% 0.16 244);
+  --log-success: oklch(45% 0.145 158);
+  --log-warn: oklch(50% 0.155 72);
+  --log-error: oklch(52% 0.21 22);
 
-  --sidebar: color-mix(in oklab, var(--sidebar-primary) 5%, oklch(96% 0 0));
-  --sidebar-foreground: oklch(25% 0 0);
-  --sidebar-primary: oklch(57% 0.14 300);
-  --sidebar-primary-foreground: oklch(99% 0 0);
-  --sidebar-accent: oklch(90% 0.025 300);
-  --sidebar-accent-foreground: oklch(35% 0.08 300);
-  --sidebar-border: color-mix(in oklab, var(--sidebar-primary) 5%, oklch(94% 0 0));
-  --sidebar-ring: oklch(57% 0.14 300);
+  /* 语义状态胶囊色彩 */
+  --good: oklch(44% 0.145 158);
+  --good-bg: oklch(94.5% 0.04 158);
+  --good-ring: oklch(62% 0.15 158 / 0.26);
+  --bad: oklch(50% 0.19 20);
+  --bad-bg: oklch(95.2% 0.035 20);
+  --bad-ring: oklch(57% 0.2 20 / 0.26);
+  --warn: oklch(50% 0.14 70);
+  --warn-bg: oklch(95.8% 0.045 78);
+  --warn-ring: oklch(72% 0.16 74 / 0.3);
+  --info: oklch(48% 0.15 245);
+  --info-bg: oklch(94.8% 0.035 245);
+
+  /* 边框、输入与焦点光环 */
+  --border: oklch(90.5% 0.014 276);
+  --border-strong: oklch(84% 0.022 276);
+  --input: oklch(93% 0.013 276);
+  --ring: oklch(56% 0.18 276);
+
+  /* 侧边栏独立微冷深雾色，强化与内容画布的层次 */
+  --sidebar: oklch(95.2% 0.013 276);
+  --sidebar-foreground: oklch(24% 0.02 276);
+  --sidebar-primary: oklch(54% 0.185 276);
+  --sidebar-primary-foreground: oklch(99% 0.005 276);
+  --sidebar-accent: oklch(99.2% 0.004 276);
+  --sidebar-accent-foreground: oklch(34% 0.12 276);
+  --sidebar-border: oklch(89.5% 0.016 276);
+  --sidebar-ring: oklch(56% 0.18 276);
   --media-outline: oklch(0% 0 0 / 0.1);
 
-  /* Cards need depth without turning every surface into a hard outlined box.
-     The short shadow separates the edge; the long, faint shadow establishes
-     elevation without looking like a floating modal. */
+  /* 毛玻璃与氛围光 */
+  --glass-bg: oklch(100% 0 0 / 0.78);
+  --canvas-glow: radial-gradient(64% 44% at 18% 0%, oklch(64% 0.16 276 / 0.08), transparent 72%),
+    radial-gradient(50% 38% at 92% 6%, oklch(68% 0.15 210 / 0.06), transparent 70%);
+
+  /* 多层次立体阴影 */
+  --shadow-xs: 0 1px 2px oklch(20% 0.02 276 / 0.05);
   --shadow-card:
-    0 1px 2px oklch(20% 0 0 / 0.05),
-    0 12px 32px -22px oklch(20% 0 0 / 0.28);
+    0 1px 2px oklch(20% 0.02 276 / 0.045),
+    0 8px 24px -16px oklch(24% 0.04 276 / 0.16);
+  --shadow-card-hover:
+    0 2px 6px oklch(20% 0.02 276 / 0.06),
+    0 16px 34px -18px oklch(34% 0.09 276 / 0.24);
+  --shadow-modal:
+    0 2px 6px oklch(15% 0.02 276 / 0.08),
+    0 24px 64px -16px oklch(18% 0.05 276 / 0.28);
 }
 
 .dark {
-  --background: color-mix(in oklab, var(--primary) 7%, oklch(16% 0 0));
-  --foreground: oklch(96% 0 0);
+  --primary: oklch(74% 0.15 276);
+  --primary-foreground: oklch(14% 0.018 276);
+  --brand-grad-start: oklch(68% 0.175 264);
+  --brand-grad-end: oklch(64% 0.195 296);
 
-  --card: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
-  --card-foreground: oklch(96% 0 0);
+  --background: oklch(15.2% 0.015 276);
+  --foreground: oklch(95.5% 0.008 276);
 
-  --popover: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
-  --popover-foreground: oklch(96% 0 0);
+  --card: oklch(19.2% 0.017 276);
+  --card-foreground: oklch(95.5% 0.008 276);
 
-  --primary: oklch(78% 0.115 300);
-  --primary-foreground: oklch(15% 0 0);
+  --popover: oklch(20.2% 0.018 276);
+  --popover-foreground: oklch(95.5% 0.008 276);
 
-  --secondary: color-mix(in oklab, var(--primary) 7%, oklch(25% 0 0));
-  --secondary-foreground: oklch(96% 0 0);
+  --secondary: oklch(23.2% 0.019 276);
+  --secondary-foreground: oklch(93% 0.008 276);
 
-  --muted: color-mix(in oklab, var(--primary) 7%, oklch(24% 0 0));
-  --muted-foreground: oklch(68% 0 0);
+  --muted: oklch(22.2% 0.018 276);
+  --muted-foreground: oklch(68% 0.016 276);
 
-  --accent: oklch(28% 0.05 300);
-  --accent-foreground: oklch(85% 0.1 300);
+  --accent: oklch(27.5% 0.048 276);
+  --accent-foreground: oklch(86% 0.11 276);
 
-  --destructive: oklch(62% 0.2 27);
-  --destructive-foreground: oklch(98% 0.005 240);
+  --destructive: oklch(64% 0.2 22);
+  --destructive-foreground: oklch(98% 0.005 22);
 
-  --success: oklch(72% 0.15 160);
-  --warning: oklch(80% 0.16 80);
+  --success: oklch(72% 0.155 158);
+  --warning: oklch(80% 0.15 76);
 
-  /* On the dark canvas the bright accents already clear AA as text, so the
-     log-level text tokens mirror them (see the :root note above). */
-  --log-info: oklch(75% 0.14 230);
-  --log-success: oklch(72% 0.15 160);
-  --log-warn: oklch(80% 0.16 80);
-  --log-error: oklch(62% 0.2 27);
+  --log-info: oklch(76% 0.14 236);
+  --log-success: oklch(73% 0.15 158);
+  --log-warn: oklch(81% 0.15 76);
+  --log-error: oklch(68% 0.195 22);
 
-  --border: color-mix(in oklab, var(--primary) 8%, oklch(28% 0 0));
-  --input: color-mix(in oklab, var(--primary) 7%, oklch(26% 0 0));
-  --ring: oklch(78% 0.115 300);
+  --good: oklch(76% 0.145 158);
+  --good-bg: oklch(26% 0.055 158);
+  --good-ring: oklch(72% 0.15 158 / 0.28);
+  --bad: oklch(75% 0.165 18);
+  --bad-bg: oklch(26.5% 0.065 18);
+  --bad-ring: oklch(66% 0.18 18 / 0.3);
+  --warn: oklch(82% 0.135 76);
+  --warn-bg: oklch(27% 0.055 76);
+  --warn-ring: oklch(78% 0.14 76 / 0.28);
+  --info: oklch(76% 0.14 238);
+  --info-bg: oklch(26% 0.055 242);
 
-  --sidebar: color-mix(in oklab, var(--sidebar-primary) 6%, oklch(12% 0 0));
-  --sidebar-foreground: oklch(92% 0 0);
-  --sidebar-primary: oklch(78% 0.115 300);
-  --sidebar-primary-foreground: oklch(15% 0 0);
-  --sidebar-accent: oklch(28% 0.05 300);
-  --sidebar-accent-foreground: oklch(85% 0.1 300);
-  --sidebar-border: color-mix(in oklab, var(--sidebar-primary) 7%, oklch(26% 0 0));
-  --sidebar-ring: oklch(78% 0.115 300);
+  --border: oklch(27.5% 0.022 276);
+  --border-strong: oklch(34% 0.028 276);
+  --input: oklch(24.5% 0.02 276);
+  --ring: oklch(74% 0.15 276);
+
+  --sidebar: oklch(12.2% 0.015 276);
+  --sidebar-foreground: oklch(91% 0.01 276);
+  --sidebar-primary: oklch(74% 0.15 276);
+  --sidebar-primary-foreground: oklch(14% 0.018 276);
+  --sidebar-accent: oklch(22.5% 0.038 276);
+  --sidebar-accent-foreground: oklch(88% 0.1 276);
+  --sidebar-border: oklch(23% 0.02 276);
+  --sidebar-ring: oklch(74% 0.15 276);
   --media-outline: oklch(100% 0 0 / 0.12);
 
+  --glass-bg: oklch(19.2% 0.017 276 / 0.78);
+  --canvas-glow: radial-gradient(64% 44% at 18% 0%, oklch(64% 0.18 276 / 0.11), transparent 72%),
+    radial-gradient(50% 38% at 92% 6%, oklch(62% 0.15 215 / 0.08), transparent 70%);
+
+  --shadow-xs: 0 1px 2px oklch(0% 0 0 / 0.28);
   --shadow-card:
-    0 1px 2px oklch(0% 0 0 / 0.36),
-    0 16px 38px -24px oklch(0% 0 0 / 0.72),
-    inset 0 1px oklch(100% 0 0 / 0.025);
+    0 1px 2px oklch(0% 0 0 / 0.34),
+    0 14px 36px -22px oklch(0% 0 0 / 0.72),
+    inset 0 1px 0 oklch(100% 0 0 / 0.045);
+  --shadow-card-hover:
+    0 4px 12px oklch(0% 0 0 / 0.42),
+    0 20px 44px -22px oklch(0% 0 0 / 0.8),
+    inset 0 1px 0 oklch(100% 0 0 / 0.075);
+  --shadow-modal:
+    0 4px 14px oklch(0% 0 0 / 0.5),
+    0 28px 72px -18px oklch(0% 0 0 / 0.85),
+    inset 0 1px 0 oklch(100% 0 0 / 0.08);
 }
 
 @theme inline {
@@ -167,74 +220,87 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
 
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
-  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
 
-  /* Dense metadata is the only content allowed below Tailwind's 12px text-xs
-     floor. Named tokens make that exception explicit at each call site. */
   --text-meta: 0.6875rem;
   --text-meta--line-height: 1rem;
   --text-micro: 0.625rem;
   --text-micro--line-height: 0.875rem;
 }
 
-
-@layer components { .ui-card { box-shadow: var(--shadow-card); } }
-
-/* System fallback also works before the bootstrap script runs. */
-@media (prefers-color-scheme: dark) {
-:root:not([data-theme="light"]):not([data-theme="dark"]) {
-  --background: color-mix(in oklab, var(--primary) 7%, oklch(16% 0 0));
-  --foreground: oklch(96% 0 0);
-
-  --card: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
-  --card-foreground: oklch(96% 0 0);
-
-  --popover: color-mix(in oklab, var(--primary) 8%, oklch(20% 0 0));
-  --popover-foreground: oklch(96% 0 0);
-
-  --primary: oklch(78% 0.115 300);
-  --primary-foreground: oklch(15% 0 0);
-
-  --secondary: color-mix(in oklab, var(--primary) 7%, oklch(25% 0 0));
-  --secondary-foreground: oklch(96% 0 0);
-
-  --muted: color-mix(in oklab, var(--primary) 7%, oklch(24% 0 0));
-  --muted-foreground: oklch(68% 0 0);
-
-  --accent: oklch(28% 0.05 300);
-  --accent-foreground: oklch(85% 0.1 300);
-
-  --destructive: oklch(62% 0.2 27);
-  --destructive-foreground: oklch(98% 0.005 240);
-
-  --success: oklch(72% 0.15 160);
-  --warning: oklch(80% 0.16 80);
-
-  /* On the dark canvas the bright accents already clear AA as text, so the
-     log-level text tokens mirror them (see the :root note above). */
-  --log-info: oklch(75% 0.14 230);
-  --log-success: oklch(72% 0.15 160);
-  --log-warn: oklch(80% 0.16 80);
-  --log-error: oklch(62% 0.2 27);
-
-  --border: color-mix(in oklab, var(--primary) 8%, oklch(28% 0 0));
-  --input: color-mix(in oklab, var(--primary) 7%, oklch(26% 0 0));
-  --ring: oklch(78% 0.115 300);
-
-  --sidebar: color-mix(in oklab, var(--sidebar-primary) 6%, oklch(12% 0 0));
-  --sidebar-foreground: oklch(92% 0 0);
-  --sidebar-primary: oklch(78% 0.115 300);
-  --sidebar-primary-foreground: oklch(15% 0 0);
-  --sidebar-accent: oklch(28% 0.05 300);
-  --sidebar-accent-foreground: oklch(85% 0.1 300);
-  --sidebar-border: color-mix(in oklab, var(--sidebar-primary) 7%, oklch(26% 0 0));
-  --sidebar-ring: oklch(78% 0.115 300);
-  --media-outline: oklch(100% 0 0 / 0.12);
-
-  --shadow-card:
-    0 1px 2px oklch(0% 0 0 / 0.36),
-    0 16px 38px -24px oklch(0% 0 0 / 0.72),
-    inset 0 1px oklch(100% 0 0 / 0.025);
+@layer components {
+  .ui-card {
+    box-shadow: var(--shadow-card);
+  }
 }
+
+/* 预挂载系统深色偏好回退，避免首屏闪烁 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    --primary: oklch(74% 0.15 276);
+    --primary-foreground: oklch(14% 0.018 276);
+    --brand-grad-start: oklch(68% 0.175 264);
+    --brand-grad-end: oklch(64% 0.195 296);
+    --background: oklch(15.2% 0.015 276);
+    --foreground: oklch(95.5% 0.008 276);
+    --card: oklch(19.2% 0.017 276);
+    --card-foreground: oklch(95.5% 0.008 276);
+    --popover: oklch(20.2% 0.018 276);
+    --popover-foreground: oklch(95.5% 0.008 276);
+    --secondary: oklch(23.2% 0.019 276);
+    --secondary-foreground: oklch(93% 0.008 276);
+    --muted: oklch(22.2% 0.018 276);
+    --muted-foreground: oklch(68% 0.016 276);
+    --accent: oklch(27.5% 0.048 276);
+    --accent-foreground: oklch(86% 0.11 276);
+    --destructive: oklch(64% 0.2 22);
+    --destructive-foreground: oklch(98% 0.005 22);
+    --success: oklch(72% 0.155 158);
+    --warning: oklch(80% 0.15 76);
+    --log-info: oklch(76% 0.14 236);
+    --log-success: oklch(73% 0.15 158);
+    --log-warn: oklch(81% 0.15 76);
+    --log-error: oklch(68% 0.195 22);
+    --good: oklch(76% 0.145 158);
+    --good-bg: oklch(26% 0.055 158);
+    --good-ring: oklch(72% 0.15 158 / 0.28);
+    --bad: oklch(75% 0.165 18);
+    --bad-bg: oklch(26.5% 0.065 18);
+    --bad-ring: oklch(66% 0.18 18 / 0.3);
+    --warn: oklch(82% 0.135 76);
+    --warn-bg: oklch(27% 0.055 76);
+    --warn-ring: oklch(78% 0.14 76 / 0.28);
+    --info: oklch(76% 0.14 238);
+    --info-bg: oklch(26% 0.055 242);
+    --border: oklch(27.5% 0.022 276);
+    --border-strong: oklch(34% 0.028 276);
+    --input: oklch(24.5% 0.02 276);
+    --ring: oklch(74% 0.15 276);
+    --sidebar: oklch(12.2% 0.015 276);
+    --sidebar-foreground: oklch(91% 0.01 276);
+    --sidebar-primary: oklch(74% 0.15 276);
+    --sidebar-primary-foreground: oklch(14% 0.018 276);
+    --sidebar-accent: oklch(22.5% 0.038 276);
+    --sidebar-accent-foreground: oklch(88% 0.1 276);
+    --sidebar-border: oklch(23% 0.02 276);
+    --sidebar-ring: oklch(74% 0.15 276);
+    --media-outline: oklch(100% 0 0 / 0.12);
+    --glass-bg: oklch(19.2% 0.017 276 / 0.78);
+    --canvas-glow: radial-gradient(64% 44% at 18% 0%, oklch(64% 0.18 276 / 0.11), transparent 72%),
+      radial-gradient(50% 38% at 92% 6%, oklch(62% 0.15 215 / 0.08), transparent 70%);
+    --shadow-xs: 0 1px 2px oklch(0% 0 0 / 0.28);
+    --shadow-card:
+      0 1px 2px oklch(0% 0 0 / 0.34),
+      0 14px 36px -22px oklch(0% 0 0 / 0.72),
+      inset 0 1px 0 oklch(100% 0 0 / 0.045);
+    --shadow-card-hover:
+      0 4px 12px oklch(0% 0 0 / 0.42),
+      0 20px 44px -22px oklch(0% 0 0 / 0.8),
+      inset 0 1px 0 oklch(100% 0 0 / 0.075);
+    --shadow-modal:
+      0 4px 14px oklch(0% 0 0 / 0.5),
+      0 28px 72px -18px oklch(0% 0 0 / 0.85),
+      inset 0 1px 0 oklch(100% 0 0 / 0.08);
+  }
 }

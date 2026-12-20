@@ -1,60 +1,442 @@
-/* Integration of the original SnowLuma sidebar/topbar surfaces. */
+/* Tong.Bot Aurora 控制台外壳：侧边栏、毛玻璃顶栏与移动抽屉 */
 @layer base {
-  :is(.tong-sidebar-content, .tong-theme-toggle) :where(button) { display: inline-block; align-items: normal; justify-content: normal; min-block-size: 0; padding: 0; border: 0 solid transparent; border-radius: 0; background: transparent; color: inherit; font-size: inherit; font-weight: inherit; line-height: inherit; gap: 0; }
-  :is(.tong-sidebar-content, .tong-theme-toggle) button:hover:not(:disabled) { background: transparent; border-color: transparent; }
-  .tong-sidebar-content a { color: inherit; text-decoration: none; }
+  :is(.tong-sidebar-content, .tong-theme-toggle) :where(button) {
+    display: inline-block;
+    align-items: normal;
+    justify-content: normal;
+    min-block-size: 0;
+    padding: 0;
+    border: 0 solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+    gap: 0;
+  }
+  :is(.tong-sidebar-content, .tong-theme-toggle) button:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+  }
+  .tong-sidebar-content a {
+    color: inherit;
+    text-decoration: none;
+  }
 }
-.tong-chrome-frame { height: 100dvh; display: flex; overflow: hidden; background: var(--sidebar); color: var(--foreground); }
-.tong-chrome-frame .tong-desktop-sidebar { position: absolute; inset: 0 auto 0 0; height: 100dvh; padding: 0; overflow: hidden; border: 0; z-index: 40; }
-.tong-chrome-frame .tong-canvas { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; overflow: hidden; margin-inline-start: 0; background: var(--background); box-shadow: 0 0 18px -6px rgb(0 0 0 / .14); }
-.tong-chrome-frame[data-desktop="true"] .tong-canvas { margin-inline-start: 64px; border-start-start-radius: 16px; }
-.tong-chrome-frame[data-desktop="true"][data-pinned="true"] .tong-canvas { margin-inline-start: 248px; }
-.tong-chrome-frame[data-keyboard="true"] .tong-sidebar-content * { transition: none; }
-.tong-chrome-frame[data-keyboard="true"] .tong-navigation-drawer { transition: none; }
-.tong-sidebar-content { height: 100%; width: 100%; min-height: 0; }
-.tong-sidebar-content nav a:hover { text-decoration: none; }
-.tong-chrome-frame .tong-content { flex: 1; min-height: 0; width: 100%; max-width: none; overflow: auto; overscroll-behavior: contain; padding: 20px max(16px, calc((100% - 1280px) / 2)); }
-.tong-topbar { display: flex; flex: 0 0 auto; align-items: center; min-height: 64px; padding: env(safe-area-inset-top) 16px 0; gap: 8px; background: var(--background); z-index: 30; }
-.tong-page-label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
-.tong-page-icon { color: var(--primary); }
-.tong-page-title { font-size: .875rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tong-page-description { font-size: .75rem; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tong-topbar-actions { display: flex; align-items: center; flex-shrink: 0; gap: 8px; }
-.tong-topbar-control { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted-foreground); }
-.tong-topbar-control:hover:not(:disabled) { background: var(--accent); border: 0; }
-.tong-live-status { display: inline-flex; align-items: center; gap: 6px; font-size: .75rem; padding: 4px 8px; border-radius: 6px; background: var(--bad-bg); color: var(--bad); white-space: nowrap; }
-.tong-live-status.is-live { color: var(--good); background: var(--good-bg); }
-.tong-live-status .status-dot { background: currentColor; }
-.tong-navigation-drawer { position: fixed; inset: 0 auto 0 0; margin: 0; width: 256px; max-width: 80vw; height: 100dvh; max-height: 100dvh; overflow: hidden; padding: 0; border: 0; border-radius: 0; background: var(--sidebar); color: var(--sidebar-foreground); transform: translateX(0); transition: transform .22s cubic-bezier(.32,.72,0,1); }
-.tong-navigation-drawer[open] { display: block; }
-.tong-navigation-drawer::backdrop { background: rgb(0 0 0 / .5); }
-.tong-navigation-drawer[data-closing="true"] { transform: translateX(-100%); }
-@starting-style { .tong-navigation-drawer[open] { transform: translateX(-100%); } }
-.tong-drawer-close { position: absolute; z-index: 10; inset: 8px 2px auto auto; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 0; background: var(--sidebar); border-radius: 8px; }
-.tong-navigation-drawer .tong-sidebar-content > div:first-child { padding-right: 24px; }
-.tong-appearance-options { display: grid; justify-items: start; gap: 16px; }
-.tong-appearance-options .check { gap: 8px; }
+
+.tong-chrome-frame {
+  height: 100dvh;
+  display: flex;
+  overflow: hidden;
+  background: var(--sidebar);
+  color: var(--foreground);
+}
+
+.tong-chrome-frame .tong-desktop-sidebar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 100dvh;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  z-index: 40;
+  box-shadow: 0 0 0 0 transparent;
+  transition: box-shadow 220ms var(--ease-out);
+}
+
+.tong-chrome-frame[data-desktop="true"][data-pinned="false"] .tong-desktop-sidebar:is(:hover, :focus-within) {
+  box-shadow: 12px 0 36px -14px oklch(15% 0.04 276 / 0.28);
+}
+
+.dark .tong-chrome-frame[data-desktop="true"][data-pinned="false"] .tong-desktop-sidebar:is(:hover, :focus-within) {
+  box-shadow: 14px 0 42px -10px oklch(0% 0 0 / 0.65);
+}
+
+.tong-chrome-frame .tong-canvas {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  margin-inline-start: 0;
+  background-color: var(--background);
+  background-image: var(--canvas-glow);
+  background-repeat: no-repeat;
+  box-shadow: -1px 0 0 var(--sidebar-border), 0 0 24px -8px oklch(15% 0.03 276 / 0.12);
+}
+
+.tong-chrome-frame[data-desktop="true"] .tong-canvas {
+  margin-inline-start: 64px;
+  border-start-start-radius: 20px;
+}
+
+.tong-chrome-frame[data-desktop="true"][data-pinned="true"] .tong-canvas {
+  margin-inline-start: 248px;
+}
+
+.tong-chrome-frame[data-keyboard="true"] .tong-sidebar-content *,
+.tong-chrome-frame[data-keyboard="true"] .tong-navigation-drawer {
+  transition: none !important;
+}
+
+.tong-sidebar-content {
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  border-inline-end: 1px solid color-mix(in oklab, var(--sidebar-border) 60%, transparent);
+}
+
+.tong-sidebar-content nav a:hover {
+  text-decoration: none;
+}
+
+.tong-sidebar-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 20px;
+  height: 20px;
+  padding-inline: 6px;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in oklab, var(--primary) 12%, transparent);
+  color: var(--primary);
+}
+
+.tong-chrome-frame .tong-content {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 24px max(20px, calc((100% - 1320px) / 2)) 40px;
+}
+
+.tong-topbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  min-height: 64px;
+  padding: env(safe-area-inset-top) 24px 0;
+  gap: 12px;
+  background: color-mix(in oklab, var(--background) 80%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-block-end: 1px solid color-mix(in oklab, var(--border) 65%, transparent);
+  z-index: 30;
+}
+
+.tong-page-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.tong-page-icon-wrap {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--primary) 11%, var(--card));
+  border: 1px solid color-mix(in oklab, var(--primary) 18%, var(--border));
+  color: var(--primary);
+  flex-shrink: 0;
+  box-shadow: var(--shadow-xs);
+}
+
+.tong-page-icon {
+  color: var(--primary);
+}
+
+.tong-page-title-stack {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tong-page-title {
+  font-size: 0.9375rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tong-page-description {
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tong-topbar-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.tong-topbar-user {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px 5px 6px;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid color-mix(in oklab, var(--border) 80%, transparent);
+  font-size: 0.75rem;
+  font-weight: 550;
+  color: var(--foreground);
+  max-inline-size: 168px;
+  box-shadow: var(--shadow-xs);
+}
+
+.tong-topbar-user-avatar {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--brand-grad-start), var(--brand-grad-end));
+  color: white;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.tong-topbar-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted-foreground);
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tong-topbar-control:hover:not(:disabled) {
+    background: var(--accent);
+    color: var(--accent-foreground);
+    border-color: color-mix(in oklab, var(--primary) 16%, transparent);
+  }
+}
+
+.tong-topbar-control:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.tong-live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--bad-bg);
+  color: var(--bad);
+  border: 1px solid var(--bad-ring);
+  white-space: nowrap;
+}
+
+.tong-live-status.is-live {
+  color: var(--good);
+  background: var(--good-bg);
+  border-color: var(--good-ring);
+}
+
+.tong-live-status .status-dot {
+  position: relative;
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tong-live-status.is-live .status-dot::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+  animation: tong-pulse-ring 2.2s var(--ease-out) infinite;
+}
+
+@keyframes tong-pulse-ring {
+  0% { transform: scale(0.7); opacity: 0.55; }
+  75%, 100% { transform: scale(1.9); opacity: 0; }
+}
+
+.tong-navigation-drawer {
+  position: fixed;
+  inset: 0 auto 0 0;
+  margin: 0;
+  width: 268px;
+  max-width: 80vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  border-radius: 0 18px 18px 0;
+  background: var(--sidebar);
+  color: var(--sidebar-foreground);
+  box-shadow: var(--shadow-modal);
+  transform: translateX(0);
+  transition: transform 220ms var(--ease-drawer);
+}
+
+.tong-navigation-drawer[open] {
+  display: block;
+}
+
+.tong-navigation-drawer::backdrop {
+  background: oklch(10% 0.02 276 / 0.52);
+  backdrop-filter: blur(4px);
+}
+
+.tong-navigation-drawer[data-closing="true"] {
+  transform: translateX(-100%);
+}
+
+@starting-style {
+  .tong-navigation-drawer[open] {
+    transform: translateX(-100%);
+  }
+}
+
+.tong-drawer-close {
+  position: absolute;
+  z-index: 10;
+  inset: 12px 10px auto auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--sidebar-border);
+  background: var(--card);
+  color: var(--muted-foreground);
+  border-radius: 10px;
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.tong-drawer-close:active {
+  transform: scale(0.95);
+}
+
+.tong-navigation-drawer .tong-sidebar-content > div:first-child {
+  padding-right: 40px;
+}
+
+.tong-appearance-options {
+  display: grid;
+  justify-items: start;
+  gap: 18px;
+}
+
+.tong-appearance-options .check {
+  gap: 8px;
+}
+
+@media (max-width: 960px) {
+  .tong-topbar-user {
+    display: none;
+  }
+}
+
 @media (max-width: 767px) {
-  .tong-topbar { gap: 4px; padding-inline: max(10px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-right)); }
-  .tong-topbar-actions { gap: 2px; }
-  .tong-live-status, .tong-page-description { display: none; }
-  .tong-topbar-control { width: 40px; height: 44px; }
-  .tong-chrome-frame .tong-content { padding: 16px; }
+  .tong-topbar {
+    gap: 6px;
+    padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+    min-height: 58px;
+  }
+  .tong-topbar-actions {
+    gap: 4px;
+  }
+  .tong-live-status,
+  .tong-page-description {
+    display: none;
+  }
+  .tong-topbar-control {
+    width: 40px;
+    height: 44px;
+  }
+  .tong-chrome-frame .tong-content {
+    padding: 16px 14px 32px;
+  }
 }
-@media (max-width: 399px) { .tong-page-icon { display: none; } }
+
+@media (max-width: 399px) {
+  .tong-page-icon-wrap,
+  .tong-page-icon {
+    display: none;
+  }
+}
+
 @media (pointer: coarse) {
-  .tong-theme-toggle button, .tong-topbar-control, .tong-drawer-close { min-height: 44px; min-block-size: 44px; }
-  .tong-sidebar-content nav a { min-height: 48px; }
+  .tong-theme-toggle button,
+  .tong-topbar-control,
+  .tong-drawer-close {
+    min-height: 44px;
+    min-block-size: 44px;
+  }
+  .tong-sidebar-content nav a {
+    min-height: 48px;
+  }
 }
+
 @media (forced-colors: active) {
-  .tong-theme-toggle [aria-pressed="true"], .tong-sidebar-content [aria-current="page"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .tong-theme-toggle [aria-pressed="true"],
+  .tong-sidebar-content [aria-current="page"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
-/* Original SnowLuma light/dark reveal; unsupported browsers use an immediate swap. */
-::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
-::view-transition-old(root) { z-index: 0; }
-::view-transition-new(root) { z-index: 1; animation: tong-theme-reveal .5s cubic-bezier(.16,1,.3,1); }
+
+/* 圆形视图过渡主题切换 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root) {
+  z-index: 0;
+}
+::view-transition-new(root) {
+  z-index: 1;
+  animation: tong-theme-reveal 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+}
 @keyframes tong-theme-reveal {
-  from { clip-path: circle(0px at var(--vt-x,50%) var(--vt-y,50%)); }
-  to { clip-path: circle(var(--vt-r,150%) at var(--vt-x,50%) var(--vt-y,50%)); }
+  from { clip-path: circle(0px at var(--vt-x, 50%) var(--vt-y, 50%)); }
+  to { clip-path: circle(var(--vt-r, 150%) at var(--vt-x, 50%) var(--vt-y, 50%)); }
 }
-@media (prefers-reduced-motion: reduce) { ::view-transition-old(root), ::view-transition-new(root) { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
+  .tong-live-status.is-live .status-dot::after {
+    animation: none;
+  }
+}

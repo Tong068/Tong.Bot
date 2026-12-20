@@ -22,7 +22,7 @@ pub mod transport;
 pub mod web;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 pub use tong_core as core;
 
 /// Bounded fan-out. Slow clients receive a gap and reconnect to a snapshot.
@@ -32,6 +32,7 @@ pub struct Events {
     web: Arc<Feed>,
     diagnostics: Arc<event_stream::DiagnosticFeed>,
     activity_all: JsonFeed,
+    account_changes: watch::Sender<()>,
     owners: Arc<Mutex<std::collections::BTreeMap<String, OwnerFeeds>>>,
     account_id: Option<String>,
     log_identity: Arc<Mutex<(String, String)>>,
@@ -43,6 +44,7 @@ type JsonFeed = broadcast::Sender<Arc<serde_json::Value>>;
 struct OwnerFeeds {
     activity: Option<JsonFeed>,
     events: Option<JsonFeed>,
+    changes: Option<watch::Sender<()>>,
 }
 struct Feed {
     tx: broadcast::Sender<Arc<Event>>,
@@ -93,6 +95,7 @@ impl Events {
             diagnostics: Arc::new(event_stream::DiagnosticFeed::new()),
             activity_all: broadcast::channel(128).0,
             owners: Default::default(),
+            account_changes: watch::channel(()).0,
             account_id: None,
             log_identity: Default::default(),
             log_gate: Default::default(),
@@ -177,6 +180,21 @@ impl Events {
             self.publish_activity(uin, build());
         }
     }
+    /// Wake a single account's health checks, or the global adapter reconciler.
+    /// Consumers read authoritative state; a burst needs only one wakeup.
+    pub fn subscribe_account_changes(&self, id: Option<&str>) -> watch::Receiver<()> {
+        let Some(id) = id else {
+            return self.account_changes.subscribe();
+        };
+        self.owners
+            .lock()
+            .unwrap()
+            .entry(format!("instance:{id}"))
+            .or_default()
+            .changes
+            .get_or_insert_with(|| watch::channel(()).0)
+            .subscribe()
+    }
     pub fn onebot_events(&self, uin: &str) -> broadcast::Receiver<Arc<serde_json::Value>> {
         self.owners
             .lock()
@@ -214,7 +232,14 @@ impl Events {
                     *feed = None;
                 }
             }
-            owner.activity.is_some() || owner.events.is_some()
+            if owner
+                .changes
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() == 0)
+            {
+                owner.changes = None;
+            }
+            owner.activity.is_some() || owner.events.is_some() || owner.changes.is_some()
         });
     }
     pub fn signature_result(&self, request_id: &str, error: Option<&'static str>) {
@@ -258,6 +283,19 @@ impl Events {
         if !memory::json_fits(&e, 32768) {
             tracing::warn!(code = "EVENT_TOO_LARGE", operation = "event-drop");
             return;
+        }
+        if matches!(kind, "account" | "accounts-changed") {
+            let _ = self.account_changes.send(());
+            if let Some(id) = e.data["accountId"].as_str()
+                && let Some(tx) = self
+                    .owners
+                    .lock()
+                    .unwrap()
+                    .get(&format!("instance:{id}"))
+                    .and_then(|owner| owner.changes.as_ref())
+            {
+                let _ = tx.send(());
+            }
         }
         if let Some(mut log) = logging::LogRecord::from_event(&e) {
             let identity = self.log_identity.lock().unwrap();
@@ -321,6 +359,30 @@ impl Events {
 mod event_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn status_notifications_are_scoped_coalesced_and_reclaimed() {
+        let events = Events::new();
+        let mut global = events.subscribe_account_changes(None);
+        let mut local = events.subscribe_account_changes(Some("one"));
+        events.reap_idle();
+        events.scoped("one").publish("message", json!({}));
+        assert!(!global.has_changed().unwrap());
+        assert!(!local.has_changed().unwrap());
+        events.scoped("two").publish("account", json!({}));
+        assert!(global.has_changed().unwrap());
+        global.mark_unchanged();
+        assert!(!local.has_changed().unwrap());
+        events.scoped("one").publish("account", json!({}));
+        events.publish("accounts-changed", json!({"accountId":"one"}));
+        assert!(global.has_changed().unwrap());
+        assert!(local.has_changed().unwrap());
+        local.mark_unchanged();
+        assert!(!local.has_changed().unwrap());
+        drop(local);
+        events.reap_idle();
+        assert!(events.owners.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn reclaim_owner_feeds_preserves_live_receivers_and_held_senders() {

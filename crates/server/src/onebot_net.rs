@@ -259,7 +259,7 @@ pub(super) struct Adapters {
 impl Adapters {
     pub(super) fn watch(app: &Arc<App>) {
         // Subscribe before inspecting state so a concurrent login cannot be missed.
-        let mut events = app.events.subscribe();
+        let mut events = app.events.subscribe_account_changes(None);
         let weak = Arc::downgrade(app);
         let stop = app.stop.clone();
         let task = tokio::spawn(async move {
@@ -270,12 +270,7 @@ impl Adapters {
                     biased;
                     _ = stop.cancelled() => break,
                     _ = tick.tick() => {},
-                    event = events.recv() => match event {
-                        Ok(event) if matches!(event.kind.as_str(), "account" | "accounts-changed") => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        _ => continue,
-                    },
+                    change = events.changed() => if change.is_err() { break },
                 }
                 let Some(app) = weak.upgrade() else { break };
                 let _gate = tokio::select! {
@@ -284,16 +279,14 @@ impl Adapters {
                     gate = app.connection_gate.lock() => gate,
                 };
                 let Ok(manager) = app.manager() else { break };
-                if let Err(err) = inherit_unconfigured_accounts(&app).await {
-                    tracing::warn!(
-                        operation = "onebot-inherit",
-                        code = err.0,
-                        "new account adapter configuration could not be read"
-                    );
-                }
+                // Index the registry once per pass, not one linear scan (and
+                // one registry lock) for each entry on every tick.
+                let records = manager.records().await;
+                inherit_unconfigured_accounts(&app, &records).await;
+                let mut records: HashMap<_, _> = records.into_iter().map(|r| (r.id, r)).collect();
                 let mut entries = app.adapters.entries.lock().await;
                 for id in entries.keys().copied().collect::<Vec<_>>() {
-                    let Ok(mut record) = manager.record_by_id(id).await else {
+                    let Some(mut record) = records.remove(&id) else {
                         if let Some(adapters) = entries.remove(&id) {
                             for adapter in adapters.into_values() {
                                 adapter.stop().await;
@@ -301,7 +294,7 @@ impl Adapters {
                         }
                         continue;
                     };
-                    if record.pending_login && manager.online(&record).await {
+                    if record.pending_login && manager.online_generation(&record).await.is_some() {
                         // Bind the newly authenticated UIN before handshaking;
                         // this must also work without an open management page.
                         manager.snapshot().await;
@@ -310,10 +303,14 @@ impl Adapters {
                         };
                         record = bound;
                     }
+                    let adapters = entries.get_mut(&id).unwrap();
+                    if adapters.is_empty() {
+                        continue;
+                    }
                     // Events only wake the watcher. Verified account identity
                     // authorizes initial activation, not transport shutdown.
                     let generation = online_generation(&app, &record).await;
-                    for adapter in entries.get_mut(&id).unwrap().values_mut() {
+                    for adapter in adapters.values_mut() {
                         adapter.reconcile(&app, &record, generation).await;
                     }
                 }
@@ -343,9 +340,10 @@ impl Adapters {
     }
 }
 async fn online_generation(app: &App, record: &Record) -> Option<u64> {
-    let status = app.manager.as_ref()?.active_status(record).await?;
-    (!record.pending_login && !record.transfer_suspended && status.online)
-        .then_some(status.generation)
+    if record.pending_login || record.transfer_suspended {
+        return None;
+    }
+    app.manager.as_ref()?.online_generation(record).await
 }
 fn runtime_connection_id(row: &Value) -> ApiResult<String> {
     let id = row["id"]
@@ -503,20 +501,16 @@ pub(super) async fn inherit_connections(app: &Arc<App>, record: Record) -> ApiRe
     apply_settings(app, record, next).await
 }
 
-async fn inherit_unconfigured_accounts(app: &Arc<App>) -> ApiResult<()> {
-    let records = app.manager()?.records().await;
+async fn inherit_unconfigured_accounts(app: &Arc<App>, records: &[Record]) {
     let missing = {
         let entries = app.adapters.entries.lock().await;
         records
-            .into_iter()
+            .iter()
             .filter(|record| !entries.contains_key(&record.id))
             .collect::<Vec<_>>()
     };
-    if missing.is_empty() {
-        return Ok(());
-    }
     for record in missing {
-        if let Err(err) = inherit_connections(app, record).await {
+        if let Err(err) = inherit_connections(app, record.clone()).await {
             tracing::warn!(
                 operation = "onebot-inherit",
                 code = err.0,
@@ -524,7 +518,6 @@ async fn inherit_unconfigured_accounts(app: &Arc<App>) -> ApiResult<()> {
             );
         }
     }
-    Ok(())
 }
 
 pub(super) async fn configured_listener_ports(
@@ -1051,7 +1044,7 @@ async fn upgrade(
 }
 trait Frame {
     fn json(v: &Value) -> Self;
-    fn text(self) -> Option<String>;
+    fn text(&self) -> Option<&str>;
     fn closed(&self) -> bool;
 }
 macro_rules! frame {
@@ -1060,9 +1053,9 @@ macro_rules! frame {
             fn json(v: &Value) -> Self {
                 Self::Text(v.to_string().into())
             }
-            fn text(self) -> Option<String> {
+            fn text(&self) -> Option<&str> {
                 if let Self::Text(s) = self {
-                    Some(s.to_string())
+                    Some(s.as_str())
                 } else {
                     None
                 }
@@ -1075,75 +1068,8 @@ macro_rules! frame {
 }
 frame!(AxMessage);
 frame!(WsMessage);
-async fn session<S, M, E>(ep: Endpoint, socket: S, role: WsRole)
-where
-    S: Stream<Item = Result<M, E>> + Sink<M, Error = E> + Unpin,
-    M: Frame,
-{
-    let (mut sink, mut source) = socket.split();
-    let mut events = ep
-        .app
-        .events
-        .scoped(&ep.record.id.to_string())
-        .onebot_events(&ep.record.uin);
-    ep.stats.clients.fetch_add(1, Ordering::Relaxed);
-    adapter_log(&ep, "websocket", "connected", "ONEBOT_WS_CONNECTED");
-    let drive = async {
-        let send = |value: Value| M::json(&value);
-        let meta = role.events() && ep.settings.event_types.contains("meta_event");
-        let mut status_feed = StatusFeed::new(&ep);
-        if meta {
-            sink.send(send(lifecycle(&ep, "connect"))).await.ok()?;
-        }
-        let mut tick = tokio::time::interval(Duration::from_secs(ep.settings.heartbeat_seconds));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await;
-        let mut actions = futures_util::stream::SelectAll::new();
-        loop {
-            tokio::select! {
-                item = source.next() => {
-                    let frame = item?.ok()?;
-                    if frame.closed() { return None::<()>; }
-                    let Some(text) = frame.text() else { continue };
-                    if !role.api() { continue; }
-                    match serde_json::from_str::<Value>(&text) {
-                        Ok(request) => {
-                            if actions.len() >= 16 {
-                                let mut error = onebot::failed(100,"ACTION_QUEUE_FULL");
-                                if let Some(echo) = request.get("echo") { error["echo"] = echo.clone(); }
-                                error["delivery"] = "not-sent".into();
-                                sink.send(send(error)).await.ok()?;
-                            } else {
-                                actions.push(onebot::frames(ep.app.clone(), ep.record.clone(), request));
-                            }
-                        }
-                        Err(_) => sink.send(send(onebot::failed(1400,"INVALID_JSON"))).await.ok()?,
-                    }
-                }
-                Some(reply) = actions.next(), if !actions.is_empty() => {
-                    sink.send(send(reply)).await.ok()?;
-                }
-                event = events.recv(), if role.events() => {
-                    let event = event.ok()?;
-                    if ep.settings.accepts(&event) {
-                        sink.send(M::json(&event)).await.ok()?;
-                    }
-                }
-                status = status_feed.next(&ep), if meta => {
-                    sink.send(send(heartbeat(&ep, status?))).await.ok()?;
-                }
-                _ = tick.tick(), if meta => {
-                    let status = ep.app.manager.as_ref()?.onebot_status(&ep.record).await;
-                    status_feed.observe(&status);
-                    sink.send(send(heartbeat(&ep, status))).await.ok()?;
-                }
-            }
-        }
-    };
-    tokio::select! {_=ep.stop.cancelled()=>{},_=drive=>{}}
-    ep.stats.clients.fetch_sub(1, Ordering::Relaxed);
-    adapter_log(&ep, "websocket", "disconnected", "ONEBOT_WS_DISCONNECTED");
-}
+mod websocket;
+use websocket::session;
 fn adapter_log(ep: &Endpoint, transport: &str, state: &str, code: &str) {
     ep.app.events.scoped(&ep.record.id.to_string()).publish("onebot",
         json!({"uin":ep.record.uin,"accountName":ep.record.label,"transport":transport,"state":state,"code":code}));

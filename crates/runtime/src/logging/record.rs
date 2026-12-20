@@ -90,6 +90,9 @@ pub fn hint(code: &str) -> Option<&'static str> {
         }
         "CONNECT_FAILED" | "CONNECT_TIMEOUT" => Some("检查 QQ 服务器连接和网络状态。"),
         "REQUEST_TIMEOUT" => Some("请求未及时返回；发送结果未知时先核实消息，避免重复发送。"),
+        "ONEBOT_WS_WRITE_TIMEOUT" | "ONEBOT_WS_EVENT_GAP" => {
+            Some("检查机器人应用是否持续读取 WebSocket 数据，以及网络是否拥塞。")
+        }
         _ => None,
     }
 }
@@ -428,7 +431,11 @@ impl LogRecord {
                         }
                     )
                 } else {
-                    format!("OneBot {}", state_summary(&text(d, "state")))
+                    match log.code.as_str() {
+                        "ONEBOT_WS_WRITE_TIMEOUT" => "OneBot WebSocket 写入超时，已断开连接".into(),
+                        "ONEBOT_WS_EVENT_GAP" => "OneBot WebSocket 事件积压，已断开连接".into(),
+                        _ => format!("OneBot {}", state_summary(&text(d, "state"))),
+                    }
                 };
             }
             "system" => {
