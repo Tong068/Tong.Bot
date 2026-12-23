@@ -443,3 +443,290 @@ async fn guarded_recycle_never_rewrites_connections_or_deletes_configured_instan
     );
     app.close().await.unwrap();
 }
+
+// 必须经过完整 Router，覆盖认证、公共查询限制及参数提取，不能只调用处理函数。
+async fn login_http_request(
+    app: &Arc<App>,
+    session_id: &str,
+    csrf: &str,
+    method: &str,
+    uri: &str,
+    payload: Option<Value>,
+) -> (StatusCode, Value) {
+    let response = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1")
+                .header(header::ORIGIN, "http://127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("tong_admin={session_id}"))
+                .header("x-tong-admin", "1")
+                .header("x-csrf-token", csrf)
+                .body(axum::body::Body::from(
+                    payload.map_or(String::new(), |v| v.to_string()),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    // 鉴权拒绝发生在公共边界之外；其状态在调用处单独断言。
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn login_query_parameters_pass_through_http_boundary_without_relaxing_other_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_client(Config {
+        private_dir: temp.path().join(".private/http-query"),
+        ui_dir: temp.path().join("web"),
+        log_messages: false,
+        max_requests: 8,
+    })
+    .unwrap();
+    let (session_id, session) = app
+        .admin
+        .as_ref()
+        .unwrap()
+        .issue_session("operator".into())
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let attempt = Uuid::new_v4();
+    for (method, suffix, query, payload) in [
+        ("POST", "/start", "expectedUin=12345678".to_owned(), None),
+        ("POST", "/renew-qr", "expectedUin=12345678".to_owned(), None),
+        ("GET", "/qr", format!("loginAttemptId={attempt}"), None),
+        (
+            "GET",
+            "/verification",
+            format!("loginAttemptId={attempt}"),
+            None,
+        ),
+        (
+            "POST",
+            "/verification",
+            format!("loginAttemptId={attempt}"),
+            Some(json!({"id":Uuid::new_v4(),"answer":{"kind":"device"}})),
+        ),
+        ("POST", "/stop", format!("loginAttemptId={attempt}"), None),
+        ("DELETE", "", format!("loginAttemptId={attempt}"), None),
+    ] {
+        let uri = format!("/admin/api/instances/{id}{suffix}?{query}");
+        let (status, body) =
+            login_http_request(&app, &session_id, &session.csrf, method, &uri, payload).await;
+        assert_eq!(
+            body["error"]["code"], "ACCOUNT_NOT_FOUND",
+            "{method} {suffix}: {body}"
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    // 不放宽实例列表、人工登出或不接受参数的其他接口。
+    for (method, uri) in [
+        (
+            "GET",
+            format!("/admin/api/instances?loginAttemptId={attempt}"),
+        ),
+        (
+            "POST",
+            format!("/admin/api/instances/{id}/logout?loginAttemptId={attempt}"),
+        ),
+        (
+            "PATCH",
+            format!("/admin/api/instances/{id}?loginAttemptId={attempt}"),
+        ),
+    ] {
+        let (status, body) =
+            login_http_request(&app, &session_id, &session.csrf, method, &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "QUERY_UNSUPPORTED");
+    }
+    // 任务参数不能绕过认证或 CSRF。
+    let uri = format!("/admin/api/instances/{id}/stop?loginAttemptId={attempt}");
+    assert_eq!(
+        login_http_request(&app, "missing", &session.csrf, "POST", &uri, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login_http_request(&app, &session_id, "", "POST", &uri, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    app.close().await.unwrap();
+}
+
+#[cfg(feature = "synthetic-peer")]
+#[tokio::test]
+async fn accepted_login_http_queries_and_cleanup_are_attempt_scoped() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_client(Config {
+        private_dir: temp.path().join(".private/http-login"),
+        ui_dir: temp.path().join("web"),
+        log_messages: false,
+        max_requests: 8,
+    })
+    .unwrap();
+    let manager = app.manager().unwrap();
+    manager
+        .set_endpoint(
+            tong_runtime::remote::Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (session_id, session) = app
+        .admin
+        .as_ref()
+        .unwrap()
+        .issue_session("operator".into())
+        .await
+        .unwrap();
+    let (id, receipt) = manager
+        .add_pending_with_receipt(
+            "HTTP QR fixture".into(),
+            "fixture",
+            None,
+            core::profile::Profile::Linux,
+        )
+        .await
+        .unwrap();
+    let base = format!("/admin/api/instances/{id}");
+    let (status, started) = login_http_request(
+        &app,
+        &session_id,
+        &session.csrf,
+        "POST",
+        &format!("{base}/start"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let first = started["loginAttemptId"].as_str().unwrap();
+    let account = manager.account(Some(id)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while account.status().await.running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (status, qr) = login_http_request(
+        &app,
+        &session_id,
+        &session.csrf,
+        "GET",
+        &format!("{base}/qr?loginAttemptId={first}"),
+        None,
+    )
+    .await;
+    // 模拟模式主动禁用真实扫码，但必须到达二维码处理函数，不能被查询限制提前拒绝。
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(qr["error"]["code"], "SYNTHETIC_LOGIN_DISABLED");
+    let (status, challenge) = login_http_request(
+        &app,
+        &session_id,
+        &session.csrf,
+        "GET",
+        &format!("{base}/verification?loginAttemptId={first}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(challenge["challenge"], Value::Null);
+    // 无效参数不能变成无编号操作，更不能停止或删除当前实例。
+    for (method, suffix, query) in [
+        ("DELETE", "", ""),
+        (
+            "POST",
+            "/stop",
+            "loginAttemptId=00000000-0000-4000-8000-000000000001&loginAttemptId=00000000-0000-4000-8000-000000000002",
+        ),
+        ("DELETE", "", "loginAttemptId="),
+        ("POST", "/stop", "loginAttemptId=invalid"),
+        ("POST", "/renew-qr", "unexpected=12345678"),
+        ("GET", "/qr", "expectedUin=12345678"),
+    ] {
+        let result = login_http_request(
+            &app,
+            &session_id,
+            &session.csrf,
+            method,
+            &format!("{base}{suffix}?{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(result.0, StatusCode::BAD_REQUEST, "{}", result.1);
+        assert_eq!(
+            account.status().await.login_attempt_id.unwrap().to_string(),
+            first
+        );
+        assert!(manager.record_by_id(id).await.unwrap().pending_login);
+    }
+    let (status, renewed) = login_http_request(
+        &app,
+        &session_id,
+        &session.csrf,
+        "POST",
+        &format!("{base}/renew-qr?expectedUin=12345678"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let current = renewed["loginAttemptId"].as_str().unwrap();
+    assert_ne!(current, first);
+    for (method, suffix, attempt, payload) in [
+        ("GET", "/qr", first.to_owned(), None),
+        ("GET", "/verification", first.to_owned(), None),
+        (
+            "POST",
+            "/verification",
+            first.to_owned(),
+            Some(json!({"id":Uuid::new_v4(),"answer":{"kind":"device"}})),
+        ),
+        ("POST", "/stop", first.to_owned(), None),
+        ("DELETE", "", first.to_owned(), None),
+        ("DELETE", "", receipt.to_string(), None),
+    ] {
+        let result = login_http_request(
+            &app,
+            &session_id,
+            &session.csrf,
+            method,
+            &format!("{base}{suffix}?loginAttemptId={attempt}"),
+            payload,
+        )
+        .await;
+        assert_eq!(result.0, StatusCode::CONFLICT, "{}", result.1);
+        assert_eq!(result.1["error"]["code"], "LOGIN_ATTEMPT_CHANGED");
+    }
+    let (status, stopped) = login_http_request(
+        &app,
+        &session_id,
+        &session.csrf,
+        "POST",
+        &format!("{base}/stop?loginAttemptId={current}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    let (status, deleted) = login_http_request(
+        &app,
+        &session_id,
+        &session.csrf,
+        "DELETE",
+        &format!("{base}?loginAttemptId={current}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert!(manager.records().await.is_empty());
+    app.close().await.unwrap();
+}

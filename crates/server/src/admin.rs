@@ -745,6 +745,25 @@ async fn update_instance(
         .map(Json)
         .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))
 }
+// 公共边界只放行各处理函数真正接受的参数；空查询不能退化为无编号管理操作。
+pub(super) fn query_supported(method: &str, route: &str, uri: &axum::http::Uri) -> bool {
+    match (method, route) {
+        (_, "/admin/api/events") => true,
+        ("POST", "/admin/api/instances/{id}/start" | "/admin/api/instances/{id}/renew-qr") => {
+            Query::<StartQuery>::try_from_uri(uri)
+                .is_ok_and(|Query(query)| query.expected_uin.is_some())
+        }
+        (
+            "GET" | "HEAD",
+            "/admin/api/instances/{id}/qr" | "/admin/api/instances/{id}/verification",
+        )
+        | ("POST", "/admin/api/instances/{id}/verification" | "/admin/api/instances/{id}/stop")
+        | ("DELETE", "/admin/api/instances/{id}") => Query::<AttemptQuery>::try_from_uri(uri)
+            .is_ok_and(|Query(query)| query.login_attempt_id.is_some()),
+        _ => false,
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartQuery {

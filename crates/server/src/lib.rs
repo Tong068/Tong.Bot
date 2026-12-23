@@ -323,7 +323,9 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
                 return Err(ApiError("ORIGIN_REJECTED", 403));
             }
         }
-        if request.uri().query().is_some() && route != "/admin/api/events" {
+        if request.uri().query().is_some()
+            && !admin::query_supported(&method, &route, request.uri())
+        {
             return Err(ApiError("QUERY_UNSUPPORTED", 400));
         }
         if method == "POST"
