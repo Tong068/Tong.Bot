@@ -194,6 +194,8 @@ pub struct Status {
     pub state: String,
     pub code: String,
     pub generation: u64,
+    /// 每次主动登录一个编号；同一任务内的断线重连不改变编号。
+    pub login_attempt_id: Option<uuid::Uuid>,
     pub registered: bool,
     pub token_ready: bool,
     pub heartbeat_count: u64,
@@ -216,6 +218,7 @@ impl Default for Status {
             state: "stopped".into(),
             code: "ACCOUNT_STOPPED".into(),
             generation: 0,
+            login_attempt_id: None,
             registered: false,
             token_ready: false,
             heartbeat_count: 0,
@@ -247,9 +250,18 @@ impl Status {
 pub(crate) enum StartMode {
     Restore,
     Qr,
-    RenewQr,
+    RenewQr(Option<String>),
     ConfirmDevice,
     Password(crate::login::Credentials),
+}
+impl StartMode {
+    fn requested_uin(&self) -> Option<String> {
+        match self {
+            Self::Password(credentials) => Some(credentials.uin.to_string()),
+            Self::RenewQr(uin) => uin.clone(),
+            _ => None,
+        }
+    }
 }
 pub struct Account {
     _database: crate::messages::Database,
@@ -388,19 +400,6 @@ impl Account {
         Arc::get_mut(&mut account).expect("new account").manager = Some((manager, id));
         account
     }
-    async fn claim_identity(&self, uin: &str) -> Result<Option<crate::manager::identity::Lease>> {
-        match &self.manager {
-            Some((manager, id)) => manager
-                .upgrade()
-                .ok_or(Error {
-                    code: "SERVICE_STOPPING",
-                })?
-                .claim_login(*id, uin)
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
-    }
     #[cfg(test)]
     pub(crate) fn with_test_peer(
         mut account: Arc<Self>,
@@ -449,7 +448,9 @@ impl Account {
         s
     }
     async fn state(&self, state: &str, code: &str) {
-        let mut s = self.status.lock().unwrap();
+        self.publish_state(&mut self.status.lock().unwrap(), state, code);
+    }
+    fn publish_state(&self, s: &mut Status, state: &str, code: &str) {
         s.state = state.into();
         s.code = code.into();
         if state != "online-verified" {
@@ -684,7 +685,7 @@ impl Account {
     }
     /// Explicitly renew tickets for this owner; old state remains until A1 succeeds.
     pub async fn renew_qr(self: &Arc<Self>) -> Result<()> {
-        self.start_mode(StartMode::RenewQr).await
+        self.start_mode(StartMode::RenewQr(None)).await
     }
     /// Explicit same-attempt Mac EasyLogin device confirmation. Never falls
     /// back to fresh QR/A1 login or discards the saved owner.
@@ -701,6 +702,46 @@ impl Account {
     pub fn verify(&self, id: uuid::Uuid, answer: crate::login::Answer) -> Result<()> {
         self.verification.submit(id, answer)
     }
+    // 与 start_locked 共用实例任务锁，编号检查与读取/提交之间不能切换任务。
+    async fn attempt_status(&self, attempt: Option<uuid::Uuid>) -> Result<Status> {
+        let status = self.status().await;
+        check(
+            attempt.is_none() || attempt == status.login_attempt_id,
+            "LOGIN_ATTEMPT_CHANGED",
+        )?;
+        Ok(status)
+    }
+    pub async fn verification_for(
+        &self,
+        attempt: Option<uuid::Uuid>,
+    ) -> Result<Option<crate::login::Challenge>> {
+        let _task = self.task.lock().await;
+        self.attempt_status(attempt).await?;
+        self.verification()
+    }
+    pub async fn verify_for(
+        &self,
+        attempt: Option<uuid::Uuid>,
+        id: uuid::Uuid,
+        answer: crate::login::Answer,
+    ) -> Result<()> {
+        let _task = self.task.lock().await;
+        self.attempt_status(attempt).await?;
+        self.verify(id, answer)
+    }
+    pub async fn qr_for(
+        &self,
+        attempt: Option<uuid::Uuid>,
+    ) -> Result<(Status, Option<crate::login::QrImage>)> {
+        let _task = self.task.lock().await;
+        let status = self.attempt_status(attempt).await?;
+        let image = match self.qr().await {
+            Ok(qr) => Some(qr),
+            Err(error) if error.code == "QR_UNAVAILABLE" => None,
+            Err(error) => return Err(error),
+        };
+        Ok((status, image))
+    }
     pub async fn qr(&self) -> Result<crate::login::QrImage> {
         self.qr
             .lock()
@@ -713,22 +754,22 @@ impl Account {
             })
     }
     pub(crate) async fn start_mode(self: &Arc<Self>, mode: StartMode) -> Result<()> {
-        let mut task = self.task.lock().await;
-        check(
-            task.as_ref().is_none_or(|t| t.is_finished()),
-            "ACCOUNT_ALREADY_RUNNING",
-        )?;
-        if let Some(t) = task.take() {
-            let _ = t.await;
+        if let Some((manager, id)) = &self.manager {
+            let manager = manager.upgrade().ok_or(Error {
+                code: "SERVICE_STOPPING",
+            })?;
+            return manager.start_mode(Some(*id), mode).await.map(drop);
         }
-        check(self.endpoint.is_some(), "CONNECTION_NOT_CONFIGURED")?;
-        let store = Store::acquire(&self.root)?;
+        self.start_locked(mode, false).await.map(drop)
+    }
+
+    fn start_session(&self, store: &Store, mode: &StartMode) -> Result<Option<Session>> {
         let saved = store.read("session-state.json")?;
         if matches!(mode, StartMode::Qr) {
             check(saved.is_none(), "QR_EXISTING_OWNER_STATE")?;
         }
         let session = saved.as_ref().map(|b| Session::parse(b)).transpose()?;
-        let device = crate::device::Device::load(&store)?;
+        let device = crate::device::Device::load(store)?;
         check(
             device.profile == self.profile.id(),
             "DEVICE_PROFILE_MISMATCH",
@@ -753,8 +794,7 @@ impl Account {
         )?;
         let restore = matches!(mode, StartMode::Restore | StartMode::ConfirmDevice);
         check(session.is_some() || !restore, "LOGIN_QR_REQUIRED")?;
-        if let StartMode::Password(credentials) = &mode {
-            let uin = credentials.uin.to_string();
+        if let Some(uin) = mode.requested_uin() {
             check(
                 self.expected_uin
                     .read()
@@ -765,6 +805,45 @@ impl Account {
                 "LOGIN_ACCOUNT_MISMATCH",
             )?;
         }
+        Ok(session)
+    }
+
+    /// 受管实例由 Manager 在操作锁内启动；同一实例的退出与启动不能交错。
+    pub(crate) async fn start_locked(
+        self: &Arc<Self>,
+        mode: StartMode,
+        automatic: bool,
+    ) -> Result<uuid::Uuid> {
+        let attempt_id = uuid::Uuid::new_v4();
+        let mut task = self.task.lock().await;
+        check(self.endpoint.is_some(), "CONNECTION_NOT_CONFIGURED")?;
+        if task.is_some() {
+            check(self.online_generation().is_none(), "ACCOUNT_ALREADY_ONLINE")?;
+            // 先拒绝无效请求，再取消旧登录。退出后重新读取最终落盘的票据。
+            if let Some(store) = self.storage_owner.lock().unwrap().as_ref() {
+                self.start_session(store, &mode)?;
+            }
+            self.stop_locked(&mut task, true).await?;
+        }
+        let store = Store::acquire(&self.root)?;
+        let session = self.start_session(&store, &mode)?;
+        // 目标仅属于本次任务；扫码前不写回实例，也不借用其他协议的设备或票据。
+        let owner = mode
+            .requested_uin()
+            .or_else(|| session.as_ref().map(|s| s.uin.clone()))
+            .or_else(|| self.expected_uin.read().unwrap().clone());
+        let mut identity = if let Some((manager, id)) = &self.manager {
+            let manager = manager.upgrade().ok_or(Error {
+                code: "SERVICE_STOPPING",
+            })?;
+            Some(
+                manager
+                    .begin_login_locked(*id, owner.as_deref(), automatic)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let recorder = self.packet_debug.clone();
         let _ = tokio::task::spawn_blocking(move || recorder.resume()).await;
         let cancel = CancellationToken::new();
@@ -774,6 +853,7 @@ impl Account {
         {
             let mut status = self.status.lock().unwrap();
             status.running = true;
+            status.login_attempt_id = Some(attempt_id);
             status.online = false;
             status.registered = false;
             let (state, code) = match mode {
@@ -781,7 +861,7 @@ impl Account {
                 StartMode::Restore | StartMode::ConfirmDevice => {
                     ("restoring", "LOGIN_RESTORE_STARTED")
                 }
-                StartMode::Qr | StartMode::RenewQr => ("fetching-qr", "QR_FETCH_STARTED"),
+                StartMode::Qr | StartMode::RenewQr(_) => ("fetching-qr", "QR_FETCH_STARTED"),
             };
             status.state = state.into();
             status.code = code.into();
@@ -794,16 +874,6 @@ impl Account {
             this.packet_debug.clone(),
             async move {
                 let result = async {
-                    let owner = match &mode {
-                        StartMode::Password(credentials) => Some(credentials.uin.to_string()),
-                        _ => session.as_ref().map(|saved| saved.uin.clone()),
-                    };
-                    let mut identity = match owner {
-                        Some(uin) => {
-                            crate::remote::cancellable(&cancel, this.claim_identity(&uin)).await?
-                        }
-                        None => None,
-                    };
                     let ui = || crate::login::DeviceUi {
                         qr: this.qr.clone(),
                         events: this.events.clone(),
@@ -846,35 +916,27 @@ impl Account {
                                 .await?;
                             (session, signer, Some(connection))
                         }
-                        StartMode::Qr | StartMode::RenewQr => {
+                        StartMode::Qr | StartMode::RenewQr(_) => {
                             this.state("fetching-qr", "QR_FETCH_STARTED").await;
-                            let expected_uin = this
-                                .expected_uin
-                                .read()
-                                .unwrap()
-                                .clone()
-                                .unwrap_or_else(|| "0".into());
+                            let expected_uin = owner.as_deref().unwrap_or("0");
                             // Large QR/crypto futures should be freed once
                             // login finishes instead of sizing every live task.
                             let (session, signer, permit) =
                                 Box::pin(crate::login::perform_with_identity(
                                     &store,
                                     this.endpoint.as_ref().unwrap(),
-                                    &expected_uin,
+                                    expected_uin,
                                     &cancel,
                                     this.qr.clone(),
                                     this.events.clone(),
                                     this.status.clone(),
-                                    this.manager.clone().filter(|_| identity.is_none()),
+                                    identity.take(),
                                 ))
                                 .await?;
-                            if identity.is_none() {
-                                identity = permit;
-                            }
+                            identity = permit;
                             (session, signer, None)
                         }
                     };
-                    let _identity = identity;
                     *this.expected_uin.write().unwrap() = Some(session.uin.clone());
                     this.events.set_log_uin(&session.uin);
                     tracing::Span::current().record("uin", &session.uin);
@@ -908,11 +970,12 @@ impl Account {
                 .await;
                 this.storage_owner.lock().unwrap().take();
                 drop(store);
+                drop(identity);
                 tracing::debug!(operation = "owner-release", code = "OWNER_RELEASED");
             }
             .instrument(span),
         )));
-        Ok(())
+        Ok(attempt_id)
     }
     pub(crate) async fn owns_task(&self, id: tokio::task::Id) -> bool {
         self.task
@@ -922,14 +985,34 @@ impl Account {
             .is_some_and(|task| task.id() == id)
     }
     pub async fn stop(&self) -> Result<()> {
-        let mut task = self.task.lock().await;
-        self.cancel.lock().await.cancel();
-        if let Some(mut t) = task.take() {
-            let outcome = timeout(Duration::from_secs(20), &mut t).await;
+        self.stop_locked(&mut *self.task.lock().await, false).await
+    }
+    pub(crate) async fn stop_if_offline(&self) -> Result<()> {
+        self.stop_locked(&mut *self.task.lock().await, true).await
+    }
+    async fn stop_locked(
+        &self,
+        task: &mut Option<JoinHandle<()>>,
+        only_offline: bool,
+    ) -> Result<()> {
+        {
+            let cancel = self.cancel.lock().await;
+            // 与心跳验证共用状态锁，保证“保护在线”和“取消未上线”只有一个能生效。
+            let status = self.status.lock().unwrap();
+            check(
+                !only_offline || !status.online_now(),
+                "ACCOUNT_ALREADY_ONLINE",
+            )?;
+            cancel.cancel();
+        }
+        // 等待期间保留句柄，即使调用方中断，下次启动也能等到旧任务释放目录锁。
+        if let Some(t) = task.as_mut() {
+            let outcome = timeout(Duration::from_secs(20), &mut *t).await;
             if outcome.is_err() {
                 t.abort();
                 let _ = t.await;
             }
+            task.take();
             self.storage_owner.lock().unwrap().take();
             if !matches!(outcome, Ok(Ok(()))) {
                 let recorder = self.packet_debug.clone();
@@ -1288,14 +1371,22 @@ impl Account {
                     presence = Presence::bind(Some(owner), &conn, s, &revoked);}
                     channel().verify_signing_ready().await?;
                 }
-                if self.status.lock().unwrap().heartbeat_count == 0 {
-                    login_success::record(store, s).map_err(convert)?;
+                {
+                    let mut st = self.status.lock().unwrap();
+                    if cancel.is_cancelled() { return Ok(()); }
+                    if st.heartbeat_count == 0 {
+                        login_success::record(store, s).map_err(convert)?;
+                    }
+                    st.heartbeat_count += 1;
+                    st.heartbeat_interval_seconds = interval;
+                    st.verified_at = Some(now);
+                    st.online = true;
+                    self.publish_state(&mut st, "online-verified", "D2_AUTHENTICATED");
                 }
-                {let mut st=self.status.lock().unwrap();st.heartbeat_count+=1;st.heartbeat_interval_seconds=interval;st.verified_at=Some(now);st.online=true;}
                 if self.status.lock().unwrap().heartbeat_count == 1 {
                     tracing::debug!(operation="login-timing",profile=self.profile.id(),phase="connect_to_online",reused_login_connection=reused,elapsed_ms=connecting_at.elapsed().as_millis() as u64,code="D2_AUTHENTICATED");
                 }
-                self.state("online-verified","D2_AUTHENTICATED").await;trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
+                trigger=now/1000;next_d2=Instant::now()+Duration::from_secs(interval);
             }
             tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
                 _=revoked.cancelled()=>return Err(convert(Error{code:"SIGNING_ACCOUNT_REVOKED"})),
@@ -2317,4 +2408,43 @@ mod synthetic_peer {
         peer.await.unwrap();
         Store::acquire(&root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn login_attempt_reads_and_submission_wait_for_the_same_task_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let account = Account::new(temp.path().join(".private"), Events::new(), false);
+    let first = Some(uuid::Uuid::new_v4());
+    let next = Some(uuid::Uuid::new_v4());
+    account.status.lock().unwrap().login_attempt_id = first;
+    let task = account.task.lock().await;
+    let mut qr = std::pin::pin!(account.qr_for(first));
+    let mut get = std::pin::pin!(account.verification_for(first));
+    let mut post = std::pin::pin!(account.verify_for(
+        first,
+        uuid::Uuid::new_v4(),
+        crate::login::Answer::Device
+    ));
+    // 三个请求已到达但必须等切换完成，不能提前通过旧编号校验。
+    tokio::select! {
+        biased;
+        _ = &mut qr => panic!("二维码读取绕过任务锁"),
+        _ = &mut get => panic!("验证查询绕过任务锁"),
+        _ = &mut post => panic!("验证提交绕过任务锁"),
+        _ = tokio::task::yield_now() => {}
+    }
+    account.status.lock().unwrap().login_attempt_id = next;
+    *account.qr.lock().await = Some(crate::login::QrImage {
+        image: vec![42],
+        expires_at: u64::MAX,
+    });
+    drop(task);
+    for error in [qr.await.err(), get.await.err(), post.await.err()] {
+        assert_eq!(error.unwrap().code, "LOGIN_ATTEMPT_CHANGED");
+    }
+    assert_eq!(
+        account.qr_for(next).await.unwrap().1.unwrap().image,
+        vec![42]
+    );
 }

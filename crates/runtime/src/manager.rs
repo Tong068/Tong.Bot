@@ -64,7 +64,9 @@ pub struct OneBotStatus {
 pub struct Manager {
     startup: startup::Startup,
     self_ref: std::sync::Weak<Self>,
-    login_claims: std::sync::Mutex<BTreeMap<String, uuid::Uuid>>,
+    login_claims: std::sync::Mutex<identity::Claims>,
+    // 只在创建进程内有效，首次受理登录后不再允许按创建回执回收。
+    unstarted: std::sync::Mutex<BTreeMap<uuid::Uuid, uuid::Uuid>>,
     storage_cache: Arc<storage::Cache>,
     databases: std::sync::Mutex<BTreeMap<uuid::Uuid, crate::messages::Database>>,
     operation: Mutex<()>,
@@ -103,6 +105,7 @@ impl Manager {
         Ok(Arc::new_cyclic(|self_ref| Self {
             self_ref: self_ref.clone(),
             login_claims: Default::default(),
+            unstarted: Default::default(),
             startup,
             storage_cache: Default::default(),
             databases: Default::default(),
@@ -307,6 +310,17 @@ impl Manager {
         device_name: Option<String>,
         profile: crate::core::profile::Profile,
     ) -> Result<uuid::Uuid> {
+        self.add_pending_with_receipt(label, os_version, device_name, profile)
+            .await
+            .map(|(id, _)| id)
+    }
+    pub async fn add_pending_with_receipt(
+        &self,
+        label: String,
+        os_version: &str,
+        device_name: Option<String>,
+        profile: crate::core::profile::Profile,
+    ) -> Result<(uuid::Uuid, uuid::Uuid)> {
         let _op = self.operation.lock().await;
         valid_label(&label)?;
         let mut registry = self.registry.lock().await;
@@ -351,7 +365,9 @@ impl Manager {
             "accounts-changed",
             json!({"accountId":id,"code":"ACCOUNT_CREATED"}),
         );
-        Ok(id)
+        let receipt = uuid::Uuid::new_v4();
+        self.unstarted.lock().unwrap().insert(id, receipt);
+        Ok((id, receipt))
     }
     pub async fn select(&self, id: uuid::Uuid) -> Result<()> {
         let _op = self.operation.lock().await;
@@ -526,12 +542,46 @@ impl Manager {
         Ok(())
     }
     pub async fn delete(&self, id: uuid::Uuid) -> Result<()> {
+        self.delete_guarded(id, None).await
+    }
+    pub async fn delete_guarded(&self, id: uuid::Uuid, attempt: Option<uuid::Uuid>) -> Result<()> {
         let _op = self.operation.lock().await;
-        self.record_by_id(id).await?;
-        self.stop_requested(id).await?;
-        let mut registry = self.registry.lock().await;
+        let record = self.record_by_id(id).await?;
         let root = self.store.root.join(id.to_string());
+        if let Some(attempt) = attempt {
+            // 插件只能自动回收尚未绑定且没有票据的临时实例。
+            check(
+                record.pending_login
+                    && !record.transfer_suspended
+                    && crate::store::read_private(&root, "session-state.json")?.is_none(),
+                "LOGIN_ATTEMPT_CHANGED",
+            )?;
+            let unstarted = self.unstarted.lock().unwrap().get(&id) == Some(&attempt);
+            if unstarted {
+                check(
+                    self.active_status(&record)
+                        .await
+                        .is_none_or(|status| !status.running && status.login_attempt_id.is_none()),
+                    "LOGIN_ATTEMPT_CHANGED",
+                )?;
+            } else {
+                self.cancel_attempt_locked(id, attempt).await?;
+            }
+        } else {
+            self.stop_requested(id).await?;
+        }
+        let mut registry = self.registry.lock().await;
         let store = Store::acquire(&root)?;
+        if attempt.is_some() {
+            check(
+                registry
+                    .accounts
+                    .iter()
+                    .any(|r| r.id == id && r.pending_login && !r.transfer_suspended)
+                    && store.read("session-state.json")?.is_none(),
+                "LOGIN_ATTEMPT_CHANGED",
+            )?;
+        }
         // Store::acquire rejects redirected paths; constrain recursive deletion to
         // this UUID's direct child directory, never the registry or another account.
         check(
@@ -552,6 +602,7 @@ impl Manager {
         self.store
             .write("accounts.json", &serde_json::to_vec(&next).unwrap())?;
         *registry = next;
+        self.unstarted.lock().unwrap().remove(&id);
         self.accounts.lock().await.remove(&id);
         self.events.publish(
             "accounts-changed",
@@ -633,10 +684,29 @@ impl Manager {
             },
         )
         .await
+        .map(drop)
     }
     /// Renew this instance's tickets with an explicit scan, preserving its owner and device.
     pub async fn renew_qr(&self, id: uuid::Uuid) -> Result<()> {
-        self.start_mode(Some(id), StartMode::RenewQr).await
+        self.start_mode(Some(id), StartMode::RenewQr(None))
+            .await
+            .map(drop)
+    }
+    pub async fn start_tracked(&self, id: uuid::Uuid, scan: bool) -> Result<uuid::Uuid> {
+        self.start_mode(
+            Some(id),
+            if scan {
+                StartMode::RenewQr(None)
+            } else {
+                StartMode::Restore
+            },
+        )
+        .await
+    }
+    pub async fn start_qr_for(&self, id: uuid::Uuid, uin: String) -> Result<uuid::Uuid> {
+        valid_uin(&uin)?;
+        self.start_mode(Some(id), StartMode::RenewQr(Some(uin)))
+            .await
     }
     pub async fn login_password(
         &self,
@@ -644,6 +714,16 @@ impl Manager {
         uin: &str,
         password: Zeroizing<String>,
     ) -> Result<()> {
+        self.login_password_tracked(id, uin, password)
+            .await
+            .map(drop)
+    }
+    pub async fn login_password_tracked(
+        &self,
+        id: uuid::Uuid,
+        uin: &str,
+        password: Zeroizing<String>,
+    ) -> Result<uuid::Uuid> {
         valid_uin(uin)?;
         check(
             !password.is_empty() && password.len() <= 256 && !password.contains('\0'),
@@ -656,7 +736,11 @@ impl Manager {
         self.start_mode(Some(id), StartMode::Password(credentials))
             .await
     }
-    async fn start_mode(&self, id: Option<uuid::Uuid>, mode: StartMode) -> Result<()> {
+    pub(crate) async fn start_mode(
+        &self,
+        id: Option<uuid::Uuid>,
+        mode: StartMode,
+    ) -> Result<uuid::Uuid> {
         let _op = self.operation.lock().await;
         check(!self.is_closing(), "SERVICE_STOPPING")?;
         let id = {
@@ -672,10 +756,11 @@ impl Manager {
         };
         let a = self.account(Some(id)).await?;
         let mode = match mode {
-            StartMode::Qr if self.record_by_id(id).await?.pending_login => StartMode::RenewQr,
+            StartMode::Qr if self.record_by_id(id).await?.pending_login => StartMode::RenewQr(None),
             other => other,
         };
-        a.start_mode(mode).await?;
+        let attempt = a.start_locked(mode, false).await?;
+        self.unstarted.lock().unwrap().remove(&id);
         if let Err(error) = self.remember_running(id, true).await {
             // Do not leave an accepted but unrecorded account running.
             if let Err(stop_error) = a.stop().await {
@@ -683,7 +768,24 @@ impl Manager {
             }
             return Err(error);
         }
-        Ok(())
+        Ok(attempt)
+    }
+    pub async fn cancel_attempt(&self, id: uuid::Uuid, attempt: uuid::Uuid) -> Result<()> {
+        let _op = self.operation.lock().await;
+        self.record_by_id(id).await?;
+        self.cancel_attempt_locked(id, attempt).await
+    }
+    async fn cancel_attempt_locked(&self, id: uuid::Uuid, attempt: uuid::Uuid) -> Result<()> {
+        // 在与启动相同的操作锁内核对，过期请求不得影响后继任务或其自动恢复记录。
+        let account = self.accounts.lock().await.get(&id).cloned().ok_or(Error {
+            code: "LOGIN_ATTEMPT_CHANGED",
+        })?;
+        check(
+            account.status().await.login_attempt_id == Some(attempt),
+            "LOGIN_ATTEMPT_CHANGED",
+        )?;
+        account.stop_if_offline().await?;
+        self.remember_running(id, false).await
     }
     pub async fn stop(&self, id: Option<uuid::Uuid>) -> Result<()> {
         let _op = self.operation.lock().await;
@@ -962,7 +1064,7 @@ impl Manager {
                 "enabled":r.packet_debug,"recording":false,"error":null,"packets":0,"bytes":0,"pendingPackets":0,"failedPackets":0,
                 "directory":self.store.root.join(r.id.to_string()).join("packet-debug")
             }));
-            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status,"rosterCache":r.roster_cache}));
+            rows.push(json!({"profile":r.profile,"id":r.id,"label":r.label,"uin":if r.pending_login{Value::Null}else{json!(r.uin)},"nickname":status.login_nickname,"uinMasked":mask,"pendingLogin":r.pending_login,"status":status,"hasSession":has_session,"lastLoginAt":view.and_then(|v| v.last_login_at),"device":device,"storageCode":storage_code,"transferSuspended":r.transfer_suspended,"packetDebug":r.packet_debug,"packetDebugStatus":packet_debug_status,"rosterCache":r.roster_cache}));
         }
         json!({"client":selected,"accounts":rows,"selectedAccountId":selected_id,"ownerRole":"client","qqConnectionRole":"client"})
     }

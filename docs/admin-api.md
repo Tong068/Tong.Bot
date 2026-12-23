@@ -18,10 +18,10 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/instances` | GET 安全状态列表；POST `{displayName,profile,deviceName?}` 新建离线实例；最多 3000 个，创建和迁移导入共用此上限 |
 | `/instances/{id}` | PATCH `{displayName?,deviceName?,packetDebug?}`；绑定后禁止修改设备；`packetDebug` 为本账号独立的完整收发包记录开关，默认 `false`，在线修改不重连 |
 | `/instances/{id}/start` | POST 发起真实登录/票据恢复 |
-| `/instances/{id}/password-login` | POST `{"uin":"12345678","password":"..."}`，为离线实例启动 QQ 密码登录。已绑定实例只接受原账号 |
+| `/instances/{id}/password-login` | POST `{"uin":"12345678","password":"..."}`，为未在线实例发起 QQ 密码登录。已绑定实例只接受原账号 |
 | `/instances/{id}/verification` | GET 返回 `{challenge}`。没有待处理验证时 `challenge` 为 `null` |
 | `/instances/{id}/verification` | POST `{id,answer}` 提交当前实例的单次验证结果 |
-| `/instances/{id}/renew-qr` | POST 为已停止的实例重新发起扫码登录；保留原账号、设备与旧票据，新登录成功后更新票据 |
+| `/instances/{id}/renew-qr` | POST 为未在线实例重新发起扫码登录；保留原账号、设备与旧票据，新登录成功后更新票据 |
 | `/instances/{id}/stop` | POST 停止连接并保留恢复票据 |
 | `/instances/{id}/logout` | POST 退出本客户端账号并清理票据 |
 | `/instances/{id}` | DELETE 停止并删除实例及本机数据、关联 OneBot 连接；无需签名服务可用 |
@@ -77,11 +77,19 @@ Mac 和 Linux 密码登录可在 QQ 提供有效新设备确认参数时使用�
 
 同一验证 ID 最多接受一次提交。身份验证最多 180 秒，各步骤使用同一截止时间，QQ 通道可能提前过期。过期、重复、实例或步骤不匹配返回 409，短信重发或再次检查冷却中返回 429，输入格式错误或核对账号不符返回 422。`/stop` 会取消当前登录并使验证失效。
 
-恢复登录返回 `SSO_AUTHENTICATION_MISMATCH`、`LOGIN_QR_REQUIRED` 或 `TONG_SIGN_FRESH_QR_REQUIRED` 时，账号页提供“重新扫码登录”，调用 `/instances/{id}/renew-qr`，不再重复恢复旧登录态。该接口沿用管理会话、同源和 CSRF 校验，不接受正在运行或已迁移挂起的实例。扫码必须使用原绑定账号；取消、过期或登录失败不会删除旧票据，也不会重置设备或 OneBot 连接。认证错误仍保留原错误码，不放宽 SSO 响应校验。
+恢复登录返回 `SSO_AUTHENTICATION_MISMATCH`、`LOGIN_QR_REQUIRED` 或 `TONG_SIGN_FRESH_QR_REQUIRED` 时，账号页提供“重新扫码登录”，调用 `/instances/{id}/renew-qr`，不再重复恢复旧登录态。该接口沿用管理会话、同源和 CSRF 校验，不接受已在线或已迁移挂起的实例。扫码必须使用原绑定账号；取消、过期或登录失败不会删除旧票据，也不会重置设备或 OneBot 连接。认证错误仍保留原错误码，不放宽 SSO 响应校验。
 
 新建实例的 `pendingLogin` 在首次注册和 D2 心跳验证成功前保持 `true`，收到登录票据不代表绑定成功。成功证据单独保存在实例私有目录的 `login-success.json`，不改变票据格式。未完成首次登录但已有票据时，`/start` 和网页重试会重新扫码，而非反复恢复失败票据；失败或停止清理当前二维码并释放本次 QQ 登录占用，设备、消息和 OneBot 配置继续保留。
 
-扫码前不知道 QQ，因此不以历史实例限制登录。扫码识别账号后，仅拒绝该 QQ 已在线（`ACCOUNT_ALREADY_ONLINE`）或另一任务正在登录（`ACCOUNT_LOGIN_IN_PROGRESS`）的情况；同 QQ 的离线、失败和历史实例不会阻止新扫码登录，也不会自动被删除、接管或重置。注册表允许同 QQ 的多个历史记录，按 QQ 调用时优先定位唯一在线实例；若均离线且有多个候选，则仍需明确选择实例。迁移导入的防重复规则保持不变。
+`/start`、`/renew-qr` 和 `/password-login` 以最新发起的手动登录为准。仅 `online=true` 的同一 QQ 受保护（`ACCOUNT_ALREADY_ONLINE`，已知账号时直接返回 409，匿名扫码时在确认后报告）。同一实例仍在扫码、验证、登录或重连时，新请求会先结束旧任务，再启动新任务；旧二维码和验证 ID 不再有效。查看二维码、继续验证和刷新状态不会重启登录。
+
+`/start` 和 `/renew-qr` 可传 `?expectedUin=12345678` 限制本次登录的 QQ。新实例仍独立生成设备，扫码确认与目标不符时返回 `LOGIN_ACCOUNT_MISMATCH`，不会借用其他实例的票据或提前绑定。无目标的新建扫码不传此参数。
+
+启动、重新扫码和密码登录成功受理时返回 `loginAttemptId`（UUID）。实例列表包含同名字段以及 `lastLoginAt`（最近一次验证上线的 Unix 毫秒时间，无记录时为 `null`）。一次登录内的重连保留编号，重新发起登录会更换编号。插件可对 `GET /qr`、`GET/POST /verification`、`POST /stop` 和 `DELETE /instances/{id}` 追加查询参数 `?loginAttemptId=...`；编号过期返回 409 `LOGIN_ATTEMPT_CHANGED`。带编号的停止不打断在线账号。
+
+带编号的删除仅用于回收本次新建、未绑定、无票据、未迁移挂起且没有实例专属 OneBot 配置的临时实例。创建响应另含 `cleanupId`，仅在首次登录未受理时可将该回执作为删除请求的 `loginAttemptId`；一旦受理登录或服务重启就失效。没有有效编号时插件不自动回收；未传编号的人工管理操作保持原语义。
+
+新实例始终使用自己的 ID、协议和设备。密码登录和已有账号在启动时确定 QQ，匿名扫码在确认时确定 QQ。识别到同一 QQ 后，即使协议不同，新任务也会结束尚未上线的旧任务，并取消旧实例的自动恢复；更早发起的扫码即使确认更晚也不会抢回账号。旧实例、票据、消息和 OneBot 配置保留，不复制到新实例。仅按 QQ 查找时优先定位唯一在线实例，多个候选均离线时仍需明确选择实例。迁移导入的防重复规则保持不变。
 
 实例 DTO 的 `packetDebug` 是已保存的账号开关，`packetDebugStatus` 包含 `enabled`、`recording`、`error`、`directory`、`packets`、`bytes`、`pendingPackets`、`failedPackets`（计数为本进程当前 Recorder 生命周期内的值；尚未载入账号时为 0）。开启后记录该账号所有 QQ SSO 主连接原始帧，包括登录、重连、心跳、请求、应答与推送；能解码的响应同时记录完整 body 和 SSO 头字段。Sign / 媒体 HTTP、OneBot 流量不在此范围。数据写入该实例私有目录下 `packet-debug/` 的 JSONL 分卷，不在 DTO、SSE 或普通日志中返回 payload。
 

@@ -234,15 +234,17 @@ function VerificationForm({ challenge, submit, busy }: { challenge: LoginChallen
   </form>;
 }
 
-export function PasswordLogin({ instance, onClose, onQr, refresh }: {
-  instance: InstanceStatus; onClose: () => void; onQr: () => void; refresh: () => Promise<void>;
+export function PasswordLogin({ instance, newLogin, onClose, onQr, refresh }: {
+  instance: InstanceStatus; newLogin: boolean; onClose: () => void; onQr: () => void; refresh: () => Promise<void>;
 }) {
   const [lastUin, setLastUin] = useState('');
   const [challenge, setChallenge] = useState<LoginChallenge | null>(null);
   const [readError, setReadError] = useState('');
   const [revision, setRevision] = useState(0);
   const operation = useOperation();
-  const waiting = instance.connected && waitingForVerification(instance.state);
+  const [editing, setEditing] = useState(newLogin);
+  const tracking = instance.connected && !editing;
+  const waiting = tracking && waitingForVerification(instance.state);
   useEffect(() => {
     setChallenge(null);
     setReadError('');
@@ -280,7 +282,7 @@ export function PasswordLogin({ instance, onClose, onQr, refresh }: {
         {readError && <Notice kind="error">{readError} <button className="small" onClick={() => setRevision(value => value + 1)}>重试</button></Notice>}
         {challenge ? <VerificationForm key={challenge.id} challenge={challenge} submit={submit} busy={operation.busy} /> :
           !readError && <p role="status">正在获取验证信息…</p>}
-      </> : instance.connected ? <p role="status">{stateName(instance.state)}，请稍候…</p> :
+      </> : tracking ? <p role="status">{stateName(instance.state)}，请稍候…</p> :
         <form autoComplete="off" onSubmit={event => {
           event.preventDefault();
           const form = event.currentTarget;
@@ -293,8 +295,10 @@ export function PasswordLogin({ instance, onClose, onQr, refresh }: {
           void operation.run(async () => {
             await api.passwordLogin(instance.id, uin, password);
             await refresh();
+            setEditing(false);
           });
         }}>
+          {instance.connected && <p className="muted">提交后将结束当前登录任务，重新使用密码登录。</p>}
           <Field label="QQ 号" hint={instance.uin ? '此实例只能登录已绑定的 QQ 号。' : undefined}>
             <Input name="uin" autoFocus={!instance.uin && !lastUin} autoComplete="off" inputMode="numeric" pattern="[1-9][0-9]{3,9}" required maxLength={10} disabled={operation.busy}
               readOnly={!!instance.uin} defaultValue={instance.uin || lastUin} placeholder="输入要登录的 QQ 号" />
@@ -310,7 +314,7 @@ export function PasswordLogin({ instance, onClose, onQr, refresh }: {
           </div>
         </form>}
       <Notice kind="error">{operation.error}</Notice>
-      {instance.connected && <div className="form-actions">
+      {tracking && <div className="form-actions">
         <button disabled={operation.busy} onClick={() => void operation.run(async () => {
           await api.command(instance.id, 'stop'); await refresh(); onClose();
         })}>取消登录</button>

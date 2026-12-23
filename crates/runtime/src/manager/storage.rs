@@ -6,6 +6,7 @@ pub(super) struct View {
     pub device: Value,
     pub session_uin: Option<String>,
     pub session_verified: bool,
+    pub last_login_at: Option<u64>,
     pub code: Option<&'static str>,
 }
 #[derive(Clone, PartialEq)]
@@ -70,6 +71,7 @@ fn read(root: &Path, record: &Record) -> Result<View> {
         device: json!({"name":device.device_name,"guidHex":device.device_id,"fingerprint":&fingerprint[..12],"protocolOs":device.protocol_os,"osVersion":device.os_version}),
         session_uin,
         session_verified,
+        last_login_at: None,
         code: None,
     })
 }
@@ -99,7 +101,15 @@ impl Cache {
                             return (record.id, view.clone());
                         }
                         match read(&root, record) {
-                            Ok(view) => {
+                            Ok(mut view) => {
+                                if view.session_verified {
+                                    view.last_login_at = key
+                                        .success
+                                        .as_ref()
+                                        .and_then(|s| s.modified)
+                                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_millis() as u64);
+                                }
                                 cache.insert(record.id, (key, view.clone()));
                                 Ok(view)
                             }
@@ -114,6 +124,7 @@ impl Cache {
                         device: Value::Null,
                         session_uin: None,
                         session_verified: false,
+                        last_login_at: None,
                         code: Some(e.code),
                     }
                 });

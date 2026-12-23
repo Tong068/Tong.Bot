@@ -91,9 +91,8 @@ impl From<Error> for ApiError {
                 | "SIGNING_SERVER_DISCONNECTED"
                 | "SIGNING_SERVER_TIMEOUT" => 503,
                 "SESSION_STORE_BUSY"
-                | "ACCOUNT_ALREADY_RUNNING"
                 | "ACCOUNT_ALREADY_ONLINE"
-                | "ACCOUNT_LOGIN_IN_PROGRESS"
+                | "LOGIN_ATTEMPT_CHANGED"
                 | "LOGIN_CHALLENGE_EXPIRED"
                 | "LOGIN_CHALLENGE_MISMATCH"
                 | "LOGIN_ACCOUNT_MISMATCH"

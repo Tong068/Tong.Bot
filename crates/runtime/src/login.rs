@@ -73,12 +73,8 @@ pub async fn perform(
     )
     .await
 }
-type LoginOwner = (std::sync::Weak<crate::manager::Manager>, uuid::Uuid);
-type OwnedLogin = (
-    Session,
-    Option<crate::remote::Context>,
-    Option<crate::manager::identity::Lease>,
-);
+type LoginOwner = crate::manager::identity::Lease;
+type OwnedLogin = (Session, Option<crate::remote::Context>, Option<LoginOwner>);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn perform_with_identity(
@@ -194,7 +190,7 @@ async fn perform_inner(
         ),
     )
     .await?;
-    let mut permit = None;
+    let mut permit = owner;
     let result=async {
         if let Some(guid)=signer.mac_guid() {device.bind_sdk_guid(store,guid)?;}
         let guid: [u8;16]=hex::decode(&device.device_id).map_err(|_|Error{code:"DEVICE_STATE_INVALID"})?.try_into().map_err(|_|Error{code:"DEVICE_STATE_INVALID"})?;
@@ -228,7 +224,21 @@ async fn perform_inner(
             if conn.idle().await>Duration::from_secs(10){alive(profile,qr_uin,&conn,&device.device_id,started,&mut mode,cancel).await?;}
             let body=login::qr_transport_profile(profile,&login::qr_poll_for_account(profile,&code.signature,qr_uin)?,(core::clock_micros()?/1_000_000) as u32)?;
             let reply=exchange(profile,&conn,&mut signer,&keys,&device.device_id,started,family,qr_uin,0x812,&mut oicq_seq,&mut mode,"qr_poll",&body,cancel).await?;
-            match login::decode_poll_profile(profile,&reply)? {login::Poll::Confirmed{uin,tickets}=>{check((qr_uin==0 || qr_uin==uin) && (expected_uin=="0" || expected_uin==uin.to_string()),"LOGIN_ACCOUNT_MISMATCH")?;if let Some((manager,id))=&owner {let manager=manager.upgrade().ok_or(Error{code:"SERVICE_STOPPING"})?;permit=Some(crate::remote::cancellable(cancel,manager.claim_login(*id,&uin.to_string())).await?);}signer.login_completed(json!({"kind":"qr_confirmed","uin":uin})).await?;break (uin,tickets)},login::Poll::Expired=>{signer.login_completed(json!({"kind":"qr_expired"})).await?;return Err(Error{code:"QR_EXPIRED"})},login::Poll::Cancelled=>{signer.login_completed(json!({"kind":"rejected"})).await?;return Err(Error{code:"QR_CANCELLED"})},login::Poll::Confirmation=>{signer.login_completed(json!({"kind":"qr_waiting"})).await?;login_state(&status,&events,"waiting-for-confirmation","QR_SCANNED").await;},login::Poll::Waiting=>{signer.login_completed(json!({"kind":"qr_waiting"})).await?;}}
+            match login::decode_poll_profile(profile,&reply)? {
+                login::Poll::Confirmed { uin, tickets } => {
+                    let confirmed = uin.to_string();
+                    check((qr_uin == 0 || qr_uin == uin) && (expected_uin == "0" || expected_uin == confirmed), "LOGIN_ACCOUNT_MISMATCH")?;
+                    if let Some(lease) = &mut permit {
+                        crate::remote::cancellable(cancel, lease.confirm(&confirmed)).await?;
+                    }
+                    signer.login_completed(json!({"kind":"qr_confirmed","uin":uin})).await?;
+                    break (uin, tickets);
+                }
+                login::Poll::Expired=>{signer.login_completed(json!({"kind":"qr_expired"})).await?;return Err(Error{code:"QR_EXPIRED"})},
+                login::Poll::Cancelled=>{signer.login_completed(json!({"kind":"rejected"})).await?;return Err(Error{code:"QR_CANCELLED"})},
+                login::Poll::Confirmation=>{signer.login_completed(json!({"kind":"qr_waiting"})).await?;login_state(&status,&events,"waiting-for-confirmation","QR_SCANNED").await;},
+                login::Poll::Waiting=>{signer.login_completed(json!({"kind":"qr_waiting"})).await?;}
+            }
         };
         // Same cold signer, new independently generated login ECDH and TCP connection.
         check(expected_uin == "0" || uin.to_string()==expected_uin,"LOGIN_ACCOUNT_MISMATCH")?;

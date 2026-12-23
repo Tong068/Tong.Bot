@@ -100,7 +100,7 @@ Mac 服务端 next 在 HTTP 回执前已标记 SDK submitted，这是 SDK 本地
 
 ## 数据与管理边界
 
-旧注册表缺 profile 只兼容 Linux，使用前要求已有 device v2/Linux 与 session v1/Linux 字段一致；不接受未知缺省设备格式。新 Mac device v3 保存标签/GUID，session v1 要求显式 Mac profile 和 537403747；账号 profile、设备、票据跨用拒绝，原文件不自动删除或改名。profile 在实例创建后固定，管理更新拒绝该字段。同一 QQ 可以分别绑定 Linux 与 Mac 实例，唯一性按 profile + UIN 检查；同 profile 重复绑定/导入仍拒绝。实例目录、业务入口、OneBot 事件及活动流以 UUID 隔离；对外 self_id 保留真实 QQ 号。仅凭 UIN 查找且存在多个 profile 时返回 ACCOUNT_SELECTION_REQUIRED。此规则允许独立保存两个实例，不保证 QQ 服务端允许它们同时在线。
+旧注册表缺 profile 只兼容 Linux，使用前要求已有 device v2/Linux 与 session v1/Linux 字段一致；不接受未知缺省设备格式。新 Mac device v3 保存标签/GUID，session v1 要求显式 Mac profile 和 537403747；账号 profile、设备、票据跨用拒绝，原文件不自动删除或改名。profile 在实例创建后固定，管理更新拒绝该字段。同一 QQ 可保留多个历史实例，新登录使用指定实例自己的设备和协议，不复用其他实例的票据。已在线的 QQ 不会被替换；尚未上线时，最新手动登录会结束该 QQ 的旧任务，详见[管理 API](admin-api.md)。迁移导入仍按 profile + UIN 防重复。实例目录、业务入口、OneBot 事件及活动流以 UUID 隔离；对外 self_id 保留真实 QQ 号。仅凭 UIN 查找且有多个候选时，优先选择唯一在线实例，否则返回 ACCOUNT_SELECTION_REQUIRED。
 
 导入导出保留原加密文件和内部设备/票据。Mac 迁移需要配对 Tong.sign 持久 SDK 缓存，服务不接受 GUID/token/session 导入；缓存不匹配明确失败。备份与迁移详见 [迁移说明](migration.md)。
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::api_json::ApiJson as Json;
 use axum::{
-    extract::Multipart,
+    extract::{Multipart, Query},
     http::header::{COOKIE, SET_COOKIE},
     middleware::Next,
     routing::patch,
@@ -615,6 +615,7 @@ fn instance_rows(value: &Value) -> Vec<Value> {
         json!({
             "id":row["id"],"displayName":row["label"],"profile":row["profile"],
             "pendingLogin":row["pendingLogin"] == true,
+            "loginAttemptId":status["loginAttemptId"],"lastLoginAt":row["lastLoginAt"],
             "device":{"name":device["name"].as_str().unwrap_or("Unknown"),"model":device["name"].as_str().unwrap_or("Unknown"),"guidHex":device["guidHex"].as_str().unwrap_or(""),"androidId":"","qimei":"","signDeviceId":device["fingerprint"],"bound":row["hasSession"]},
         "uin":row["uin"].as_str().and_then(|value|value.parse::<i64>().ok()).unwrap_or(0),"nickname":row["nickname"].as_str().unwrap_or(""),
             "state":status["state"].as_str().unwrap_or("stopped"),"connected":status["running"] == true,
@@ -660,8 +661,8 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
         .as_str()
         .ok_or(ApiError("SIGN_PROFILE_UNAVAILABLE", 503))?;
     let gate = app.connection_gate.clone().lock_owned().await;
-    let id = manager
-        .add_pending_profile(
+    let (id, receipt) = manager
+        .add_pending_with_receipt(
             input.display_name.trim().into(),
             os,
             (!input.device_name.trim().is_empty()).then(|| input.device_name.trim().to_owned()),
@@ -670,12 +671,13 @@ async fn create_instance(State(app): State<Arc<App>>, body: Bytes) -> ApiResult<
         .await?;
     commit_instance_inheritance(&app, gate, id).await?;
     let status = manager.snapshot().await;
-    Ok(Json(
-        instance_rows(&status)
-            .into_iter()
-            .find(|row| row["id"] == id.to_string())
-            .unwrap_or(Value::Null),
-    ))
+    let mut row = instance_rows(&status)
+        .into_iter()
+        .find(|row| row["id"] == id.to_string())
+        .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))?;
+    // 只在创建响应中返回；不是登录任务编号，不能用来读取或提交验证。
+    row["cleanupId"] = json!(receipt);
+    Ok(Json(row))
 }
 
 async fn inherit_instance_connections(app: &Arc<App>, id: Uuid) -> ApiResult<()> {
@@ -743,38 +745,61 @@ async fn update_instance(
         .map(Json)
         .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))
 }
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartQuery {
+    expected_uin: Option<String>,
+}
 async fn start_instance(
     State(app): State<Arc<App>>,
     Path(id): Path<Uuid>,
+    Query(query): Query<StartQuery>,
 ) -> ApiResult<Json<Value>> {
     let manager = app.manager()?;
     let row = manager.snapshot().await["accounts"]
         .as_array()
         .and_then(|rows| rows.iter().find(|r| r["id"] == id.to_string()).cloned())
         .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))?;
-    if row["pendingLogin"] == true && row["hasSession"] == true {
-        manager.renew_qr(id).await?;
-    } else {
-        manager.start(Some(id), row["hasSession"] != true).await?;
-    }
-    Ok(Json(
-        instance_rows(&manager.snapshot().await)
-            .into_iter()
-            .find(|r| r["id"] == id.to_string())
-            .unwrap(),
-    ))
+    let scan = row["pendingLogin"] == true || row["hasSession"] != true;
+    let attempt = match query.expected_uin {
+        Some(uin) if scan => manager.start_qr_for(id, uin).await?,
+        Some(uin) => {
+            core::check(row["uin"] == uin, "LOGIN_ACCOUNT_MISMATCH")?;
+            manager.start_tracked(id, false).await?
+        }
+        None => manager.start_tracked(id, scan).await?,
+    };
+    started_instance(&manager.snapshot().await, id, attempt)
 }
 async fn renew_instance_qr(
     State(app): State<Arc<App>>,
     Path(id): Path<Uuid>,
+    Query(query): Query<StartQuery>,
 ) -> ApiResult<Json<Value>> {
     let manager = app.manager()?;
-    manager.renew_qr(id).await?;
-    instance_rows(&manager.snapshot().await)
+    let attempt = match query.expected_uin {
+        Some(uin) => manager.start_qr_for(id, uin).await?,
+        None => manager.start_tracked(id, true).await?,
+    };
+    started_instance(&manager.snapshot().await, id, attempt)
+}
+fn started_instance(snapshot: &Value, id: Uuid, attempt: Uuid) -> ApiResult<Json<Value>> {
+    let row = instance_rows(snapshot)
         .into_iter()
         .find(|row| row["id"] == id.to_string())
-        .map(Json)
-        .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))
+        .ok_or(ApiError("ACCOUNT_NOT_FOUND", 404))?;
+    // 返回的快照不能把另一个调用刚创建的任务当成本次任务。
+    core::check(
+        row["loginAttemptId"] == attempt.to_string(),
+        "LOGIN_ATTEMPT_CHANGED",
+    )?;
+    Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AttemptQuery {
+    login_attempt_id: Option<Uuid>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -793,15 +818,21 @@ async fn password_login(
         serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
     let password = Zeroizing::new(input.password);
     drop(body);
-    app.manager()?
-        .login_password(id, &input.uin, password)
+    let attempt = app
+        .manager()?
+        .login_password_tracked(id, &input.uin, password)
         .await?;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"loginAttemptId":attempt})))
 }
 
-async fn verification(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+async fn verification(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AttemptQuery>,
+) -> ApiResult<Json<Value>> {
     let account = app.manager()?.account(Some(id)).await?;
-    Ok(Json(json!({"challenge":account.verification()?})))
+    let challenge = account.verification_for(query.login_attempt_id).await?;
+    Ok(Json(json!({"challenge":challenge})))
 }
 
 #[derive(Deserialize)]
@@ -814,23 +845,29 @@ struct Verify {
 async fn verify(
     State(app): State<Arc<App>>,
     Path(id): Path<Uuid>,
+    Query(query): Query<AttemptQuery>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     core::check(body.len() <= 16384, "INVALID_REQUEST")?;
     let input: Verify =
         serde_json::from_slice(&body).map_err(|_| ApiError("INVALID_REQUEST", 400))?;
-    app.manager()?
-        .account(Some(id))
-        .await?
-        .verify(input.id, input.answer)?;
+    let account = app.manager()?.account(Some(id)).await?;
+    account
+        .verify_for(query.login_attempt_id, input.id, input.answer)
+        .await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn stop_instance(
     State(app): State<Arc<App>>,
     Path(id): Path<Uuid>,
+    Query(query): Query<AttemptQuery>,
 ) -> ApiResult<Json<Value>> {
     let manager = app.manager()?;
-    manager.stop(Some(id)).await?;
+    if let Some(attempt) = query.login_attempt_id {
+        manager.cancel_attempt(id, attempt).await?;
+    } else {
+        manager.stop(Some(id)).await?;
+    }
     Ok(Json(
         instance_rows(&manager.snapshot().await)
             .into_iter()
@@ -854,11 +891,24 @@ async fn logout_instance(
 async fn delete_instance(
     State(app): State<Arc<App>>,
     Path(id): Path<Uuid>,
+    Query(query): Query<AttemptQuery>,
 ) -> ApiResult<Json<Value>> {
     let _gate = app.connection_gate.lock().await;
     let manager = app.manager()?;
     let record = manager.record_by_id(id).await?;
     let old = load_connections(&app)?;
+    if let Some(attempt) = query.login_attempt_id {
+        // 回收不进入人工删除的配置事务。持有连接锁检查配置，操作锁内最终裁定归属；
+        // 只有实例成功回收后才移除运行适配器，拒绝路径没有需要回滚的写入。
+        core::check(
+            !old.iter().any(|row| row.instance_id == id.to_string())
+                && !onebot_net::has_local_connections(&app, &record)?,
+            "LOGIN_ATTEMPT_CHANGED",
+        )?;
+        manager.delete_guarded(id, Some(attempt)).await?;
+        app.adapters.remove(id).await;
+        return Ok(Json(json!({"ok":true})));
+    }
     let next = old
         .iter()
         .filter(|row| row.instance_id != id.to_string())
@@ -1032,14 +1082,14 @@ async fn import_migration(
         .ok_or(ApiError("ACCOUNT_NOT_FOUND", 500))?;
     Ok(Json(row))
 }
-async fn instance_qr(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+async fn instance_qr(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AttemptQuery>,
+) -> ApiResult<Response> {
     let account = app.manager()?.account(Some(id)).await?;
-    let image = match account.qr().await {
-        Ok(qr) => Some(qr.image),
-        Err(error) if error.code == "QR_UNAVAILABLE" => None,
-        Err(error) => return Err(error.into()),
-    };
-    Ok(qr_response(image, account.status().await))
+    let (status, qr) = account.qr_for(query.login_attempt_id).await?;
+    Ok(qr_response(qr.map(|qr| qr.image), status))
 }
 fn qr_response(image: Option<Vec<u8>>, status: tong_runtime::account::Status) -> Response {
     if status.online {

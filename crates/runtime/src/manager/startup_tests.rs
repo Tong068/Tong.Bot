@@ -189,6 +189,7 @@ async fn attach(
             record.uin,
         )
     };
+    let account = Account::for_profile(account, record.profile);
     let account = Account::with_test_peer(account, peer.address);
     let account = Account::with_manager(account, manager.self_ref.clone(), id);
     manager.accounts.lock().await.insert(id, account.clone());
@@ -639,7 +640,7 @@ async fn renew_qr_rejects_running_suspended_and_closing_accounts() {
     wait_status(&account, |s| s.online).await;
     assert_eq!(
         manager.renew_qr(id).await.unwrap_err().code,
-        "ACCOUNT_ALREADY_RUNNING"
+        "ACCOUNT_ALREADY_ONLINE"
     );
     assert!(account.status().await.online);
     manager.stop(Some(id)).await.unwrap();
@@ -877,5 +878,173 @@ async fn qq_online_blocks_a_new_instance_but_offline_history_does_not() {
     drop(manager.claim_login(second, "12345678").await.unwrap());
     assert_eq!(manager.records().await.len(), 2);
     assert!(!manager.record_by_id(first).await.unwrap().pending_login);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_restart_replaces_a_retry_but_invalid_requests_leave_it_running() {
+    let signer = fixture::fixture().await;
+    signer.state.lock().unwrap().unavailable = true;
+    let endpoint = Endpoint::new_tong(&signer.url, "fixture").unwrap();
+    let peer = Peer::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    manager.set_endpoint(endpoint.clone()).await.unwrap();
+    let id = seed(&manager, "12345678", true).await;
+    let account = attach(&manager, id, &endpoint, &peer).await;
+    manager.start(Some(id), false).await.unwrap();
+    wait_status(&account, |s| {
+        s.running && s.code == "SIGNING_SERVER_DISCONNECTED"
+    })
+    .await;
+    let first = manager.login_claims.lock().unwrap().active["12345678"];
+    let previous = account.status().await.login_attempt_id.unwrap();
+    let error = manager
+        .login_password(id, "87654321", Zeroizing::new("test-only".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "LOGIN_ACCOUNT_MISMATCH");
+    assert_eq!(
+        manager.login_claims.lock().unwrap().active["12345678"],
+        first
+    );
+    assert!(account.status().await.running);
+
+    signer.state.lock().unwrap().unavailable = false;
+    manager.start(Some(id), false).await.unwrap();
+    wait_status(&account, |s| s.online).await;
+    assert!(manager.login_claims.lock().unwrap().active["12345678"].0 > first.0);
+    let current = account.status().await.login_attempt_id.unwrap();
+    assert_ne!(previous, current);
+    assert_eq!(
+        manager.cancel_attempt(id, previous).await.unwrap_err().code,
+        "LOGIN_ATTEMPT_CHANGED"
+    );
+    assert_eq!(
+        manager.cancel_attempt(id, current).await.unwrap_err().code,
+        "ACCOUNT_ALREADY_ONLINE"
+    );
+    assert!(
+        manager.snapshot().await["accounts"][0]["lastLoginAt"]
+            .as_u64()
+            .is_some()
+    );
+    assert_eq!(running(&root), vec![id]);
+    assert_eq!(
+        manager.start(Some(id), false).await.unwrap_err().code,
+        "ACCOUNT_ALREADY_ONLINE"
+    );
+    assert!(account.status().await.online);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_linux_login_stops_mac_restore_without_inheriting_its_device_or_tickets() {
+    use crate::core::profile::Profile;
+    // 本地签名端只接收连接，不返回结果，使恢复任务一直处于未上线状态。
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint::new_tong(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "fixture",
+    )
+    .unwrap();
+    let peer = Peer::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    manager.set_endpoint(endpoint.clone()).await.unwrap();
+    let mac = super::login_tests::pending(&manager, "12345678", Profile::Mac).await;
+    super::login_tests::verify(&manager, mac);
+    manager.snapshot().await;
+    let old = attach(&manager, mac, &endpoint, &peer).await;
+    let mac_root = root.join(mac.to_string());
+    let saved = std::fs::read(mac_root.join("session-state.json")).unwrap();
+    manager.remember_running(mac, true).await.unwrap();
+    manager.restore_running().await;
+    let _held = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old.status().await.running && !old.status().await.online);
+
+    let linux = manager
+        .add_pending("Linux".into(), "fixture", None)
+        .await
+        .unwrap();
+    let new = attach(&manager, linux, &endpoint, &peer).await;
+    let linux_root = root.join(linux.to_string());
+    let device = std::fs::read(linux_root.join("device.json")).unwrap();
+    manager
+        .login_password(linux, "12345678", Zeroizing::new("test-only".into()))
+        .await
+        .unwrap();
+    wait_startup_scheduler(&manager).await;
+    assert!(!old.status().await.running);
+    assert_eq!(running(&root), vec![linux]);
+    assert_eq!(
+        std::fs::read(mac_root.join("session-state.json")).unwrap(),
+        saved
+    );
+    assert_eq!(
+        std::fs::read(linux_root.join("device.json")).unwrap(),
+        device
+    );
+    assert!(!linux_root.join("session-state.json").exists());
+    assert_eq!(
+        manager.record_by_id(linux).await.unwrap().profile,
+        Profile::Linux
+    );
+    assert_eq!(
+        manager.record_by_id(mac).await.unwrap().profile,
+        Profile::Mac
+    );
+    if cfg!(feature = "synthetic-peer") {
+        wait_status(&new, |s| !s.running).await;
+        assert_eq!(new.status().await.code, "SYNTHETIC_LOGIN_DISABLED");
+    } else {
+        assert!(new.status().await.running);
+        assert_eq!(
+            manager.login_claims.lock().unwrap().active["12345678"].1,
+            linux
+        );
+    }
+    manager.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_before_registry_refresh_also_protects_against_new_password_and_qr() {
+    let signer = fixture::fixture().await;
+    let endpoint = Endpoint::new_tong(&signer.url, "fixture").unwrap();
+    let peer = Peer::new().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".private/accounts");
+    let manager = Manager::open(&root, Events::new(), false).unwrap();
+    manager.set_endpoint(endpoint.clone()).await.unwrap();
+    let id = seed(&manager, "12345678", true).await;
+    manager.registry.lock().await.accounts[0].pending_login = true;
+    let account = attach(&manager, id, &endpoint, &peer).await;
+    manager.start(Some(id), false).await.unwrap();
+    wait_status(&account, |s| s.online).await;
+    assert!(manager.record_by_id(id).await.unwrap().pending_login);
+    let other = manager
+        .add_pending("new".into(), "fixture", None)
+        .await
+        .unwrap();
+    let error = manager
+        .login_password(other, "12345678", Zeroizing::new("test-only".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "ACCOUNT_ALREADY_ONLINE");
+    let mut qr = manager
+        .begin_login_locked(other, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        qr.confirm("12345678").await.unwrap_err().code,
+        "ACCOUNT_ALREADY_ONLINE"
+    );
+    assert!(account.status().await.online);
+    assert_eq!(running(&root), vec![id]);
     manager.close().await.unwrap();
 }

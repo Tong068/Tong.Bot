@@ -239,7 +239,28 @@ async fn renew_qr_returns_the_updated_instance_without_deleting_it() {
         .await
         .unwrap();
     let before = instance_rows(&manager.snapshot().await).remove(0);
-    let after = renew_instance_qr(State(app.clone()), Path(id))
+    let mismatch = renew_instance_qr(
+        State(app.clone()),
+        Path(id),
+        Query(StartQuery {
+            expected_uin: Some("87654321".into()),
+        }),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!((mismatch.0, mismatch.1), ("LOGIN_ACCOUNT_MISMATCH", 409));
+    assert!(
+        manager
+            .account(Some(id))
+            .await
+            .unwrap()
+            .status()
+            .await
+            .login_attempt_id
+            .is_none()
+    );
+    let after = renew_instance_qr(State(app.clone()), Path(id), Query(StartQuery::default()))
         .await
         .unwrap()
         .0;
@@ -262,10 +283,163 @@ async fn renew_qr_returns_the_updated_instance_without_deleting_it() {
 }
 
 #[test]
-fn qq_online_and_concurrent_login_are_conflicts_not_invalid_instances() {
-    for code in ["ACCOUNT_ALREADY_ONLINE", "ACCOUNT_LOGIN_IN_PROGRESS"] {
-        let error = crate::ApiError::from(core::Error { code });
-        assert_eq!(error.0, code);
-        assert_eq!(error.1, 409);
+fn online_qq_is_a_conflict_not_an_invalid_instance() {
+    let code = "ACCOUNT_ALREADY_ONLINE";
+    let error = crate::ApiError::from(core::Error { code });
+    assert_eq!(error.0, code);
+    assert_eq!(error.1, 409);
+}
+
+#[cfg(feature = "synthetic-peer")]
+#[tokio::test]
+async fn replaced_login_cannot_read_or_cancel_the_new_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_client(Config {
+        private_dir: temp.path().join(".private/attempt"),
+        ui_dir: temp.path().join("web"),
+        log_messages: false,
+        max_requests: 8,
+    })
+    .unwrap();
+    let manager = app.manager().unwrap();
+    manager
+        .set_endpoint(
+            tong_runtime::remote::Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = manager
+        .add_pending("fixture".into(), "fixture", None)
+        .await
+        .unwrap();
+    let first = start_instance(
+        State(app.clone()),
+        Path(id),
+        Query(StartQuery {
+            expected_uin: Some("12345678".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let next = password_login(
+        State(app.clone()),
+        Path(id),
+        Bytes::from_static(br#"{"uin":"12345678","password":"fixture"}"#),
+    )
+    .await
+    .unwrap()
+    .0;
+    let attempt = |row: &Value| {
+        Query(AttemptQuery {
+            login_attempt_id: Some(serde_json::from_value(row["loginAttemptId"].clone()).unwrap()),
+        })
+    };
+    assert_ne!(first["loginAttemptId"], next["loginAttemptId"]);
+    for err in [
+        instance_qr(State(app.clone()), Path(id), attempt(&first))
+            .await
+            .err(),
+        verification(State(app.clone()), Path(id), attempt(&first))
+            .await
+            .err(),
+        verify(
+            State(app.clone()),
+            Path(id),
+            attempt(&first),
+            Bytes::from(
+                json!({"id":Uuid::new_v4(),"answer":{"kind":"sms","code":"012345"}}).to_string(),
+            ),
+        )
+        .await
+        .err(),
+        stop_instance(State(app.clone()), Path(id), attempt(&first))
+            .await
+            .err(),
+        delete_instance(State(app.clone()), Path(id), attempt(&first))
+            .await
+            .err(),
+    ] {
+        let ApiError(code, status) = err.unwrap();
+        assert_eq!((code, status), ("LOGIN_ATTEMPT_CHANGED", 409));
     }
+    let current = instance_rows(&manager.snapshot().await).remove(0);
+    assert_eq!(current["loginAttemptId"], next["loginAttemptId"]);
+    stop_instance(State(app.clone()), Path(id), attempt(&next))
+        .await
+        .unwrap();
+    delete_instance(State(app.clone()), Path(id), attempt(&next))
+        .await
+        .unwrap();
+    assert!(manager.records().await.is_empty());
+    app.close().await.unwrap();
+}
+
+#[cfg(feature = "synthetic-peer")]
+#[tokio::test]
+async fn guarded_recycle_never_rewrites_connections_or_deletes_configured_instances() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = open_client(Config {
+        private_dir: temp.path().join(".private/recycle"),
+        ui_dir: temp.path().join("web"),
+        log_messages: false,
+        max_requests: 8,
+    })
+    .unwrap();
+    let manager = app.manager().unwrap();
+    manager
+        .set_endpoint(
+            tong_runtime::remote::Endpoint::new_tong("http://127.0.0.1:9", "fixture").unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = manager
+        .add_pending("keep".into(), "fixture", None)
+        .await
+        .unwrap();
+    let first = manager.start_tracked(id, true).await.unwrap();
+    let existing: StoredConnection = serde_json::from_value(json!({
+        "id":"keep","name":"保留连接","instanceId":id,"kind":"reverse_ws","enabled":false,
+        "host":"127.0.0.1","port":3000,"url":"ws://127.0.0.1:3000","accessToken":"",
+        "httpSecret":"","heartbeatSeconds":5,"reconnectSeconds":5,
+        "requestTimeoutSeconds":5,"reportSelfMessage":false,"revision":1
+    }))
+    .unwrap();
+    save_connections(&app, std::slice::from_ref(&existing)).unwrap();
+    let config = app.config.private_dir.join("onebot-connections.json");
+    // 保存同一份带空白的 JSON；即使回滚后内容相同，也能检测重新序列化。
+    let mut bytes = std::fs::read(&config).unwrap();
+    bytes.extend_from_slice(b"  \n");
+    std::fs::write(&config, &bytes).unwrap();
+    let delete = |attempt| {
+        delete_instance(
+            State(app.clone()),
+            Path(id),
+            Query(AttemptQuery {
+                login_attempt_id: Some(attempt),
+            }),
+        )
+    };
+    let gate = app.connection_gate.lock().await;
+    let mut stale = std::pin::pin!(delete(first));
+    tokio::select! { biased; _ = &mut stale => panic!("删除绕过了连接锁"), _ = tokio::task::yield_now() => {} }
+    let second = manager.start_tracked(id, true).await.unwrap();
+    drop(gate);
+    for result in [stale.await, delete(second).await] {
+        let error = result.err().unwrap();
+        assert_eq!((error.0, error.1), ("LOGIN_ATTEMPT_CHANGED", 409));
+        assert_eq!(std::fs::read(&config).unwrap(), bytes);
+    }
+    assert!(load_connections(&app).unwrap() == vec![existing]);
+    assert_eq!(
+        manager
+            .account(Some(id))
+            .await
+            .unwrap()
+            .status()
+            .await
+            .login_attempt_id,
+        Some(second)
+    );
+    app.close().await.unwrap();
 }
