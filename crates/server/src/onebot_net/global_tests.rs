@@ -500,3 +500,33 @@ fn offline_transports_do_not_distort_online_global_health() {
     assert_eq!(result["onlineCount"], 1);
     assert_eq!(result["connectedCount"], 1);
 }
+
+#[tokio::test]
+async fn same_qq_switch_closes_only_the_previous_instances_socket() {
+    let (_temp, _, app) = fixture(false).await;
+    let first = add(&app, "12345678", "旧设备").await;
+    let other = add(&app, "23456789", "其他账号").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rows = [shared(&listener)];
+    configure_rows(&app, &first, &rows).await;
+    let (_, mut old) = accept_token(&listener, "shared-token").await;
+    configure_rows(&app, &other, &rows).await;
+    let (_, mut unrelated) = accept_token(&listener, "shared-token").await;
+    let mut next = add(&app, "34567890", "新设备").await;
+    next.uin = first.uin.clone();
+    configure_rows(&app, &next, &rows).await;
+    closed(&mut old).await;
+    let (uin, mut new) = accept_token(&listener, "shared-token").await;
+    assert_eq!(uin, first.uin);
+    action(&mut unrelated, "unrelated").await;
+    action(&mut new, "switched").await;
+    let entries = app.adapters.entries.lock().await;
+    assert_eq!(entries[&first.id].len(), 1);
+    assert!(
+        entries[&first.id]
+            .values()
+            .all(|adapter| adapter.running.is_none())
+    );
+    drop(entries);
+    app.close().await.unwrap();
+}

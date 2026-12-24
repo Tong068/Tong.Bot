@@ -14,6 +14,48 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it.each([false, true])('扫码未完成时可直接获取新二维码，不先发停止请求（已有票据：%s）', async hasTickets => {
+    const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    const qr = vi.spyOn(api, 'qr').mockImplementation(() => new Promise(() => {}));
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'waiting-for-scan', hasTickets }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '二维码' }));
+    expect(command).not.toHaveBeenCalled();
+    const dialog = within(screen.getByRole('dialog'));
+    await act(async () => fireEvent.click(dialog.getByRole('button', { name: hasTickets ? '重新扫码登录' : '重新获取二维码' })));
+    expect(command).toHaveBeenCalledExactlyOnceWith('one', hasTickets ? 'renew-qr' : 'start');
+    expect(qr.mock.calls[0][1]?.aborted).toBe(true);
+  });
+
+  it('等待验证时可以提交新的密码登录，不读取旧验证，也不复用离线 Mac 实例', async () => {
+    const user = userEvent.setup();
+    const login = vi.spyOn(api, 'passwordLogin').mockResolvedValue(undefined);
+    const verification = vi.spyOn(api, 'verification').mockResolvedValue({ challenge: null });
+    const mac = { ...instance, id: 'old', displayName: '旧实例', profile: 'macos-test', uin: 12345678, hasTickets: true };
+    const linux = { ...instance, connected: true, state: 'waiting-for-sms' };
+    render(<Accounts instances={[mac, linux]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    const row = within(screen.getByRole('row', { name: /测试实例/ }));
+    expect(row.getByRole('button', { name: '继续验证' })).toBeEnabled();
+    await user.click(row.getByRole('button', { name: '密码登录' }));
+    const dialog = within(screen.getByRole('dialog'));
+    await user.type(dialog.getByPlaceholderText('输入要登录的 QQ 号'), '12345678');
+    await user.type(dialog.getByLabelText('QQ 密码'), 'test-only');
+    expect(verification).not.toHaveBeenCalled();
+    expect(login).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole('button', { name: '登录 QQ' }));
+    expect(login).toHaveBeenCalledExactlyOnceWith('one', '12345678', 'test-only');
+  });
+
+  it('重连时允许重新登录，上线后不再提供替换操作', async () => {
+    const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
+    const retrying = { ...instance, connected: true, state: 'reconnecting', hasTickets: true };
+    const { rerender } = render(<Accounts instances={[retrying]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '重新登录' })));
+    expect(command).toHaveBeenCalledExactlyOnceWith('one', 'start');
+    rerender(<Accounts instances={[{ ...retrying, online: true, state: 'online-verified' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    expect(screen.getByRole('button', { name: '启动 / 登录' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /密码登录|重新扫码登录/ })).not.toBeInTheDocument();
+  });
+
   it('keeps the bound QQ number and clears the password on failed submission', async () => {
     const user = userEvent.setup();
     const login = vi.spyOn(api, 'passwordLogin').mockRejectedValue(new ApiError(422, 'LOGIN_PASSWORD_INVALID', 'LOGIN_PASSWORD_INVALID'));

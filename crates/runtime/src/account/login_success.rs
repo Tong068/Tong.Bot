@@ -32,10 +32,9 @@ pub(crate) fn verified(root: &std::path::Path, session: &Session) -> Result<bool
 }
 
 pub(crate) fn record(store: &Store, session: &Session) -> Result<()> {
-    if verified(&store.root, session)? {
-        return Ok(());
-    }
-    store.write(
+    // 复用成功记录的修改时间，保持旧文件格式；已有有效证明时，刷新失败不影响上线。
+    let existing = verified(&store.root, session)?;
+    let result = store.write(
         FILE,
         &serde_json::to_vec(&Proof {
             version: 1,
@@ -45,5 +44,10 @@ pub(crate) fn record(store: &Store, session: &Session) -> Result<()> {
             device_name: session.device_name.clone(),
         })
         .unwrap(),
-    )
+    );
+    if existing && let Err(error) = &result {
+        tracing::warn!(operation = "login-time", code = error.code);
+        return Ok(());
+    }
+    result
 }

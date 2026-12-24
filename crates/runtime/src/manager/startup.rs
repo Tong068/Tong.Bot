@@ -174,9 +174,8 @@ impl Manager {
             if account.status().await.running {
                 return Ok(None);
             }
-            // Account::start validates tickets and device binding, including a
-            // pending registry identity whose first login already saved tickets.
-            account.start().await?;
+            // 自动恢复只补空位，不能替换已发起的手动登录。
+            account.start_locked(StartMode::Restore, true).await?;
             Ok::<_, Error>(Some(account))
         }
         .await;

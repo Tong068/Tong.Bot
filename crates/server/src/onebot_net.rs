@@ -175,6 +175,9 @@ fn read_settings(app: &App, record: &Record) -> ApiResult<ConnectionSettings> {
         Saved::Legacy(settings) => Ok([("legacy".into(), settings)].into()),
     }
 }
+pub(super) fn has_local_connections(app: &App, record: &Record) -> ApiResult<bool> {
+    Ok(!read_settings(app, record)?.is_empty())
+}
 fn save_settings(app: &App, record: &Record, connections: &ConnectionSettings) -> ApiResult<()> {
     store::write_private(
         &app.manager()?.root_for(record),
@@ -256,6 +259,28 @@ pub(super) struct Adapters {
     entries: AsyncMutex<HashMap<Uuid, BTreeMap<String, Adapter>>>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
+// 普通掉线保留连接发送离线心跳。仅当同一 QQ 在不同实例完成上线时，
+// 先释放旧实例的运行资源，再启动新连接；旧实例的配置仍然保留。
+async fn release_displaced(
+    entries: &mut HashMap<Uuid, BTreeMap<String, Adapter>>,
+    owners: &HashMap<&str, Uuid>,
+) {
+    if owners.is_empty() {
+        return;
+    }
+    for (id, adapters) in entries {
+        for adapter in adapters.values_mut() {
+            if let Some(running) = adapter.running.take_if(|running| {
+                owners
+                    .get(running.uin.as_str())
+                    .is_some_and(|owner| owner != id)
+            }) {
+                running.stop().await;
+            }
+        }
+    }
+}
+
 impl Adapters {
     pub(super) fn watch(app: &Arc<App>) {
         // Subscribe before inspecting state so a concurrent login cannot be missed.
@@ -281,12 +306,29 @@ impl Adapters {
                 let Ok(manager) = app.manager() else { break };
                 // Index the registry once per pass, not one linear scan (and
                 // one registry lock) for each entry on every tick.
-                let records = manager.records().await;
+                let mut records = manager.records().await;
+                for record in &records {
+                    if record.pending_login && manager.online_generation(record).await.is_some() {
+                        // 一次快照会绑定全部已验证的新实例。
+                        manager.snapshot().await;
+                        records = manager.records().await;
+                        break;
+                    }
+                }
                 inherit_unconfigured_accounts(&app, &records).await;
-                let mut records: HashMap<_, _> = records.into_iter().map(|r| (r.id, r)).collect();
+                let mut owners = HashMap::new();
+                let mut generations = HashMap::new();
+                for record in &records {
+                    if let Some(generation) = online_generation(&app, record).await {
+                        owners.insert(record.uin.as_str(), record.id);
+                        generations.insert(record.id, generation);
+                    }
+                }
                 let mut entries = app.adapters.entries.lock().await;
+                release_displaced(&mut entries, &owners).await;
+                let mut records: HashMap<_, _> = records.into_iter().map(|r| (r.id, r)).collect();
                 for id in entries.keys().copied().collect::<Vec<_>>() {
-                    let Some(mut record) = records.remove(&id) else {
+                    let Some(record) = records.remove(&id) else {
                         if let Some(adapters) = entries.remove(&id) {
                             for adapter in adapters.into_values() {
                                 adapter.stop().await;
@@ -294,22 +336,11 @@ impl Adapters {
                         }
                         continue;
                     };
-                    if record.pending_login && manager.online_generation(&record).await.is_some() {
-                        // Bind the newly authenticated UIN before handshaking;
-                        // this must also work without an open management page.
-                        manager.snapshot().await;
-                        let Ok(bound) = manager.record_by_id(id).await else {
-                            continue;
-                        };
-                        record = bound;
-                    }
                     let adapters = entries.get_mut(&id).unwrap();
                     if adapters.is_empty() {
                         continue;
                     }
-                    // Events only wake the watcher. Verified account identity
-                    // authorizes initial activation, not transport shutdown.
-                    let generation = online_generation(&app, &record).await;
+                    let generation = generations.get(&id).copied();
                     for adapter in adapters.values_mut() {
                         adapter.reconcile(&app, &record, generation).await;
                     }
@@ -698,6 +729,13 @@ async fn configure(
     }
     // The runtime includes shared adapters that are deliberately not duplicated
     // in onebot.json; keep those settings when rolling back a failed change.
+    if generation.is_some() {
+        release_displaced(
+            &mut entries,
+            &HashMap::from([(record.uin.as_str(), record.id)]),
+        )
+        .await;
+    }
     let old = match entries.get(&record.id) {
         Some(adapters) => adapters
             .iter()

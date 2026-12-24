@@ -91,9 +91,8 @@ impl From<Error> for ApiError {
                 | "SIGNING_SERVER_DISCONNECTED"
                 | "SIGNING_SERVER_TIMEOUT" => 503,
                 "SESSION_STORE_BUSY"
-                | "ACCOUNT_ALREADY_RUNNING"
                 | "ACCOUNT_ALREADY_ONLINE"
-                | "ACCOUNT_LOGIN_IN_PROGRESS"
+                | "LOGIN_ATTEMPT_CHANGED"
                 | "LOGIN_CHALLENGE_EXPIRED"
                 | "LOGIN_CHALLENGE_MISMATCH"
                 | "LOGIN_ACCOUNT_MISMATCH"
@@ -324,7 +323,9 @@ async fn boundary(State(app): State<Arc<App>>, mut request: Request, next: Next)
                 return Err(ApiError("ORIGIN_REJECTED", 403));
             }
         }
-        if request.uri().query().is_some() && route != "/admin/api/events" {
+        if request.uri().query().is_some()
+            && !admin::query_supported(&method, &route, request.uri())
+        {
             return Err(ApiError("QUERY_UNSUPPORTED", 400));
         }
         if method == "POST"

@@ -317,6 +317,11 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool, blocked: bool) {
         .add_pending_profile("scan".into(), "fixture", None, core::profile::Profile::Mac)
         .await
         .unwrap();
+    // 扫码发起在先，确认回包晚于另一实例的新登录。
+    let scan = manager
+        .begin_login_locked(scan_id, None, false)
+        .await
+        .unwrap();
     let occupied = if blocked {
         Some(
             manager
@@ -532,17 +537,13 @@ async fn mac_qr_a1_driver(tag8_shape: bool, renew: bool, blocked: bool) {
             Arc::new(std::sync::Mutex::new(crate::account::Status::default())),
             &address,
             || login::derive_keys(&[1; 24]),
-            if blocked {
-                Some((Arc::downgrade(&manager), scan_id))
-            } else {
-                None
-            },
+            Some(scan),
         ),
     )
     .await
     .unwrap();
     if blocked {
-        assert_eq!(result.err().unwrap().code, "ACCOUNT_LOGIN_IN_PROGRESS");
+        assert_eq!(result.err().unwrap().code, "ABORTED");
         assert!(store.read("session-state.json").unwrap().is_none());
         assert!(f.state.lock().unwrap().closed);
         let commands = peer.await.unwrap();
