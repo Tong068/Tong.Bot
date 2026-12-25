@@ -37,6 +37,14 @@ impl Fixture {
         );
         headers
     }
+    async fn snapshot(&self) -> Value {
+        let response = crate::api_json::CONTEXT
+            .scope(("fixture".into(), 4 << 20), logs(State(self.app.clone())))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
     async fn stream(&self, after: u64, id: Option<&str>) -> BodyDataStream {
         let mut query = HashMap::from([("after".into(), after.to_string())]);
         if let Some(id) = id {
@@ -106,7 +114,8 @@ async fn first_connection_is_live_only_and_first_real_event_is_not_consumed() {
     assert_eq!(event["sequence"], 2);
     assert_eq!(event["kind"], "qq_log");
     assert!(raw.contains(&format!("id: {}:2", fixture.app.events.stream_id())));
-    let snapshot = logs(State(fixture.app.clone())).await.0;
+    let snapshot = fixture.snapshot().await;
+    assert_eq!(event["data"], event["log"]);
     assert_eq!(snapshot[0], event["data"]);
     assert_eq!(snapshot[0]["summary"], "收到消息（正文未记录）");
     assert!(snapshot[0]["eventId"].is_string());
@@ -339,7 +348,7 @@ async fn log_snapshot_is_bounded_and_does_not_claim_to_recover_all_events() {
         fixture.app.events.publish("message", json!({"text":null}));
     }
     fixture.app.events.publish("account", json!({}));
-    let snapshot = logs(State(fixture.app.clone())).await.0;
+    let snapshot = fixture.snapshot().await;
     assert_eq!(
         snapshot.as_array().unwrap().len(),
         tong_runtime::logging::LOG_CAPACITY
@@ -363,7 +372,7 @@ async fn account_and_outgoing_logs_share_snapshot_identity_without_changing_even
     assert_eq!(event["kind"], "account");
     assert_eq!(event["log"]["level"], "WARN");
     assert_eq!(event["log"]["account"], 123456);
-    assert_eq!(logs(State(fixture.app.clone())).await.0[0], event["log"]);
+    assert_eq!(fixture.snapshot().await[0], event["log"]);
     account.publish(
         "message-send",
         json!({"delivery":"unknown","requestId":"request","code":"REQUEST_TIMEOUT","text":null}),
@@ -371,5 +380,54 @@ async fn account_and_outgoing_logs_share_snapshot_identity_without_changing_even
     let event = next(&mut stream).await.1;
     assert_eq!(event["kind"], "message-send");
     assert_eq!(event["log"]["direction"], "out");
-    assert_eq!(logs(State(fixture.app.clone())).await.0[1], event["log"]);
+    assert_eq!(fixture.snapshot().await[1], event["log"]);
+}
+
+#[tokio::test]
+#[ignore = "合成日志快照基准，使用 release 构建单独运行"]
+async fn log_snapshot_profile() {
+    let fixture = Fixture::new().await;
+    let app = &fixture.app;
+    for n in 0..tong_runtime::logging::LOG_CAPACITY {
+        app.events.publish(
+            "message",
+            json!({"accountId":"one","text":format!("{n}:{}", "x".repeat(1024))}),
+        );
+    }
+    let mut samples = Vec::new();
+    for round in 0..6 {
+        let start = Instant::now();
+        let response = crate::api_json::CONTEXT
+            .scope(("fixture".into(), 16 << 20), async {
+                logs(State(app.clone())).await.into_response()
+            })
+            .await;
+        let body = to_bytes(response.into_body(), 16 << 20).await.unwrap();
+        let elapsed = start.elapsed().as_micros();
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), tong_runtime::logging::LOG_CAPACITY);
+        assert_eq!(rows[0]["streamId"], app.events.stream_id());
+        if round > 0 {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    println!("日志快照耗时（微秒）：{samples:?}");
+}
+
+#[tokio::test]
+async fn snapshot_limit_discards_partial_array_and_retains_request_identity() {
+    let fixture = Fixture::new().await;
+    fixture
+        .app
+        .events
+        .publish("message", json!({"text":"不可泄漏的半截响应"}));
+    let response = crate::api_json::CONTEXT
+        .scope(("snapshot-id".into(), 64), logs(State(fixture.app.clone())))
+        .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["requestId"], "snapshot-id");
+    assert_eq!(value["error"]["code"], "HTTP_RESPONSE_LIMIT");
 }

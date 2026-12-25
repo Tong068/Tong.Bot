@@ -1,5 +1,8 @@
-import { useEffect, useId, useState } from 'react';
-import { Download, KeyRound, Trash2, Pencil, Play, Plus, QrCode, RefreshCw, RotateCcw, Square, Upload, Users } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, KeyRound, Trash2, Pencil, Play, Plus, QrCode, RefreshCw, RotateCcw, Search, Square, Upload } from 'lucide-react';
+import { AccountBatch } from './AccountBatch';
+import { inQrPhase, needsQrLogin, requiresQrLogin, signMissing } from './accountActions';
+export { signMissing } from './accountActions';
 import { PasswordLogin, waitingForVerification } from './PasswordLogin';
 import { api, ApiError, download, errorText, statusError } from './api';
 import { Badge, Empty, Field, Modal, Notice, useOperation } from './ui';
@@ -10,30 +13,60 @@ export { stateName } from './display';
 export function deviceEditable(instance: InstanceStatus) {
   return !instance.device.bound && !instance.online && !instance.connected && ['offline', 'stopped', 'logged_out', 'error'].includes(instance.state);
 }
-export function signMissing(instance: InstanceStatus, nodes: NodeStatus[]) {
-  return instance.signConfigured === false || /SIGN.*(NOT_CONFIGURED|MISSING)|SIGN_NOT_SET/i.test(instance.error ?? '') || nodes.some(node => /sign/i.test(String(node.kind ?? node.type ?? node.id ?? '')) && node.configured === false);
-}
-function requiresQrLogin(code?: string | null) {
-  return ['SSO_AUTHENTICATION_MISMATCH', 'LOGIN_QR_REQUIRED', 'TONG_SIGN_FRESH_QR_REQUIRED', 'EASY_LOGIN_A1_MISSING', 'QR_EXISTING_OWNER_STATE', 'QR_EXPIRED', 'QR_CANCELLED'].includes(code ?? '');
-}
-function inQrPhase(instance: InstanceStatus) {
-  return ['fetching-qr', 'waiting-for-scan', 'waiting-for-confirmation'].includes(instance.state);
-}
-function needsQrLogin(instance: InstanceStatus) {
-  return requiresQrLogin(instance.error) || (instance.hasTickets && (instance.pendingLogin === true || inQrPhase(instance)));
-}
+const pageSize = 20;
+const filters = { all: '全部', online: '在线', offline: '未在线', pending: '待验证', error: '异常' };
+type AccountFilter = keyof typeof filters;
+
 function loginLabel(instance: InstanceStatus) {
   if (needsQrLogin(instance)) return '重新扫码登录';
   if (!instance.connected || instance.online) return '启动 / 登录';
   return instance.hasTickets ? '重新登录' : '重新扫码登录';
 }
 export function Accounts({ instances, nodes, refresh, loading, unavailable = false, initialAccount = '', sign }: { instances: InstanceStatus[]; nodes: NodeStatus[]; refresh: () => Promise<void>; loading: boolean; unavailable?: boolean; initialAccount?: string; sign?: SignStatus | null }) {
-  const [search, setSearch] = useState(initialAccount); const [only, setOnly] = useState('all');
+  const [search, setSearch] = useState(initialAccount);
+  const [only, setOnly] = useState<AccountFilter>('all');
+  const [page, setPage] = useState(1);
+  const [checked, setChecked] = useState(new Set<string>());
+  const toolbar = useRef<HTMLDivElement>(null);
   const [modal, setModal] = useState<{ mode: 'create' | 'edit' | 'qr' | 'password' | 'verify' | 'export' | 'import' | 'stop' | 'delete'; id?: string; renew?: boolean } | null>(null);
   const [starting, setStarting] = useState<string | null>(null); const [startError, setStartError] = useState('');
   const [success, setSuccess] = useState(''); const op = useOperation();
   const selected = instances.find(item => item.id === modal?.id);
-  const filtered = instances.filter(item => (only === 'all' || (only === 'online' ? item.online : !item.online)) && `${item.displayName} ${item.nickname} ${item.uin} ${item.id}`.toLowerCase().includes(search.toLowerCase()));
+  const groups = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const all = instances.filter(item => `${item.displayName} ${item.nickname} ${item.uin || ''} ${item.id} ${item.device.name}`.toLowerCase().includes(query));
+    return {
+      all, online: all.filter(item => item.online), offline: all.filter(item => !item.online),
+      pending: all.filter(item => !item.online && !item.transferSuspended && (inQrPhase(item) || waitingForVerification(item.state) || needsQrLogin(item))),
+      error: all.filter(item => item.error || item.state === 'error' || item.packetDebugStatus?.error || signMissing(item)),
+    };
+  }, [instances, search]);
+  const filtered = groups[only];
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const current = Math.min(page, pageCount);
+  const rows = filtered.slice((current - 1) * pageSize, current * pageSize);
+  const chosen = useMemo(() => unavailable ? [] : filtered.filter(item => checked.has(item.id)), [checked, filtered, unavailable]);
+  const pageSelected = rows.filter(item => checked.has(item.id)).length;
+  useEffect(() => {
+    if (page !== current) setPage(current);
+    if (checked.size !== chosen.length) setChecked(new Set(chosen.map(item => item.id)));
+  }, [page, current, checked, chosen]);
+  function filter(query: string, status: AccountFilter) {
+    setSearch(query); setOnly(status); setPage(1); setChecked(new Set());
+  }
+  function select(items: InstanceStatus[], value: boolean) {
+    setChecked(previous => {
+      const next = new Set(previous);
+      for (const item of items) {
+        if (value) next.add(item.id); else next.delete(item.id);
+      }
+      return next;
+    });
+  }
+  function goToPage(next: number) {
+    setPage(next);
+    toolbar.current?.scrollIntoView({ block: 'start' });
+  }
   const start = (id: string, renew = false) => void op.run(async () => {
     setStarting(id); setStartError(''); setModal({ mode: 'qr', id, renew });
     try { await api.command(id, renew ? 'renew-qr' : 'start'); setStarting(null); await refresh(); }
@@ -48,12 +81,45 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
   });
   const done = async (message: string) => { setModal(null); setSuccess(message); await refresh(); };
   return <>
-    <div className="page-heading"><div><h1 id="page-title" tabIndex={-1}>账号与实例</h1><p>在线 {unavailable ? '— / —' : `${instances.filter(i => i.online).length} / ${instances.length}`} · 管理登录与设备</p></div><div className="actions"><button onClick={() => setModal({ mode: 'import' })}><Upload size={17} />导入登录态</button><button className="primary" onClick={() => setModal({ mode: 'create' })}><Plus size={18} />创建实例</button></div></div>
+    <div className="page-heading">
+      <div><h1 id="page-title" tabIndex={-1}>账号与实例</h1><p>在线 {unavailable ? '— / —' : `${instances.filter(i => i.online).length} / ${instances.length}`} · 管理登录与设备</p></div>
+      <div className="actions">
+        <button disabled={op.busy} onClick={() => setModal({ mode: 'import' })}><Upload size={17} />导入登录态</button>
+        <button disabled={op.busy} className="primary" onClick={() => setModal({ mode: 'create' })}><Plus size={18} />创建实例</button>
+      </div>
+    </div>
     <Notice kind="success">{success}</Notice><Notice kind="error">{op.error}</Notice>
-    <div className="toolbar"><Field label="查找账号"><input type="search" value={search} placeholder="名称、QQ 号或实例 ID" onChange={e => setSearch(e.target.value)} /></Field><Field label="账号状态"><select value={only} onChange={e => setOnly(e.target.value)}><option value="all">全部账号</option><option value="online">在线</option><option value="offline">未在线</option></select></Field><button disabled={loading} onClick={() => void refresh()}><RefreshCw size={16} />刷新</button><span className="count">{unavailable ? '—' : filtered.length} 个实例</span></div>
-    {loading && !instances.length ? <div className="loading">正在载入账号…</div> : unavailable ? <Empty title="账号数据暂不可用">请重试读取账号，恢复后会自动显示最新状态。</Empty> : !filtered.length ? <Empty title={instances.length ? '没有符合条件的账号' : '创建你的第一个实例'}>{instances.length ? '调整搜索或状态筛选后重试。' : '选择 QQ 协议和设备名称，创建后可用手机 QQ 扫码或账号密码登录。'}</Empty> :
-      <div className="table-container" role="region" aria-label="账号与实例列表" tabIndex={0}><table className="account-table"><caption className="sr-only">账号连接与认证状态</caption><thead><tr>{['账号', 'QQ 连接', '签名 / 认证', 'OneBot', '协议 / 设备', '操作'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{filtered.map(item => <tr key={item.id}>
-        <th scope="row"><div className="account-cell"><span className="account-avatar" aria-hidden="true">{(item.nickname || item.displayName).slice(0, 1)}</span><span><strong>{item.displayName}</strong><small>{item.uin ? `${item.nickname || 'QQ'} · ${item.uin}` : '尚未绑定 QQ'}</small></span></div>{item.error && <p className="row-error">{statusError(item.error)}</p>}</th>
+    <div className="account-toolbar" ref={toolbar}>
+      <div className="account-filters" role="group" aria-label="账号状态">
+        {(Object.keys(filters) as AccountFilter[]).map(key => <button key={key} disabled={op.busy} aria-pressed={only === key}
+          onClick={() => { if (key !== only) filter(search, key); }}>
+          {filters[key]}<span>{unavailable ? '—' : groups[key].length}</span>
+        </button>)}
+      </div>
+      <label className="account-search"><Search size={16} /><input aria-label="查找账号" type="search" value={search} disabled={op.busy}
+        placeholder="名称、QQ 号、设备或实例 ID" onChange={e => filter(e.target.value, only)} /></label>
+      <button disabled={loading || op.busy} onClick={() => void refresh()}><RefreshCw size={16} />刷新</button>
+    </div>
+    <AccountBatch instances={instances} selected={chosen} nodes={nodes} op={op} refresh={refresh} onFinish={retry => { setChecked(retry); setSuccess(''); }}>
+      {!unavailable && rows.length > 0 && <>
+        <label className="check"><input type="checkbox" disabled={op.busy} checked={pageSelected === rows.length}
+          ref={el => { if (el) el.indeterminate = pageSelected > 0 && pageSelected < rows.length; }}
+          onChange={e => select(rows, e.target.checked)} />{pageCount > 1 ? '全选本页' : '全选当前结果'}</label>
+        <strong aria-live="polite">已选 {chosen.length} 个</strong>
+        {pageCount > 1 && chosen.length < filtered.length && <button className="small" disabled={op.busy} onClick={() => select(filtered, true)}>全选 {filtered.length} 个结果</button>}
+        {chosen.length > 0 && <button className="small" disabled={op.busy} onClick={() => setChecked(new Set())}>清空选择</button>}
+      </>}
+    </AccountBatch>
+    {loading && !instances.length ? <div className="loading">正在载入账号…</div> : unavailable ? <Empty title="账号数据暂不可用">请重试读取账号，恢复后会自动显示最新状态。</Empty> : !filtered.length ? <Empty title={instances.length ? '没有符合条件的账号' : '创建你的第一个实例'}>{instances.length ? <button className="small" disabled={op.busy} onClick={() => filter('', 'all')}>清除筛选</button> : '选择 QQ 协议和设备名称，创建后可用手机 QQ 扫码或账号密码登录。'}</Empty> :
+      <div className="table-container" role="region" aria-label="账号与实例列表" tabIndex={0}><table className="account-table"><caption className="sr-only">账号连接与认证状态</caption><thead><tr>{['账号', 'QQ 连接', '签名 / 认证', 'OneBot', '协议 / 设备', '操作'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{rows.map(item => <tr key={item.id} data-selected={checked.has(item.id)}>
+        <th scope="row">
+          <label className="account-cell">
+            <input type="checkbox" aria-label={`选择 ${item.displayName}`} checked={checked.has(item.id)} disabled={op.busy} onChange={e => select([item], e.target.checked)} />
+            <span className="account-avatar" aria-hidden="true">{(item.nickname || item.displayName).slice(0, 1)}</span>
+            <span><strong>{item.displayName}</strong><small>{item.uin ? `${item.nickname || 'QQ'} · ${item.uin}` : '尚未绑定 QQ'}</small></span>
+          </label>
+          {item.error && <p className="row-error">{statusError(item.error)}</p>}
+        </th>
         <td data-label="QQ 连接"><Badge tone={item.transferSuspended ? 'warn' : item.online ? 'good' : item.error ? 'bad' : 'neutral'}>{item.transferSuspended ? '迁移已导出' : stateName(item.state)}</Badge><small>{item.transferSuspended ? '本机登录已暂停' : item.online ? '已登录' : item.connected ? '已连接 · 未登录' : '未连接'}</small>{item.packetDebug && <small><Badge tone={item.packetDebugStatus?.error ? 'bad' : 'warn'}>{item.packetDebugStatus?.error ? 'Debug 记录异常' : item.packetDebugStatus?.recording ? 'Debug 记录中' : 'Debug 已启用'}</Badge></small>}</td>
         <td data-label="签名 / 认证"><Badge tone={item.signHealthy ? 'good' : signMissing(item, nodes) ? 'warn' : 'neutral'}>{signMissing(item, nodes) ? '配置缺失' : item.signState === 'checking' ? '检测中' : item.signHealthy ? '健康' : '未就绪'}</Badge><small>{item.tokenReady ? '认证就绪' : '认证未就绪'} · {item.hasTickets ? '有票据' : '无票据'}</small></td>
         <td data-label="OneBot"><a href={`#nodes?${new URLSearchParams({ account: item.id })}`}><Badge tone={item.oneBotAvailable ? 'good' : 'neutral'}>{item.oneBotState || '未报告'}</Badge></a></td>
@@ -69,8 +135,23 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
               <KeyRound size={15} />密码登录
             </button>}
           {item.hasTickets && !needsQrLogin(item) && !item.online && <button className="small" disabled={op.busy || signMissing(item, nodes)} onClick={() => start(item.id, true)}><QrCode size={16} />重新扫码登录</button>}
-          {signMissing(item, nodes) && <a className="small" href="#settings">配置签名后启动</a>}<button className="small" onClick={() => { setStartError(''); setModal({ mode: 'qr', id: item.id, renew: needsQrLogin(item) }); }}><QrCode size={16} />二维码</button><button className="small" onClick={() => setModal({ mode: 'edit', id: item.id })}><Pencil size={15} />配置</button><button className="small" onClick={() => setModal({ mode: 'export', id: item.id })}><Download size={15} />导出</button><button className="small" disabled={['offline', 'stopped'].includes(item.state)} onClick={() => setModal({ mode: 'stop', id: item.id })}><Square size={14} />停止</button></>}<button className="small danger-text" disabled={op.busy} onClick={() => setModal({ mode: 'delete', id: item.id })}><Trash2 size={15} />删除</button></div></td>
+          {signMissing(item, nodes) && <a className="small" href="#settings">配置签名后启动</a>}
+          <button className="small" disabled={op.busy} onClick={() => { setStartError(''); setModal({ mode: 'qr', id: item.id, renew: needsQrLogin(item) }); }}><QrCode size={16} />二维码</button>
+          <button className="small" disabled={op.busy} onClick={() => setModal({ mode: 'edit', id: item.id })}><Pencil size={15} />配置</button>
+          <button className="small" disabled={op.busy} onClick={() => setModal({ mode: 'export', id: item.id })}><Download size={15} />导出</button>
+          <button className="small" disabled={op.busy || ['offline', 'stopped'].includes(item.state)} onClick={() => setModal({ mode: 'stop', id: item.id })}><Square size={14} />停止</button>
+        </>}
+          <button className="small danger-text" disabled={op.busy} onClick={() => setModal({ mode: 'delete', id: item.id })}><Trash2 size={15} />删除</button>
+        </div></td>
       </tr>)}</tbody></table></div>}
+    {!unavailable && pageCount > 1 && <nav aria-label="账号分页" className="account-pages">
+      <span className="count">{(current - 1) * pageSize + 1}–{(current - 1) * pageSize + rows.length} / {filtered.length}</span>
+      <button className="icon-button" aria-label="上一页" disabled={current === 1 || op.busy} onClick={() => goToPage(current - 1)}><ChevronLeft size={16} /></button>
+      <select aria-label="跳转页码" value={current} disabled={op.busy} onChange={e => goToPage(Number(e.target.value))}>
+        {Array.from({ length: pageCount }, (_, i) => <option key={i} value={i + 1}>第 {i + 1} / {pageCount} 页</option>)}
+      </select>
+      <button className="icon-button" aria-label="下一页" disabled={current === pageCount || op.busy} onClick={() => goToPage(current + 1)}><ChevronRight size={16} /></button>
+    </nav>}
     {modal?.mode === 'create' && <InstanceEditor sign={sign} onClose={() => setModal(null)} onDone={() => done('实例已创建，可以启动登录。')} />}
     {modal?.mode === 'edit' && selected && <InstanceEditor sign={sign} instance={selected} onClose={() => setModal(null)} onDone={() => done('实例配置已保存。')} />}
     {selected && (modal?.mode === 'password' || modal?.mode === 'verify' || modal?.mode === 'qr') && (

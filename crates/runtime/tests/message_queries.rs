@@ -26,7 +26,7 @@ fn schema_version(conn: &Connection) -> u32 {
 fn lookup_plans_seek_both_keys_without_scanning_or_sorting_history() {
     let (_temp, root, _owner) = fixture();
     let mut conn = Connection::open(root.join("messages.sqlite")).unwrap();
-    assert_eq!(schema_version(&conn), 2);
+    assert_eq!(schema_version(&conn), 3);
     {
         let tx = conn.transaction().unwrap();
         for seq in 1..=512 {
@@ -103,7 +103,7 @@ fn version_one_migration_preserves_ids_and_does_not_rerun_latest_backfill() {
         CREATE TRIGGER forbid_latest_backfill BEFORE INSERT ON latest_messages BEGIN SELECT RAISE(ABORT,'unexpected backfill'); END;").unwrap();
     owner.close_idle();
     assert_eq!(messages::get(&root, id).unwrap(), before);
-    assert_eq!(schema_version(&conn), 2);
+    assert_eq!(schema_version(&conn), 3);
     assert_eq!(
         conn.query_row(
             "SELECT id FROM latest_messages WHERE kind='group' AND peer=9",
@@ -120,7 +120,7 @@ fn version_one_migration_preserves_ids_and_does_not_rerun_latest_backfill() {
     // Reopening a migrated database performs no DDL/backfill either.
     owner.close_idle();
     assert_eq!(messages::get(&root, id).unwrap(), before);
-    assert_eq!(schema_version(&conn), 2);
+    assert_eq!(schema_version(&conn), 3);
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn version_zero_migration_backfills_latest_and_adds_lookup_indexes() {
         messages::recent_local(&root, 10).unwrap()[0]["lastestMsg"]["message_id"],
         77
     );
-    assert_eq!(schema_version(&conn), 2);
+    assert_eq!(schema_version(&conn), 3);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('messages_group_sequence','messages_observed_user')", [], |r| r.get::<_, u32>(0)).unwrap(), 2);
 }
 
@@ -184,7 +184,7 @@ fn failed_index_migration_rolls_back_all_indexes_and_can_be_retried() {
     )
     .unwrap();
     assert_eq!(messages::get(&root, 1).unwrap()["message_id"], 1);
-    assert_eq!(schema_version(&conn), 2);
+    assert_eq!(schema_version(&conn), 3);
 }
 
 #[test]
@@ -336,5 +336,105 @@ fn observed_user_retains_nickname_predicate_order_and_account_isolation() {
     assert_eq!(
         messages::observed(&root, "user", 0, 42).unwrap_err().code,
         "CONTACT_NOT_OBSERVED"
+    );
+}
+
+#[test]
+fn version_two_migration_is_atomic_and_keeps_observed_contact_order() {
+    let (_temp, root, owner) = fixture();
+    let mut row = event("group", 1, 42, 100, json!("旧昵称"));
+    row["group_name"] = json!("群名");
+    let saved = messages::insert(&root, "first", row.clone(), 9)
+        .unwrap()
+        .unwrap();
+    row["sender"]["nickname"] = json!("新昵称");
+    row["group_name"] = Value::Null;
+    messages::insert(&root, "second", row.clone(), 9).unwrap();
+    row["sender"]["nickname"] = json!("其他群");
+    messages::insert(&root, "other", row, 10).unwrap();
+    messages::remember_identity(&root, "u_one", 42).unwrap();
+    owner.close_idle();
+    let conn = Connection::open(root.join("messages.sqlite")).unwrap();
+    // 在最后一个索引处制造命名冲突，验证前面的 DDL 也回滚。
+    conn.execute_batch("DROP INDEX identities_uin; DROP INDEX media_name_kind; DROP INDEX media_md5_kind;
+        CREATE TABLE media_md5_kind(x); PRAGMA user_version=2;
+        CREATE TRIGGER no_backfill BEFORE INSERT ON latest_messages BEGIN SELECT RAISE(ABORT,'backfill'); END;").unwrap();
+    assert_eq!(
+        messages::uid_for(&root, 42).unwrap_err().code,
+        "MESSAGE_INDEX_IO"
+    );
+    assert_eq!(schema_version(&conn), 2);
+    let count = || {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN
+        ('identities_uin','media_name_kind','media_md5_kind')",
+            [],
+            |r| r.get::<_, u32>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(), 0);
+    conn.execute_batch("DROP TABLE media_md5_kind").unwrap();
+    assert_eq!(messages::uid_for(&root, 42).unwrap(), "u_one");
+    assert_eq!(schema_version(&conn), 3);
+    assert_eq!(count(), 3);
+    assert_eq!(
+        messages::observed(&root, "member", 9, 42).unwrap()["nickname"],
+        "新昵称"
+    );
+    assert_eq!(
+        messages::observed(&root, "group", 9, 0).unwrap()["group_name"],
+        "群名"
+    );
+    assert_eq!(
+        messages::get(&root, saved["message_id"].as_i64().unwrap()).unwrap(),
+        messages::data(saved)
+    );
+    messages::remember_identity(&root, "u_two", 42).unwrap();
+    assert_eq!(
+        messages::uid_for(&root, 42).unwrap_err().code,
+        "MENTION_UID_REQUIRED"
+    );
+}
+
+#[test]
+fn media_lookup_prefers_exact_id_and_counts_distinct_aliases_within_kind() {
+    let (_temp, root, _owner) = fixture();
+    let save = |id: &str, kind: &str, name: &str, md5: &str| {
+        let row = serde_json::from_value(json!({"id":id,"kind":kind,"name":name,"md5":md5,
+            "size":1,"sha1":"","index":[1],"info":[],"url":""}))
+        .unwrap();
+        messages::save_resource(&root, &row).unwrap();
+    };
+    save("one", "file", "abc", "abc");
+    assert_eq!(messages::resource(&root, "abc", None).unwrap().id, "one");
+    assert_eq!(messages::resource(&root, "ABC", None).unwrap().id, "one");
+    save("two", "image", "abc", "def");
+    assert_eq!(
+        messages::resource(&root, "abc", None).unwrap_err().code,
+        "MEDIA_ID_AMBIGUOUS"
+    );
+    assert_eq!(
+        messages::resource(&root, "abc", Some("file")).unwrap().id,
+        "one"
+    );
+    save("abc", "image", "other", "aaa");
+    assert_eq!(messages::resource(&root, "abc", None).unwrap().id, "abc");
+    assert_eq!(
+        messages::resource(&root, "abc", Some("file")).unwrap().id,
+        "one"
+    );
+    assert_eq!(
+        messages::resource(&root, "abc", Some("video"))
+            .unwrap_err()
+            .code,
+        "MEDIA_NOT_FOUND"
+    );
+    save("two", "file", "second", "ABC");
+    assert_eq!(
+        messages::resource(&root, "abc", Some("file"))
+            .unwrap_err()
+            .code,
+        "MEDIA_ID_AMBIGUOUS"
     );
 }

@@ -10,6 +10,8 @@ use std::path::Path;
 mod database;
 use database::open;
 pub use database::{Database, reap_idle, run};
+mod lookups;
+pub use lookups::{observed, resource, uid_for};
 mod operations;
 mod recall;
 mod recent;
@@ -26,7 +28,7 @@ fn db_error(_: rusqlite::Error) -> Error {
     }
 }
 fn initialize(conn: &Connection) -> Result<()> {
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(db_error)?;
@@ -49,7 +51,6 @@ fn initialize(conn: &Connection) -> Result<()> {
         id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 2147483647),
         identity TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, peer INTEGER NOT NULL,
         timestamp INTEGER NOT NULL, event TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS identities(uid TEXT PRIMARY KEY,uin INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS message_aliases(identity TEXT PRIMARY KEY,id INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS notifications(identity TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pokes(id TEXT PRIMARY KEY,record TEXT NOT NULL,recalled INTEGER NOT NULL DEFAULT 0);
@@ -57,7 +58,6 @@ fn initialize(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS receipt_claims(id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS operation_results(identity TEXT PRIMARY KEY,delivery TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS group_invites(group_id INTEGER NOT NULL,sequence TEXT NOT NULL,invitor INTEGER NOT NULL,uid TEXT NOT NULL,timestamp INTEGER NOT NULL,handled INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(group_id,sequence,invitor));
-        CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,kind TEXT NOT NULL,name TEXT NOT NULL,md5 TEXT NOT NULL,resource TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS recent_contacts(kind TEXT NOT NULL,peer INTEGER NOT NULL,timestamp INTEGER NOT NULL,contact TEXT NOT NULL,PRIMARY KEY(kind,peer));
         CREATE TABLE IF NOT EXISTS recent_sync(id INTEGER PRIMARY KEY CHECK(id=1),unsupported INTEGER NOT NULL CHECK(unsupported>=0));
         CREATE TABLE IF NOT EXISTS recent_sync_details(id INTEGER PRIMARY KEY CHECK(id=1),details TEXT NOT NULL);
@@ -67,7 +67,11 @@ fn initialize(conn: &Connection) -> Result<()> {
         tx.execute_batch(include_str!("messages/latest.sql"))
             .map_err(db_error)?;
     }
-    tx.execute_batch(include_str!("messages/queries.sql"))
+    if version < 2 {
+        tx.execute_batch(include_str!("messages/queries.sql"))
+            .map_err(db_error)?;
+    }
+    tx.execute_batch(include_str!("messages/lookups.sql"))
         .map_err(db_error)?;
     tx.pragma_update(None, "user_version", VERSION)
         .map_err(db_error)?;
@@ -99,7 +103,15 @@ pub fn insert(root: &Path, key: &str, event: Value, peer: i64) -> Result<Option<
     Ok(result)
 }
 fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<Option<Value>> {
-    let existing:Option<(i64,String)>=tx.query_row("SELECT m.id,m.event FROM messages m WHERE m.identity=?1 OR m.id=(SELECT id FROM message_aliases WHERE identity=?1) LIMIT 1",[key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
+    let existing: Option<(i64, String)> = tx
+        .prepare_cached(
+            "SELECT m.id,m.event FROM messages m WHERE m.identity=?1
+            OR m.id=(SELECT id FROM message_aliases WHERE identity=?1) LIMIT 1",
+        )
+        .map_err(db_error)?
+        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(db_error)?;
     if let Some((id, raw)) = existing {
         let old: Value = serde_json::from_str(&raw).map_err(|_| Error {
             code: "MESSAGE_INDEX_INVALID",
@@ -174,8 +186,20 @@ fn insert_on(tx: &Connection, key: &str, mut event: Value, peer: i64) -> Result<
             return Ok(Some(event));
         }
     }
-    let count=tx.execute("INSERT INTO messages(identity,kind,peer,timestamp,event) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(identity) DO NOTHING",
-        params![key,event["message_type"].as_str(),peer,event["time"].as_i64(),event.to_string()]).map_err(db_error)?;
+    let count = tx
+        .prepare_cached(
+            "INSERT INTO messages(identity,kind,peer,timestamp,event)
+            VALUES(?1,?2,?3,?4,?5) ON CONFLICT(identity) DO NOTHING",
+        )
+        .map_err(db_error)?
+        .execute(params![
+            key,
+            event["message_type"].as_str(),
+            peer,
+            event["time"].as_i64(),
+            event.to_string()
+        ])
+        .map_err(db_error)?;
     if count == 0 {
         return Ok(None);
     }
@@ -208,7 +232,13 @@ fn receive_on(conn: &Connection, owner: &str, m: &Message) -> Result<Option<Valu
     })?)?;
     let owner = number(owner)?;
     if let Some(uid) = &m.sender_uid {
-        conn.execute("INSERT INTO identities(uid,uin) VALUES(?1,?2) ON CONFLICT(uid) DO UPDATE SET uin=excluded.uin",params![uid,user]).map_err(db_error)?;
+        conn.prepare_cached(
+            "INSERT INTO identities(uid,uin) VALUES(?1,?2)
+            ON CONFLICT(uid) DO UPDATE SET uin=excluded.uin WHERE uin<>excluded.uin",
+        )
+        .map_err(db_error)?
+        .execute(params![uid, user])
+        .map_err(db_error)?;
     }
     // OneBot 11 requires `sender.nickname` and `sender.card` on group messages
     // and the membership `sender.role` beside them; a private sender carries
@@ -428,7 +458,7 @@ fn save_resource_on(
     transaction: &Connection,
     resource: &crate::core::media::Resource,
 ) -> Result<()> {
-    let mut resource = resource.clone();
+    let mut resource = std::borrow::Cow::Borrowed(resource);
     if resource.index.is_empty() && (resource.group.is_none() || resource.peer.is_none()) {
         let previous: Option<String> = transaction
             .query_row(
@@ -454,6 +484,7 @@ fn save_resource_on(
                 && (resource.group.is_none() || resource.group == previous.group)
                 && (resource.peer.is_none() || resource.peer == previous.peer)
             {
+                let resource = resource.to_mut();
                 resource.group = resource.group.or(previous.group);
                 resource.peer = resource.peer.or(previous.peer);
             }
@@ -462,27 +493,6 @@ fn save_resource_on(
     transaction.execute("INSERT INTO media(id,kind,name,md5,resource) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,md5=excluded.md5,resource=excluded.resource",
         params![resource.id, resource.kind, resource.name, resource.md5, serde_json::to_string(&resource).map_err(|_| Error { code: "MEDIA_INDEX_INVALID" })?]).map_err(db_error)?;
     Ok(())
-}
-pub fn resource(
-    root: &Path,
-    key: &str,
-    kind: Option<&str>,
-) -> Result<crate::core::media::Resource> {
-    let conn = open(root)?;
-    let mut stmt = conn.prepare("SELECT resource FROM media WHERE (id=?1 OR name=?1 OR md5=?1 COLLATE NOCASE) AND (?2 IS NULL OR kind=?2) ORDER BY (id=?1) DESC LIMIT 2").map_err(db_error)?;
-    let rows = stmt
-        .query_map(params![key, kind], |r| r.get::<_, String>(0))
-        .map_err(db_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(db_error)?;
-    let raw = rows.first().ok_or(Error {
-        code: "MEDIA_NOT_FOUND",
-    })?;
-    let result: crate::core::media::Resource = serde_json::from_str(raw).map_err(|_| Error {
-        code: "MEDIA_INDEX_INVALID",
-    })?;
-    crate::core::check(rows.len() == 1 || result.id == key, "MEDIA_ID_AMBIGUOUS")?;
-    Ok(result)
 }
 pub fn remember_identity(root: &Path, uid: &str, uin: u32) -> Result<()> {
     crate::core::check(
@@ -707,64 +717,6 @@ pub fn data(mut event: Value) -> Value {
     event["real_id"] = event["message_id"].clone();
     event
 }
-/// These projections describe locally observed conversations, never membership or friendship.
-pub fn observed(root: &Path, kind: &str, group: i64, user: i64) -> Result<Value> {
-    let conn = open(root)?;
-    let (sql, values) = match kind {
-        "group" => (
-            "SELECT event FROM messages WHERE kind='group' AND peer=?1 AND json_type(event,'$.group_name')='text' ORDER BY timestamp DESC,id DESC LIMIT 1",
-            vec![group],
-        ),
-        "member" => (
-            "SELECT event FROM messages WHERE kind='group' AND peer=?1 AND json_extract(event,'$.user_id')=?2 ORDER BY timestamp DESC,id DESC LIMIT 1",
-            vec![group, user],
-        ),
-        "user" => (
-            "SELECT event FROM messages WHERE kind='private' AND json_extract(event,'$.user_id')=?1 AND json_type(event,'$.sender.nickname')='text' ORDER BY timestamp DESC,id DESC LIMIT 1",
-            vec![user],
-        ),
-        _ => {
-            return Err(Error {
-                code: "CONTACT_QUERY_UNAVAILABLE",
-            });
-        }
-    };
-    let raw = conn
-        .query_row(sql, rusqlite::params_from_iter(values), |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(db_error)?
-        .ok_or(Error {
-            code: "CONTACT_NOT_OBSERVED",
-        })?;
-    let event: Value = serde_json::from_str(&raw).map_err(|_| Error {
-        code: "MESSAGE_INDEX_INVALID",
-    })?;
-    let mut v = if kind == "group" {
-        json!({"group_name":event["group_name"],"group_id":group})
-    } else {
-        event["sender"].clone()
-    };
-    if kind == "member" {
-        v["group_id"] = group.into();
-    }
-    v["source"] = "local_message".into();
-    v["partial"] = true.into();
-    Ok(v)
-}
-pub fn uid_for(root: &Path, uin: u32) -> Result<String> {
-    open(root)?
-        .query_row(
-            "SELECT CASE WHEN COUNT(*)=1 THEN MIN(uid) END FROM identities WHERE uin=?1",
-            [uin],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .map_err(db_error)?
-        .ok_or(Error {
-            code: "MENTION_UID_REQUIRED",
-        })
-}
 pub fn uin_for(root: &Path, uid: &str) -> Result<Option<u32>> {
     open(root)?
         .query_row("SELECT uin FROM identities WHERE uid=?1", [uid], |r| {
@@ -788,7 +740,7 @@ pub fn get(root: &Path, id: i64) -> Result<Value> {
 }
 pub fn by_group_sequence(root: &Path, group: u32, sequence: u32) -> Result<Option<Value>> {
     let conn = open(root)?;
-    let mut stmt=conn.prepare("SELECT id,event FROM messages WHERE kind='group' AND peer=?1 AND json_extract(event,'$.message_seq')=?2 ORDER BY id LIMIT 17").map_err(db_error)?;
+    let mut stmt = conn.prepare_cached("SELECT id,event FROM messages WHERE kind='group' AND peer=?1 AND json_extract(event,'$.message_seq')=?2 ORDER BY id LIMIT 17").map_err(db_error)?;
     let rows = stmt
         .query_map(params![group, sequence], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
