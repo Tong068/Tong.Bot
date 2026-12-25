@@ -1083,6 +1083,20 @@ fn redact_media(value: &mut Value) {
         _ => {}
     }
 }
+// 离线回退可能遍历较长的群历史，复用有并发上限的阻塞队列，不占用网络线程。
+async fn observed_contact(
+    root: std::path::PathBuf,
+    kind: &'static str,
+    group: u32,
+    user: u32,
+) -> Result<Value, Value> {
+    messages::run(root, move |root| {
+        messages::observed(root, kind, group.into(), user.into())
+    })
+    .await
+    .map_err(from_error)
+}
+
 async fn execute(
     app: &App,
     record: &Record,
@@ -1273,8 +1287,7 @@ async fn execute(
                 && !refresh
                 && e.code == "ACCOUNT_OFFLINE"
             {
-                return messages::observed(&root, "member", group.into(), user.into())
-                    .map_err(from_error);
+                return observed_contact(root, "member", group, user).await;
             }
             let snapshot = snapshot.map_err(from_error)?;
             let Snapshot::Members {
@@ -1331,10 +1344,9 @@ async fn execute(
                     };
                     (v.clone(), true)
                 }
-                Err(e) if !refresh && e.code == "ACCOUNT_OFFLINE" => (
-                    messages::observed(&root, "user", 0, user.into()).map_err(from_error)?,
-                    false,
-                ),
+                Err(e) if !refresh && e.code == "ACCOUNT_OFFLINE" => {
+                    (observed_contact(root, "user", 0, user).await?, false)
+                }
                 Err(e) => return Err(from_error(e)),
             };
             profile::with_login_days(profile, user, || async {

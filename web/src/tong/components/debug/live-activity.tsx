@@ -6,6 +6,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { timeLabel } from '@/display';
+import { memoizeMatch } from '@/logFilter';
 import { motion } from 'motion/react';
 import {
     Activity,
@@ -32,7 +33,6 @@ interface StreamRow {
     id: number;
     at: number;
     msg: Extract<DebugStreamMessage, { kind: 'event' | 'action' | 'dropped' }>;
-    search: string;
 }
 
 function IconBtn({
@@ -215,9 +215,11 @@ export function LiveActivity({ active = true, redPacketsAvailable = false }: { a
     const publish = useCallback(() => {
         clearTimeout(timer.current); timer.current = undefined;
         if (!visibleRef.current) return;
-        setRows(buffer.current);
+        const snapshot = buffer.current.slice();
+        setRows(snapshot);
         setExpanded(current => {
-            const retained = new Set(buffer.current.map(row => row.id));
+            if (!current.size) return current;
+            const retained = new Set(snapshot.map(row => row.id));
             return [...current].every(id => retained.has(id)) ? current : new Set([...current].filter(id => retained.has(id)));
         });
     }, []);
@@ -250,7 +252,8 @@ export function LiveActivity({ active = true, redPacketsAvailable = false }: { a
                 }
 
                 // Retain events across tabs without updating a hidden React tree.
-                buffer.current = [{ id: idRef.current++, at: Date.now(), msg: m, search: JSON.stringify(m).toLowerCase() }, ...buffer.current].slice(0, STREAM_CAP);
+                buffer.current.unshift({ id: idRef.current++, at: Date.now(), msg: m });
+                if (buffer.current.length > STREAM_CAP) buffer.current.pop();
                 if (visibleRef.current && timer.current === undefined) timer.current = setTimeout(publish, 100);
             },
             (s) => { if (!stopped) setStatus(s); },
@@ -258,8 +261,18 @@ export function LiveActivity({ active = true, redPacketsAvailable = false }: { a
         return () => { stopped = true; off(); publish(); };
     }, [paused, api, publish]);
 
-    const visible = useMemo(() => {
+    // 没有搜索词时不生成 JSON 副本；同一轮搜索只处理新到达的记录。
+    const matches = useMemo(() => {
         const q = query.trim().toLowerCase();
+        if (!q) return null;
+        return memoizeMatch((row: StreamRow) => {
+            if (row.msg.kind === 'dropped') return false;
+            const { label } = rowLabel(row.msg);
+            return label.toLowerCase().includes(q) || row.msg.uin.includes(q)
+                || JSON.stringify(row.msg).toLowerCase().includes(q);
+        });
+    }, [query]);
+    const visible = useMemo(() => {
         return rows.filter((r) => {
             if (
                 r.msg.kind === 'action' &&
@@ -272,18 +285,9 @@ export function LiveActivity({ active = true, redPacketsAvailable = false }: { a
                 return false;
             }
 
-            if (!q) {
-                return true;
-            }
-
-            if (r.msg.kind === 'dropped') {
-                return false;
-            }
-
-            const { label } = rowLabel(r.msg);
-            return label.toLowerCase().includes(q) || r.msg.uin.includes(q) || r.search.includes(q);
+            return !matches || matches(r);
         });
-    }, [rows, kindFilter, query, redPacketsAvailable]);
+    }, [rows, kindFilter, matches, redPacketsAvailable]);
 
     const exportJson = () => {
         downloadBlob(
