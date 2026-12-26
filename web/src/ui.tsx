@@ -46,11 +46,11 @@ export function useOperation() {
   }
   return { busy, error, run, setError };
 }
-export function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
+export function CopyButton({ text, label = '复制' }: { text: string | (() => string); label?: string }) {
   const [copied, setCopied] = useState(false); const [error, setError] = useState('');
   useEffect(() => { if (copied) { const timer = setTimeout(() => setCopied(false), 1800); return () => clearTimeout(timer); } }, [copied]);
   return <span className="copy-control"><button type="button" className="small" onClick={async () => {
-    try { await navigator.clipboard.writeText(text); setCopied(true); setError(''); }
+    try { await navigator.clipboard.writeText(typeof text === 'function' ? text() : text); setCopied(true); setError(''); }
     catch { setError('复制失败，请选中文本复制。'); }
   }}>{copied ? <Check size={14} /> : <Copy size={14} />}{copied ? '已复制' : label}</button>{error && <small role="status">{error}</small>}</span>;
 }

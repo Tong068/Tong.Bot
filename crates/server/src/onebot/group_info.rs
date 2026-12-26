@@ -153,8 +153,7 @@ pub(super) async fn execute(app: &App, record: &Record, p: &Value) -> Result<Val
         )
         .await),
         Err(error) if !refresh && error["wording"] == "ACCOUNT_OFFLINE" => {
-            messages::observed(&manager.root_for(record), "group", group.into(), 0)
-                .map_err(from_error)
+            observed_contact(manager.root_for(record), "group", group, 0).await
         }
         result => result,
     }

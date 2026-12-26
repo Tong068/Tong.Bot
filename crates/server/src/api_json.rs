@@ -21,7 +21,27 @@ impl std::io::Write for LimitedBytes {
         Ok(())
     }
 }
-impl IntoResponse for ApiJson<Value> {
+// 顶层对象才添加请求信息；数组直接编码元素，仍走同一个响应上限和错误路径。
+trait Payload: serde::Serialize {
+    fn prepare(&mut self, id: &str, code: &mut String);
+}
+
+impl Payload for Value {
+    fn prepare(&mut self, id: &str, code: &mut String) {
+        if let Some(error) = self.pointer("/error/code").and_then(Value::as_str) {
+            *code = error.to_owned();
+        }
+        if let Some(object) = self.as_object_mut() {
+            object.insert("requestId".into(), id.into());
+        }
+    }
+}
+
+impl<T: serde::Serialize> Payload for Vec<T> {
+    fn prepare(&mut self, _: &str, _: &mut String) {}
+}
+
+impl<T: Payload> IntoResponse for ApiJson<T> {
     fn into_response(self) -> Response {
         let Ok((id, limit)) = CONTEXT.try_with(Clone::clone) else {
             return axum::Json(self.0).into_response();
@@ -36,17 +56,12 @@ impl IntoResponse for ApiJson<Value> {
 
 fn finish(
     mut response: Response,
-    mut value: Value,
+    mut value: impl Payload,
     id: &str,
     limit: usize,
     code: &mut String,
 ) -> Response {
-    if let Some(error) = value.pointer("/error/code").and_then(Value::as_str) {
-        *code = error.to_owned();
-    }
-    if let Some(object) = value.as_object_mut() {
-        object.insert("requestId".into(), id.into());
-    }
+    value.prepare(id, code);
     let mut output = LimitedBytes {
         bytes: Vec::new(),
         limit,

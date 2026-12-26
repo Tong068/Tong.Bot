@@ -12,24 +12,65 @@ fn timestamp(at: u64) -> String {
         .unwrap_or_default()
 }
 
-// Used by BOTH the snapshot and live stream: same identity and privacy policy.
-fn qq_log(event: &RuntimeEvent, stream_id: &str) -> Value {
-    log_value(event.log.as_ref().expect("log event"), stream_id)
-}
-fn log_value(log: &tong_runtime::logging::LogRecord, stream_id: &str) -> Value {
-    let mut value = json!(log);
-    value["streamId"] = json!(stream_id);
-    value
+// 快照和实时事件只借用同一份公开日志，不复制正文或构造中间 JSON 树。
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamLog<'a> {
+    stream_id: &'a str,
+    #[serde(flatten)]
+    record: &'a tong_runtime::logging::LogRecord,
 }
 
-pub(super) async fn logs(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!(
-        app.events
-            .log_snapshot()
-            .iter()
-            .map(|log| log_value(log, app.events.stream_id()))
-            .collect::<Vec<_>>()
-    ))
+pub(super) async fn logs(State(app): State<Arc<App>>) -> Response {
+    let stream_id = app.events.stream_id();
+    let snapshot = app.events.log_snapshot();
+    let rows: Vec<_> = snapshot
+        .iter()
+        .map(|record| StreamLog { stream_id, record })
+        .collect();
+    Json(rows).into_response()
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FrameData<'a> {
+    Log(StreamLog<'a>),
+    Event(&'a Value),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Frame<'a> {
+    stream_id: &'a str,
+    sequence: u64,
+    time: String,
+    kind: &'a str,
+    instance_id: Option<&'a str>,
+    data: FrameData<'a>,
+    log: Option<StreamLog<'a>>,
+}
+
+fn business_event(stream_id: &str, sequence: u64, event: &RuntimeEvent) -> Event {
+    let log = event
+        .log
+        .as_deref()
+        .map(|record| StreamLog { stream_id, record });
+    let (kind, data) = match (event.kind.as_str(), log) {
+        ("message", Some(log)) => ("qq_log", FrameData::Log(log)),
+        (kind, _) => (kind, FrameData::Event(&event.data)),
+    };
+    Event::default()
+        .id(format!("{stream_id}:{sequence}"))
+        .json_data(Frame {
+            stream_id,
+            sequence,
+            time: timestamp(event.at),
+            kind,
+            instance_id: event.data["accountId"].as_str(),
+            data,
+            log,
+        })
+        .expect("公开事件只包含可序列化的 JSON 字段")
 }
 
 pub(super) async fn stream_status() -> Json<Value> {
@@ -147,13 +188,7 @@ pub(super) async fn events(
             match event {
                 Ok(item) => {
                     delivered = item.sequence;
-                    let event = item.event;
-                    let is_log = event.kind == "message" && event.log.is_some();
-                    let data = if is_log { qq_log(&event, &stream_id) } else { event.data.clone() };
-                    let frame = json!({"streamId":stream_id,"sequence":item.sequence,"time":timestamp(event.at),
-                        "kind":if is_log {"qq_log"} else {&event.kind},"instanceId":event.data["accountId"].as_str(),"data":data,
-                        "log":event.log.as_ref().map(|log| log_value(log, &stream_id))});
-                    yield Ok(Event::default().id(format!("{stream_id}:{}", item.sequence)).data(frame.to_string()));
+                    yield Ok(business_event(&stream_id, item.sequence, &item.event));
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     let from = delivered + 1;

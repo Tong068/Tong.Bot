@@ -128,8 +128,69 @@ fn main() {
     let bytes = std::fs::metadata(root.join("messages.sqlite"))
         .unwrap()
         .len();
+    // 另计媒体和身份表的装载成本，不混入历史消息的写入及空间统计。
+    let start = Instant::now();
+    {
+        let tx = conn.transaction().unwrap();
+        let mut media = tx
+            .prepare("INSERT INTO media(id,kind,name,md5,resource) VALUES(?1,'file',?2,?3,?4)")
+            .unwrap();
+        let mut identity = tx
+            .prepare("INSERT INTO identities(uid,uin) VALUES(?1,?2)")
+            .unwrap();
+        for seq in 1..=rows {
+            let id = format!("id-{seq}");
+            let name = format!("file-{seq}");
+            let md5 = format!("{seq:032x}");
+            let resource = json!({"id":id,"kind":"file","name":name,"md5":md5,"size":1,
+                "sha1":"","index":[],"info":[],"url":""});
+            media
+                .execute(params![id, name, md5, resource.to_string()])
+                .unwrap();
+            identity.execute(params![format!("u_{seq}"), seq]).unwrap();
+        }
+        drop((media, identity));
+        tx.commit().unwrap();
+    }
+    let auxiliary_load_us = start.elapsed().as_micros();
+    let total_bytes = std::fs::metadata(root.join("messages.sqlite"))
+        .unwrap()
+        .len();
+    let uid = measure(
+        || {
+            for &seq in &keys {
+                let result = messages::uid_for(&root, seq);
+                if seq <= rows {
+                    assert_eq!(result.unwrap(), format!("u_{seq}"));
+                } else {
+                    assert_eq!(result.unwrap_err().code, "MENTION_UID_REQUIRED");
+                }
+            }
+        },
+        queries,
+    );
+    let media = measure(
+        || {
+            for (i, &seq) in keys.iter().enumerate() {
+                let key = match (i / 2) % 3 {
+                    0 => format!("id-{seq}"),
+                    1 => format!("file-{seq}"),
+                    _ => format!("{seq:032X}"),
+                };
+                let result = messages::resource(&root, &key, Some("file"));
+                if seq <= rows {
+                    assert_eq!(result.unwrap().id, format!("id-{seq}"));
+                } else {
+                    assert_eq!(result.unwrap_err().code, "MEDIA_NOT_FOUND");
+                }
+            }
+        },
+        queries,
+    );
     println!("{}", serde_json::to_string_pretty(&json!({"rows_per_kind":rows,"text_bytes":1024,"schema_version":version,
         "lookup_indexes":!without_indexes,"sqlite_version":rusqlite::version(),
+        "uid":uid,"media":media,
+        "auxiliary_load_us":auxiliary_load_us,"total_database_bytes":total_bytes,
         "load_us":load_us,"database_bytes":bytes,"group_sequence":group,"observed_user":user,"query_plans":plans})).unwrap());
     drop(conn);
     drop(owner);

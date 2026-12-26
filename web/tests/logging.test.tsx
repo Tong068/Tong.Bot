@@ -2,6 +2,8 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { filterLogs, Logs, type LiveData } from '../src/LogViewer';
+import { createLogSearch } from '../src/logFilter';
+import { CopyButton } from '../src/ui';
 import { LiveStore } from '../src/stream';
 import { api } from '../src/api';
 import type { QqLog } from '../src/types';
@@ -40,4 +42,34 @@ it('merges projected account events and snapshots without duplicating logs or lo
   vi.spyOn(api, 'logs').mockResolvedValue(rows.slice(0, 2)); await store.reloadLogs();
   expect(store.snapshot().logs).toHaveLength(2); expect(store.snapshot().events[0].kind).toBe('account');
   store.stop();
+});
+
+it('空筛选复用原数组，结构化筛选不读取正文', () => {
+  const read = vi.fn(() => '正文');
+  const logs = [{ ...base, get content() { return read(); } }];
+  expect(filterLogs(logs, '', '', '', '')).toBe(logs);
+  expect(filterLogs(logs, 'one', '', '', '')).toHaveLength(1);
+  expect(read).not.toHaveBeenCalled();
+});
+
+it('同一搜索只检查新对象，缓存未命中并区分 ID 相同的替换记录', () => {
+  const read = vi.fn(() => '正文');
+  const first = { ...base, get content() { return read(); } };
+  const matches = createLogSearch('Timeout')!;
+  expect(matches(first)).toBe(false);
+  expect(matches(first)).toBe(false);
+  expect(read).toHaveBeenCalledOnce();
+  expect(matches({ ...base, content: 'TIMEOUT' })).toBe(true);
+  expect(createLogSearch('正文')!(first)).toBe(true);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('只在点击复制时序列化日志', async () => {
+  const user = userEvent.setup();
+  const text = vi.fn(() => JSON.stringify(base, null, 2));
+  render(<CopyButton text={text} />);
+  expect(text).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: '复制' }));
+  expect(text).toHaveBeenCalledOnce();
+  expect(await navigator.clipboard.readText()).toBe(JSON.stringify(base, null, 2));
 });
