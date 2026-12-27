@@ -14,6 +14,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+mod group_join;
 #[cfg(test)]
 mod group_sender_tests;
 mod incoming;
@@ -1305,6 +1306,7 @@ impl Account {
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
             let mut acks: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'_,(u32,std::result::Result<(),RequestError>)>>=futures_util::stream::FuturesUnordered::new();
+            let mut joins = group_join::Pending::new(self, store, &s.uin, &uid);
             let mut queued=std::collections::VecDeque::<incoming_memory::Pending>::new();
             let mut raw_queue=std::collections::VecDeque::<incoming_memory::Raw>::new();
             let mut buffer=Some(incoming_memory::Buffer::default());
@@ -1393,6 +1395,7 @@ impl Account {
                 result=&mut health=>{result.map_err(convert)?;return Ok(())},
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
+                Some(())=joins.finish_next()=>{},
                 packed=async { packing.as_mut().unwrap().await },if packing.is_some()=>{
                     packing=None;
                     let (ready,message)=packed.map_err(convert)?;
@@ -1522,7 +1525,7 @@ impl Account {
                                     if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease") {
                                         self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
                                     }
-                                    crate::messages::notify(&store.root,&s.uin,&uid,n)
+                                    joins.handle(n)
                                 },
                                 Ok(Some(PushNotification::RosterChanged(operations))) => {
                                     self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);

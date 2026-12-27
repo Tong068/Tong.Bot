@@ -448,3 +448,76 @@ async fn status_reader_cannot_block_its_polling_loop_when_budget_is_exhausted() 
     }
     assert_eq!(account.status().await.code, "D2_AUTHENTICATED");
 }
+
+fn join_push(uid: &str, code: u64) -> Vec<u8> {
+    let content = [u(1, GROUP.into()), b(3, uid), u(4, code), b(5, "u_inviter")].concat();
+    let raw = [b(2, [u(1, 33), u(6, 100)].concat()), b(3, b(2, content))].concat();
+    [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat()
+}
+
+fn profile_reply(uid: &str, uin: u32) -> Vec<u8> {
+    b(4, b(1, [b(1, uid), b(2, []), u(3, uin.into())].concat()))
+}
+
+#[tokio::test]
+async fn group_join_retries_missing_uin_without_blocking_acks_and_reuses_identity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let events = Events::new();
+    let mut output = events.onebot_events(OWNER);
+    let (mut peer, (_temp, account, stop, running)) =
+        tokio::join!(handshake(listener), start_account(address, events));
+    let _cancel_on_drop = stop.clone().drop_guard();
+    timeout(Duration::from_secs(6), async {
+        // 重复推送必须分别 ACK，但只能启动一次补查。
+        for seq in [101, 102] {
+            reply(&mut peer, sso::PUSH, seq, join_push("u_new", 130)).await;
+        }
+        let mut profile = None;
+        let mut acks = 0;
+        while acks < 2 || profile.is_none() {
+            let (seq, cmd) = request(&mut peer).await;
+            match cmd.as_str() {
+                sso::ACK => {
+                    acks += 1;
+                    reply(&mut peer, &cmd, seq, vec![]).await;
+                }
+                core::contacts::PROFILE => assert!(profile.replace(seq).is_none()),
+                _ => panic!("非预期请求：{cmd}"),
+            }
+        }
+        let cmd = core::contacts::PROFILE;
+        reply(&mut peer, cmd, profile.unwrap(), profile_reply("u_new", 0)).await;
+        let (seq, retry) = request(&mut peer).await;
+        assert_eq!(retry, cmd);
+        assert!(output.try_recv().is_err());
+        reply(&mut peer, cmd, seq, profile_reply("u_new", MEMBER)).await;
+        let event = output.recv().await.unwrap();
+        assert_eq!(event["post_type"], "notice");
+        assert_eq!(event["notice_type"], "group_increase");
+        assert_eq!(event["sub_type"], "approve");
+        assert_eq!(event["group_id"], GROUP);
+        assert_eq!(event["user_id"], MEMBER);
+        assert_eq!(event["operator_id"], 0);
+        assert_eq!(event["operator_id_available"], false);
+        assert_eq!(event["time"], 100);
+        let cached = crate::messages::uin_for(&account.root, "u_new").unwrap();
+        assert_eq!(cached, Some(MEMBER));
+
+        // 已落库的通知不能重发；新邀请复用映射，不再查资料。
+        for (seq, code) in [(103, 130), (104, 131)] {
+            reply(&mut peer, sso::PUSH, seq, join_push("u_new", code)).await;
+            let (seq, cmd) = request(&mut peer).await;
+            assert_eq!(cmd, sso::ACK);
+            reply(&mut peer, &cmd, seq, vec![]).await;
+        }
+        let event = output.recv().await.unwrap();
+        assert_eq!(event["sub_type"], "invite");
+        assert_eq!(event["user_id"], MEMBER);
+        assert!(output.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    running.await.unwrap().unwrap();
+}

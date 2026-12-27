@@ -619,3 +619,180 @@ async fn group_sender_retries_busy_and_changed_rosters_instead_of_omitting_a_rea
     assert_eq!(message.sender_role, Some("admin"));
     assert!(rx.try_recv().is_err());
 }
+
+fn join_notice(group: u32) -> core::message::Notification {
+    core::message::Notification {
+        identity: format!("join:{group}"),
+        time: 123,
+        group,
+        member: "u_new".into(),
+        operator: Some("u_self".into()),
+        kind: "group_increase",
+        subtype: "invite",
+    }
+}
+
+async fn join_fixture() -> (
+    tempfile::TempDir,
+    Store,
+    Arc<Account>,
+    tokio::sync::mpsc::Receiver<crate::business::RawJob>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::acquire(&temp.path().join(".private/account")).unwrap();
+    let account = Account::new(store.root.clone(), Events::new(), false);
+    mark_online(&account).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    *account.packets.lock().await = Some(tx);
+    (temp, store, account, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_join_timeout_is_bounded_and_does_not_claim_notice() {
+    let (_temp, store, account, mut rx) = join_fixture().await;
+    let mut output = account.events.onebot_events(OWNER);
+    let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+    assert!(joins.handle(join_notice(42)).unwrap().is_none());
+    // 不回复任何请求，用虚拟时钟走完三次超时及两次退避。
+    let start = Instant::now();
+    let result = timeout(Duration::from_secs(11), joins.finish_next()).await;
+    assert_eq!(result.unwrap(), Some(()));
+    assert!(start.elapsed() >= Duration::from_millis(10250));
+    assert_eq!(joins.len(), 0);
+    for _ in 0..3 {
+        let job = rx.try_recv().unwrap();
+        assert_eq!(job.command, core::contacts::PROFILE);
+        assert_eq!(
+            job.body,
+            core::contacts::profile_request_uid("u_new").unwrap()
+        );
+        assert!(job.cancel.is_cancelled());
+    }
+    assert!(rx.try_recv().is_err());
+    assert!(output.try_recv().is_err());
+    let status = account.events.recent();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].data["code"], "REQUEST_TIMEOUT");
+    assert_eq!(status[0].data["messageType"], 33);
+    crate::messages::remember_identity(&store.root, "u_new", SENDER).unwrap();
+    let event = joins.handle(join_notice(42)).unwrap().unwrap();
+    assert_eq!(event["user_id"], SENDER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_join_queue_wait_does_not_consume_request_attempts() {
+    let (_temp, store, account, mut rx) = join_fixture().await;
+    let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+    for id in 1..=9 {
+        let mut n = join_notice(id);
+        n.member = format!("u_{id}");
+        assert!(joins.handle(n).unwrap().is_none());
+    }
+    // 第九人至少等两轮才能发出首个请求，等待时间超过单次请求超时。
+    assert!(futures_util::poll!(Box::pin(joins.finish_next())).is_pending());
+    assert_eq!(rx.len(), 4);
+    timeout(Duration::from_secs(30), async {
+        while joins.finish_next().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    let mut attempts = HashMap::new();
+    while let Ok(job) = rx.try_recv() {
+        assert!(job.cancel.is_cancelled());
+        *attempts.entry(job.body).or_insert(0) += 1;
+    }
+    for id in 1..=9 {
+        let body = core::contacts::profile_request_uid(&format!("u_{id}")).unwrap();
+        assert_eq!(attempts.get(&body), Some(&3), "成员 {id} 的请求次数");
+    }
+    assert_eq!(joins.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_join_rechecks_local_identity_and_skips_departed_group() {
+    let (_temp, store, account, mut rx) = join_fixture().await;
+    let mut output = account.events.onebot_events(OWNER);
+    let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+    for group in [42, 42, 43] {
+        assert!(joins.handle(join_notice(group)).unwrap().is_none());
+    }
+    assert_eq!(joins.len(), 2);
+    let mut leave = join_notice(42);
+    leave.kind = "group_decrease";
+    leave.subtype = "leave";
+    assert_eq!(
+        joins.handle(leave).unwrap_err().code,
+        "ONEBOT_ID_UNRESOLVED"
+    );
+    let observe = async {
+        let job = rx.recv().await.unwrap();
+        job.cancel.cancelled().await;
+        // 等待期间已从其他消息学到映射，不应再发第二次请求。
+        crate::messages::remember_identity(&store.root, "u_new", SENDER).unwrap();
+    };
+    let (finished, ()) = tokio::join!(joins.finish_next(), observe);
+    assert_eq!(finished, Some(()));
+    assert_eq!(joins.len(), 0);
+    assert!(rx.try_recv().is_err());
+    let event = output.try_recv().unwrap();
+    assert_eq!(event["group_id"], 43);
+    assert_eq!(event["user_id"], SENDER);
+    assert_eq!(event["operator_id"], OWNER.parse::<u32>().unwrap());
+    assert!(output.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_join_last_leave_and_disconnect_cancel_only_their_own_requests() {
+    let (_temp, store, account, mut rx) = join_fixture().await;
+    let mut output = account.events.onebot_events(OWNER);
+    let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+    joins.handle(join_notice(42)).unwrap();
+    assert!(futures_util::poll!(Box::pin(joins.finish_next())).is_pending());
+    let first = rx.try_recv().unwrap();
+    let mut leave = join_notice(42);
+    leave.kind = "group_decrease";
+    leave.subtype = "leave";
+    assert_eq!(
+        joins.handle(leave).unwrap_err().code,
+        "ONEBOT_ID_UNRESOLVED"
+    );
+    // 旧补查尚未回收，同一成员又加入另一个群。
+    joins.handle(join_notice(43)).unwrap();
+    assert_eq!(joins.finish_next().await, Some(()));
+    assert!(first.cancel.is_cancelled());
+    assert_eq!(joins.len(), 1);
+    assert!(futures_util::poll!(Box::pin(joins.finish_next())).is_pending());
+    let next = rx.try_recv().unwrap();
+    assert!(!next.cancel.is_cancelled());
+    drop(joins);
+    assert!(next.cancel.is_cancelled());
+    assert!(output.try_recv().is_err());
+    assert!(account.events.recent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_join_rejects_wrong_uid_without_retry_or_cache_write() {
+    let (_temp, store, account, mut rx) = join_fixture().await;
+    let mut output = account.events.onebot_events(OWNER);
+    let mut joins = group_join::Pending::new(&account, &store, OWNER, "u_self");
+    assert!(joins.handle(join_notice(42)).unwrap().is_none());
+    let respond = async {
+        let job = rx.recv().await.unwrap();
+        let body = b(4, b(1, [b(1, "u_other"), b(2, []), u(3, 999)].concat()));
+        let frame = synthetic_peer::response(&job.command, 1, body, OWNER);
+        let reply = sso::decode(&frame, Some(&[9; 16])).unwrap();
+        assert!(job.reply.send(Ok(reply)).is_ok());
+    };
+    let (finished, ()) = tokio::join!(joins.finish_next(), respond);
+    assert_eq!(finished, Some(()));
+    assert!(rx.try_recv().is_err());
+    assert!(output.try_recv().is_err());
+    assert_eq!(
+        crate::messages::uin_for(&store.root, "u_new").unwrap(),
+        None
+    );
+    assert_eq!(
+        account.events.recent()[0].data["code"],
+        "PROFILE_OWNER_MISMATCH"
+    );
+}
