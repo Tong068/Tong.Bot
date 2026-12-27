@@ -27,37 +27,44 @@ impl Account {
     /// expiry or invalidation. The roster worker coalesces concurrent readers;
     /// its 18-second network budget fits inside this overall 20-second wait.
     pub async fn member_roster(&self, group: u32, user: u32) -> Result<Arc<Snapshot>> {
-        let snapshot = timeout(Duration::from_secs(20), async {
+        timeout(Duration::from_secs(20), async {
+            let mut recheck = false;
             loop {
-                match self
-                    // A complete cached list also proves absence until it
-                    // expires or a member-change notice invalidates it.
-                    .roster(Kind::Members(group), !self.roster_cache(), None)
-                    .await
-                {
+                let result = self
+                    .query_roster(
+                        Kind::Members(group),
+                        !self.roster_cache(),
+                        recheck.then_some(user),
+                        recheck,
+                    )
+                    .await;
+                let snapshot = match result {
                     Err(error) if matches!(error.code, "ROSTER_BUSY" | "ROSTER_CHANGED") => {
-                        // A burst or a concurrent membership change must not
-                        // make otherwise readable roles disappear.
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
                     }
-                    result => break result,
+                    result => result?,
+                };
+                let Snapshot::Members { members, .. } = snapshot.as_ref() else {
+                    return Err(Error {
+                        code: "ROSTER_MEMBER_INVALID",
+                    });
+                };
+                if members.iter().any(|m| m.user_id == user) {
+                    return Ok(snapshot);
                 }
+                // 发言可能先于入群通知或名单同步到达。只在缺人时补查一次，
+                // 不对明确的普通成员重试，也不沿用历史管理员权限。
+                check(!recheck, "MEMBER_NOT_IN_ROSTER")?;
+                drop(snapshot);
+                recheck = true;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         })
         .await
         .map_err(|_| Error {
             code: "REQUEST_TIMEOUT",
-        })??;
-        let Snapshot::Members { members, .. } = snapshot.as_ref() else {
-            return Err(Error {
-                code: "ROSTER_MEMBER_INVALID",
-            });
-        };
-        check(
-            members.iter().any(|member| member.user_id == user),
-            "MEMBER_NOT_IN_ROSTER",
-        )?;
-        Ok(snapshot)
+        })?
     }
 
     /// QQ group pushes carry the displayed card, not the membership role.

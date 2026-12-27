@@ -74,6 +74,7 @@ impl Snapshot {
 
 struct Entry {
     expires: Instant,
+    sender_recheck_after: Instant,
     bytes: usize,
     snapshot: Arc<Snapshot>,
     _budget: OwnedSemaphorePermit,
@@ -97,6 +98,11 @@ impl Cache {
         self.entries.clear();
         self.bytes = 0;
     }
+    pub fn remove(&mut self, kind: &Kind) {
+        if let Some(old) = self.entries.remove(kind) {
+            self.bytes -= old.bytes;
+        }
+    }
     pub fn deadline(&self) -> Option<Instant> {
         self.entries.values().map(|entry| entry.expires).min()
     }
@@ -114,11 +120,20 @@ impl Cache {
         self.expire(now);
         self.entries.get(kind).map(|entry| &entry.snapshot)
     }
+    // 限频跟随对应名单；群变更、过期和淘汰都会一并清除，不能挡住新的入群通知。
+    pub fn recently_rechecked(&self, kind: &Kind, now: Instant) -> bool {
+        self.entries
+            .get(kind)
+            .is_some_and(|entry| now < entry.sender_recheck_after)
+    }
+    pub fn mark_rechecked(&mut self, kind: &Kind, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(kind) {
+            entry.sender_recheck_after = now + Duration::from_secs(5);
+        }
+    }
     pub fn insert(&mut self, kind: Kind, (now, snapshot): (Instant, Arc<Snapshot>)) {
         self.expire(now);
-        if let Some(old) = self.entries.remove(&kind) {
-            self.bytes -= old.bytes;
-        }
+        self.remove(&kind);
         let bytes = snapshot.retained_bytes();
         // Still return oversized results to all waiting readers; only skip retention.
         if bytes > MAX_BYTES {
@@ -141,6 +156,7 @@ impl Cache {
             kind,
             Entry {
                 expires: now + TTL,
+                sender_recheck_after: now,
                 bytes,
                 snapshot,
                 _budget: budget,
@@ -157,6 +173,25 @@ mod tests {
             "x".repeat(bytes),
         )))
     }
+    #[test]
+    fn sender_recheck_cooldown_is_scoped_to_the_current_group_snapshot() {
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        let kind = Kind::Members(1);
+        cache.insert(kind, (now, detail(10)));
+        cache.insert(Kind::Members(2), (now, detail(10)));
+        assert!(!cache.recently_rechecked(&kind, now));
+        cache.mark_rechecked(&kind, now);
+        assert!(cache.recently_rechecked(&kind, now + Duration::from_secs(4)));
+        assert!(!cache.recently_rechecked(&kind, now + Duration::from_secs(5)));
+        assert!(!cache.recently_rechecked(&Kind::Members(2), now));
+        cache.remove(&kind);
+        assert!(cache.get(&kind, now).is_none());
+        assert!(cache.get(&Kind::Members(2), now).is_some());
+        cache.insert(kind, (now, detail(10)));
+        assert!(!cache.recently_rechecked(&kind, now));
+    }
+
     #[test]
     fn process_budget_is_shared_and_returned_on_eviction_and_drop() {
         let budget = Arc::new(Semaphore::new(8192));

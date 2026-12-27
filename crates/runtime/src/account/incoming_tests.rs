@@ -538,7 +538,7 @@ fn sender_snapshot(user: u32, role: &'static str) -> Arc<Snapshot> {
     })
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_or_mismatched_group_lookups_preserve_messages_without_inventing_roles() {
     let temp = tempfile::tempdir().unwrap();
     let events = Events::new();
@@ -573,7 +573,18 @@ async fn failed_or_mismatched_group_lookups_preserve_messages_without_inventing_
                 .unwrap()
                 .unwrap();
             assert_eq!(query.lookup, None);
-            assert!(query.reply.send(result).is_ok());
+            let missing =
+                matches!(&result, Ok(s) if matches!(s.as_ref(), Snapshot::Members { .. }));
+            assert!(query.reply.send(result.clone()).is_ok());
+            if missing {
+                let retry = timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(retry.recheck_sender);
+                assert_eq!(retry.lookup, Some(SENDER));
+                assert!(retry.reply.send(result).is_ok());
+            }
         };
         let (message, ()) = tokio::join!(resolve, respond);
         assert!(message.sender_role.is_none());
