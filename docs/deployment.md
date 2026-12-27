@@ -25,13 +25,23 @@ OneBot 连接通过管理页面创建和维护。容器内监听地址应设为 
 
 网页构建会同时生成 `.br` / `.gz` 静态文件，部署时保留完整的 `web/dist/`（或容器内 `wwwroot/`）。内置服务按浏览器支持选择 Brotli / gzip；带内容哈希的 JS/CSS 使用一年 `immutable` 缓存，HTML 使用 `no-cache` 重新校验，管理 API 保持 `no-store`。缺失的资源返回 404，不回退为 HTML。更新时一并发布后端和网页；若通过反向代理访问，保留 `Vary: Accept-Encoding`，不要把静态资源的缓存规则用于 API 或 SSE。
 
+在同一台 Linux 服务器反复拉取源码构建时，推荐使用以下命令（Node.js 24、npm、仓库指定的 Rust 工具链及原生编译依赖）：
+
 ```sh
-npm ci --prefix web --ignore-scripts
-npm run build --prefix web
-cargo build --locked --release -p tong-server
+git pull --ff-only && node scripts/build-production.mjs
 ```
 
-Linux 发布二进制位于 `target/release/tong-server`。将 `web/dist` 与二进制一起部署，并设置 `TONG_BOT_WEB_DIR` 指向静态目录。运行时至少需要 Linux、glibc 和可验证 TLS 证书的 CA bundle。
+脚本首次运行会用 `npm ci` **重装 `web/node_modules`**，后续校验通过则直接复用网页产物。Rust 默认 `-j 1`；有空闲 CPU 和内存时可用 `git pull --ff-only && CARGO_BUILD_JOBS=2 node scripts/build-production.mjs`。缓存条件及强制重建方式见[构建性能说明](build-performance.md)。脚本只构建，不会重启服务。
+
+手动分步构建的等效命令（不复用整份网页）：
+
+```sh
+npm ci --prefix web --include=dev --ignore-scripts
+npm run build --prefix web
+cargo build --locked --release -j 1 -p tong-server -p tong-media-tool
+```
+
+Linux 发布二进制位于 `target/release/tong-server` 和 `target/release/tong-media-tool`。构建全部成功后，将两个二进制和完整的 `web/dist` 一起部署，并设置 `TONG_BOT_WEB_DIR` 指向静态目录。构建目录应与线上静态目录分开，Vite 会先清空输出目录。运行时至少需要 Linux、glibc 和可验证 TLS 证书的 CA bundle。
 
 常用环境变量：
 
