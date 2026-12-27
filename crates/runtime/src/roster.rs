@@ -50,6 +50,8 @@ pub(crate) struct Query {
     /// `ROSTER_CACHE_MISS` instead of issuing a QQ request.
     pub cache_only: bool,
     pub lookup: Option<u32>,
+    /// 仅消息发送者缺失后的补查参与限频，普通成员 API 不受影响。
+    pub recheck_sender: bool,
     pub reply: Reply,
 }
 
@@ -218,37 +220,67 @@ async fn profile(channel: &Channel<'_>, uin: u32) -> Result<serde_json::Value> {
     Ok(profile)
 }
 
-/// Each authenticated connection owns its cache, its readers and its pending exchanges.
-pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Query>) {
+#[derive(Default)]
+struct Waiting {
+    readers: Vec<Reply>,
+    invalidated: bool,
+    recheck_sender: bool,
+}
+
+/// 读取缓存和交付网络结果前都要处理变更，避免把撤权前发起的查询写回缓存。
+pub(crate) async fn serve(
+    channel: Channel<'_>,
+    mut queries: mpsc::Receiver<Query>,
+    mut changed_groups: mpsc::Receiver<u32>,
+) {
     let mut cache = cache::Cache::default();
-    let mut waiters = HashMap::<Kind, Vec<Reply>>::new();
+    let mut waiters = HashMap::<Kind, Waiting>::new();
     let ranges = OnceCell::new();
     let mut pending = FuturesUnordered::new();
     let mut epoch = channel
         .cache_epoch
         .load(std::sync::atomic::Ordering::SeqCst);
+    let mut apply_changes = |cache: &mut cache::Cache, waiters: &mut HashMap<Kind, Waiting>| {
+        let current = channel
+            .cache_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if current != epoch {
+            epoch = current;
+            cache.clear();
+            for pending in waiters.values_mut() {
+                pending.invalidated = true;
+            }
+        }
+        while let Ok(group) = changed_groups.try_recv() {
+            for kind in [Kind::Members(group), Kind::GroupDetail(group), Kind::Groups] {
+                cache.remove(&kind);
+                if let Some(pending) = waiters.get_mut(&kind) {
+                    pending.invalidated = true;
+                }
+            }
+        }
+    };
     let fetch = |kind, deadline| {
         let channel = &channel;
         let ranges = &ranges;
         let operation = async move {
-            loop {
-                let version = channel
-                    .cache_epoch
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                let snapshot = load(channel, kind, ranges).await?;
-                if version
-                    == channel
-                        .cache_epoch
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return Ok((version, Arc::new(snapshot)));
-                }
-                // Never deliver a pre-change admin role to a waiter. Retry
-                // inside the original deadline instead of caching stale data.
+            let result = load(channel, kind, ranges).await;
+            // 分页时成员变化可能造成重复行。只对临时错误从第一页重读一次。
+            if matches!(kind, Kind::Members(_))
+                && result.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.code,
+                        "REQUEST_TIMEOUT" | "SSO_QUEUE_FULL" | "ROSTER_DUPLICATE_ID"
+                    )
+                })
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return load(channel, kind, ranges).await;
             }
+            result
         };
         async move {
-            let result: Result<_> = tokio::time::timeout_at(deadline, operation)
+            let result = tokio::time::timeout_at(deadline, operation)
                 .await
                 .unwrap_or(Err(Error {
                     code: "REQUEST_TIMEOUT",
@@ -267,28 +299,35 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
             } => cache.expire(Instant::now()),
             next = queries.recv() => {
                 let Some(query) = next else { return };
-                let current=channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
-                if current!=epoch { cache.clear(); epoch=current; }
+                apply_changes(&mut cache, &mut waiters);
                 if query.reply.is_closed() { continue }
+                let now = Instant::now();
+                let rechecked = query.recheck_sender && cache.recently_rechecked(&query.kind, now);
                 if query.cache_only {
-                    let snapshot = cache.get(&query.kind, Instant::now())
+                    let snapshot = cache.get(&query.kind, now)
                         .filter(|s| query.lookup.is_none_or(|id| s.contains(id)));
                     let _ = query.reply.send(match snapshot {
                         Some(snapshot) => Ok(snapshot.clone()),
                         None => Err(Error { code: "ROSTER_CACHE_MISS" }),
                     });
-                } else if let Some(readers) = waiters.get_mut(&query.kind) {
+                } else if let Some(waiting) = waiters.get_mut(&query.kind) {
+                    let readers = &mut waiting.readers;
                     readers.retain(|r| !r.is_closed());
                     if readers.len() < 64 {
+                        waiting.recheck_sender |= query.recheck_sender;
                         readers.push(query.reply);
                     } else {
                         let _ = query.reply.send(Err(Error { code: "ROSTER_BUSY" }));
                     }
-                } else if !query.refresh && let Some(snapshot) = cache.get(&query.kind, Instant::now())
-                    && query.lookup.is_none_or(|id| snapshot.contains(id)) {
+                } else if !query.refresh && let Some(snapshot) = cache.get(&query.kind, now)
+                    && (rechecked || query.lookup.is_none_or(|id| snapshot.contains(id))) {
                     let _ = query.reply.send(Ok(snapshot.clone()));
                 } else if waiters.len() < 4 {
-                    waiters.insert(query.kind, vec![query.reply]);
+                    waiters.insert(query.kind, Waiting {
+                        readers: vec![query.reply],
+                        recheck_sender: query.recheck_sender,
+                        ..Waiting::default()
+                    });
                     let seconds = if query.kind == Kind::FriendsProfiles { 240 } else { 18 };
                     pending.push(fetch(query.kind, Instant::now() + Duration::from_secs(seconds)));
                 } else {
@@ -296,21 +335,24 @@ pub(crate) async fn serve(channel: Channel<'_>, mut queries: mpsc::Receiver<Quer
                 }
             }
             Some((kind, deadline, result)) = pending.next(), if !pending.is_empty() => {
-                let current = channel.cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
-                if current != epoch { cache.clear(); epoch = current; }
-                if result.as_ref().is_ok_and(|(version, _)| *version != current)
-                    && Instant::now() < deadline {
-                    // Cover the final completion race for every API waiter,
-                    // without resetting the original network deadline.
+                apply_changes(&mut cache, &mut waiters);
+                let mut waiting = waiters.remove(&kind).expect("查询必须有对应的等待队列");
+                if waiting.invalidated && Instant::now() < deadline {
+                    waiting.invalidated = false;
+                    waiters.insert(kind, waiting);
                     pending.push(fetch(kind, deadline));
                     continue;
                 }
-                let result = result.and_then(|(version, snapshot)| {
-                    check(version == current, "REQUEST_TIMEOUT")?;
+                let result = result.and_then(|snapshot| {
+                    check(!waiting.invalidated, "REQUEST_TIMEOUT")?;
+                    let snapshot = Arc::new(snapshot);
                     cache.insert(kind, (Instant::now(), snapshot.clone()));
                     Ok(snapshot)
                 });
-                for reader in waiters.remove(&kind).unwrap_or_default() {
+                if waiting.recheck_sender {
+                    cache.mark_rechecked(&kind, Instant::now());
+                }
+                for reader in waiting.readers {
                     let _ = reader.send(result.clone());
                 }
             }

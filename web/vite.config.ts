@@ -32,6 +32,8 @@ export default defineConfig({
     emptyOutDir: true,
     assetsDir: 'assets',
     sourcemap: false,
+    // 发布插件已生成 gzip 文件，无需再压缩一次来显示体积。
+    reportCompressedSize: false,
   },
   server: {
     proxy: { '/admin/api': { target: process.env.TONG_API_PROXY ?? 'http://127.0.0.1:5080', changeOrigin: false } },

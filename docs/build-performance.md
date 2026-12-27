@@ -1,37 +1,25 @@
-# Release 构建缓存优化与实测
+# Release 构建缓存优化
 
-目标命令保持不变：
+```sh
+# 原地更新同一个构建目录，默认使用一个 Cargo 任务。
+git pull --ff-only && node scripts/build-production.mjs
+# 如果生产服务仍有足够资源，可先试两个任务。二选一即可。
+git pull --ff-only && CARGO_BUILD_JOBS=2 node scripts/build-production.mjs
+```
+
+- 网页和 Rust 顺序构建，避免两者同时占用内存。首次运行、Node 版本或依赖清单变化等情况下，脚本执行 `npm ci --ignore-scripts --include=dev`，需要可用的 npm 缓存或网络。请使用独立的构建目录，不要在同一个目录并发发布。
+- 网页缓存记录在 `web/node_modules/.cache/tong-production/`，不会发布到静态目录。校验 `web/` 下的文件名及内容（排除依赖、构建输出、覆盖率和测试结果目录）、脚本、`VITE_*`、`NODE_ENV` 和 `web/dist` 全部产物。仅修改后端时可跳过 TypeScript 和 Vite；网页改动或产物损坏时重新运行 `npm run build --prefix web`，仍检查类型、生成 `.br` 和 `.gz`。如需强制重打网页，删除 `web/node_modules/.cache/tong-production/web` 这一标记即可。
+- 两个 Rust 包始终由 `cargo build --locked --release` 校验，保留 ThinLTO、strip 和原输出路径。保持构建用户、仓库路径、`CARGO_HOME` 及工具链稳定；不要在每次拉取后清理缓存。提高 `CARGO_BUILD_JOBS` 会占用更多 CPU 和内存，应以服务器空闲资源和容器限额为准；资源紧张时保留 `1`。
+
+## 既有 Cargo 中间缓存基准
+
+下文为独立的缓存目录对比，目标命令保持不变：
 
 ```sh
 cargo build --locked --release -p tong-server -p tong-media-tool
 ```
 
-**本次没有达到整体 100 倍加速。** 不把缓存首次填充与无改动复建混算，也不通过降低发布优化、忽略源码变化或改锁文件来凑倍数。
-
-## 修改
-
-- `.cargo/config.toml` 将中间产物放到 `{cargo-cache-home}/tong-bot-build/{workspace-path-hash}`。Cargo 1.97.1 已验证支持该稳定配置，workspace hash 隔离不同仓库。
-- 本机源码在 WSL 的 `/mnt/d`，Cargo home 在 Linux ext4。fingerprint、生成源码和对象文件不再写到 Windows 挂载盘；最终二进制仍位于 `target/release`，打包路径不变。
-- 原目录日志出现整秒参考时间戳与带亚秒精度的生成文件时间戳比较，导致 `silk-codec/web_atoms/encoding_rs` 等未改动依赖额外重编译。迁移中间目录避免这个问题，并减少挂载盘上的缓存检查。
-- 未修改 Cargo.toml 的 release profile、Rust flags、依赖或业务代码。ThinLTO 和 strip 保留。
-- GitHub native job 显式设置 `CARGO_BUILD_BUILD_DIR=target`：原生 runner 不需要绕开挂载盘，继续使用现有 rust-cache 与打包目录。本轮未运行远程 CI，也未修改 Docker 构建。
-
-## 结果
-
-WSL/Linux、x86_64、Rust 1.97.1、16 个逻辑 CPU。每组稳定复建先预热一次，再各运行五次，全部测量样本均未重编译。墙钟时间含 cargo 子进程启动，不含 wsl.exe 启动。原目录组通过 `--config` 恢复旧 build-dir，其余构建参数一致。
-
-| 场景 | 原目录 | 原生中间缓存 | 加速 |
-| --- | ---: | ---: | ---: |
-| 预热后的无改动复建（五次中位数） | 5.484 s | 1.922 s | **2.85 倍** |
-| 中间缓存首次填充（各一次，带 --timings） | 123.863 s | 103.001 s | **1.20 倍** |
-
-初步测量曾出现 57.75 s 的无改动额外重编译，随后命中为 3.24/2.97 s；原生缓存另一次五样本中位数为 0.99 s。环境与挂载盘延迟有波动，正式结论使用上述等量样本，不挑最快结果。
-
-首次填充不是冷机器测试：保留了 registry 和 OS 文件缓存。真实源码改动后的重编译加速未测量；优化、代码生成和链接仍需实际执行，不能承诺每次首次构建都秒级完成。
-
-完整样本、测量方法和 SHA-256 见 [基准数据](benchmarks/release-build-cache.json)。两份 release 二进制迁移前后的大小与 SHA-256 **完全相同**，本次加速不以改变发布产物为代价。
-
-## 验证与使用
+### 验证与使用
 
 - 指定 release 构建成功，最终产物目录保持不变。
 - `tong-server --help` 成功；tong-media-tool 的真实 encode/decode 通过，962 B PCM 输入解码为预期 1920 B。媒体工具不提供 --help。

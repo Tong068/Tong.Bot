@@ -14,6 +14,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+mod group_join;
 #[cfg(test)]
 mod group_sender_tests;
 mod incoming;
@@ -637,6 +638,15 @@ impl Account {
         refresh: bool,
         lookup: Option<u32>,
     ) -> Result<Arc<crate::roster::Snapshot>> {
+        self.query_roster(kind, refresh, lookup, false).await
+    }
+    async fn query_roster(
+        &self,
+        kind: crate::roster::Kind,
+        refresh: bool,
+        lookup: Option<u32>,
+        recheck_sender: bool,
+    ) -> Result<Arc<crate::roster::Snapshot>> {
         let queries = self.roster_queries.lock().await.clone().ok_or(Error {
             code: "ACCOUNT_OFFLINE",
         })?;
@@ -648,6 +658,7 @@ impl Account {
                 refresh,
                 cache_only: false,
                 lookup,
+                recheck_sender,
                 reply,
             })
             .map_err(|e| Error {
@@ -675,6 +686,7 @@ impl Account {
                 refresh: false,
                 cache_only: true,
                 lookup,
+                recheck_sender: false,
                 reply,
             })
             .ok()?;
@@ -1305,13 +1317,15 @@ impl Account {
             let mut last_metrics = None;
             let disconnected=conn.cancelled();
             let mut acks: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<'_,(u32,std::result::Result<(),RequestError>)>>=futures_util::stream::FuturesUnordered::new();
+            let mut joins = group_join::Pending::new(self, store, &s.uin, &uid);
             let mut queued=std::collections::VecDeque::<incoming_memory::Pending>::new();
             let mut raw_queue=std::collections::VecDeque::<incoming_memory::Raw>::new();
             let mut buffer=Some(incoming_memory::Buffer::default());
             let mut admitting: Option<futures_util::future::BoxFuture<'_,Result<(core::message::Message,tokio::sync::OwnedSemaphorePermit)>>> = None;
             let mut incoming: futures_util::stream::FuturesOrdered<futures_util::future::BoxFuture<'_,(core::message::Message,tokio::sync::OwnedSemaphorePermit)>>=futures_util::stream::FuturesOrdered::new();
             let mut work:Option<futures_util::future::BoxFuture<'_,crate::business::Completion>>=None;
-            let roster = crate::roster::serve(channel(), roster_rx);
+            let (changed_groups, group_changes) = tokio::sync::mpsc::channel(64);
+            let roster = crate::roster::serve(channel(), roster_rx, group_changes);
             tokio::pin!(roster);
             let packets = crate::business::serve(channel(), packet_rx);
             tokio::pin!(packets);
@@ -1393,6 +1407,7 @@ impl Account {
                 result=&mut health=>{result.map_err(convert)?;return Ok(())},
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
+                Some(())=joins.finish_next()=>{},
                 packed=async { packing.as_mut().unwrap().await },if packing.is_some()=>{
                     packing=None;
                     let (ready,message)=packed.map_err(convert)?;
@@ -1519,10 +1534,12 @@ impl Account {
                                 Ok(Some(PushNotification::FriendRequest(request))) =>
                                     crate::messages::friend_request(&store.root, s.uin.parse().expect("validated account UIN"), &uid, request),
                                 Ok(Some(PushNotification::Group(n))) => {
-                                    if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease") {
+                                    if matches!(n.kind, "group_admin" | "group_increase" | "group_decrease")
+                                        && changed_groups.try_send(n.group).is_err() {
+                                        // 突发通知超出队列时，宁可清空所有名单也不能漏掉撤权。
                                         self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
                                     }
-                                    crate::messages::notify(&store.root,&s.uin,&uid,n)
+                                    joins.handle(n)
                                 },
                                 Ok(Some(PushNotification::RosterChanged(operations))) => {
                                     self.cache_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
