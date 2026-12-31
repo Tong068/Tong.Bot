@@ -30,7 +30,7 @@ export function Overview({ instances, connections, sign, signError, live, accoun
 }) {
   const counts = overviewCounts(instances, connections);
   const alerts = [
-    ...(instances ?? []).filter(i => i.error).map(i => ({ id: `i:${i.id}`, name: i.displayName, text: statusError(i.error!), href: pageLink('accounts', i.id) })),
+    ...(instances ?? []).filter(i => i.error).map(i => ({ id: `i:${i.id}`, name: i.displayName, text: statusError(i.error!, i.signingRejection), href: pageLink('accounts', i.id) })),
     ...(connections ?? []).filter(c => c.status?.error).map(c => ({ id: `c:${c.id}`, name: c.name, text: statusError(c.status!.error!), href: pageLink('nodes', c.instanceId) })),
     ...(live.error || live.gap ? [{ id: 'stream', name: '事件流', text: live.error || live.gap, href: pageLink('logs') }] : []),
   ];
@@ -50,7 +50,7 @@ export function Overview({ instances, connections, sign, signError, live, accoun
         {connections === null ? <p className="muted">{connectionsError ? '连接数据暂不可用，请重试。' : '正在读取连接…'}</p> : !connections.length ? <Empty title="尚未配置连接"><a href="#nodes">添加 HTTP 或 WebSocket 连接</a></Empty> : <div className="compact-list">{connections.slice(0, 5).map(c => <a className="compact-row" key={c.id} href={pageLink('nodes', c.instanceId)}><span className="row-identity"><strong>{c.name}<small className="inline-meta">{CONNECTION_KINDS.find(k => k.kind === c.kind)?.title}</small></strong><small className="truncate">{connectionAddress(c)}</small></span><Badge tone={c.status?.state === 'error' ? 'bad' : c.enabled && c.status && nodeAvailable(c.status) ? 'good' : 'neutral'}>{c.enabled ? stateName(c.status?.state ?? '未报告') : '已停用'}</Badge></a>)}</div>}
       </section>
       <section className="panel overview-logs"><div className="panel-title"><h2>最近日志</h2><a href="#logs">查看日志</a></div>
-        {!live.logs.length ? <Empty title="等待账号活动">最近收发消息和账号活动会显示在这里。</Empty> : <div className="recent-logs">{live.logs.slice(-10).reverse().map((log, index) => <a key={`${log.time}-${index}`} href={pageLink('logs', log.instanceId)}><time>{timeLabel(log.time)}</time><span className="muted">{logDirectionName(log.direction)}</span><span className="recent-account">{instances?.find(i => i.id === log.instanceId)?.displayName ?? log.instanceId}</span><span className="truncate">{log.summary}</span></a>)}</div>}
+        {!live.logs.length ? <Empty title="等待账号活动">最近收发消息和账号活动会显示在这里。</Empty> : <div className="recent-logs">{live.logs.slice(-10).reverse().map((log, index) => <a key={`${log.time}-${index}`} href={pageLink('logs', log.instanceId)}><time>{timeLabel(log.time)}</time><span className="muted">{logDirectionName(log.direction)}</span><span className="recent-account">{instances?.find(i => i.id === log.instanceId)?.displayName ?? log.instanceId}</span><span className={log.details?.diagnosticCode === 'SIGNING_STORE_ERROR' ? undefined : 'truncate'}>{log.summary}</span></a>)}</div>}
       </section>
       <div className="overview-aside"><SignHealth status={sign} error={signError} /><section className="panel"><div className="panel-title"><h2>当前异常</h2><Badge tone={alerts.length ? 'warn' : 'neutral'}>{alerts.length}</Badge></div>{alerts.length ? <div className="alert-list">{alerts.map(a => <a key={a.id} href={a.href}><strong>{a.name}</strong><span>{a.text}</span></a>)}</div> : <p className="muted">{instances === null || connections === null ? '等待状态数据' : '账号与连接未报告异常'}</p>}</section><a className="quick-link" href="#debug"><TerminalSquare size={17} />打开调试工作台</a></div>
     </div>

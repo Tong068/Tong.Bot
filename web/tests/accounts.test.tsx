@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Accounts } from '../src/Accounts';
+import { Overview } from '../src/Overview';
 import { api, ApiError } from '../src/api';
 import type { InstanceStatus } from '../src/types';
 
@@ -14,6 +15,78 @@ function imageUrls() {
 }
 
 describe('account login and deletion', () => {
+  it('账号、登录弹窗和概览均先显示完整存储建议，再单独展示技术信息', async () => {
+    const user = userEvent.setup();
+    const code = 'SIGNING_HTTP_OUTCOME_UNKNOWN';
+    const reason = '设置设备目录权限失败：权限不足，请检查签名服务运行用户是否为设备目录的所有者，以及挂载卷是否允许修改权限。';
+    const signingRejection = { code, diagnosticCode: 'SIGNING_STORE_ERROR', reason, httpStatus: 503, remoteApiCode: 1503, remoteCode: 'STATE_IO',
+      platform: 'linux', route: 'create-context', attempt: 1, remoteRequestId: 'ec42dd90-b6d3-4dbc-8786-2bb134409294',
+      hint: 'private-hint', message: 'private-message', storage: { operation: 'private-operation' } };
+    const failed = { ...instance, error: code, signingRejection };
+    const expected = `${reason}\n签名 HTTP 操作结果尚未确认，已停止发送并保留原请求对账。\ncreate-context · HTTP 503 · 业务码 1503 · STATE_IO（${code}）`;
+    const { rerender } = render(<Accounts instances={[failed]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    expect(screen.getByText(/设置设备目录权限失败/).textContent).toBe(expected);
+    await user.click(screen.getByText('签名诊断'));
+    expect(screen.getByText(signingRejection.remoteRequestId)).toBeVisible();
+    expect(screen.getByText('SIGNING_STORE_ERROR', { selector: 'dd code' })).toBeVisible();
+    expect(screen.getByText('linux', { selector: 'dd code' })).toBeVisible();
+    expect(screen.getAllByText(/设置设备目录权限失败/)).toHaveLength(1);
+    await user.click(screen.getByRole('button', { name: '二维码' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByRole('alert').textContent).toBe(expected);
+    expect(document.body).not.toHaveTextContent('private-');
+
+    const log = { time: '2026-12-07T02:00:00Z', instanceId: failed.id, account: 0, direction: 'system',
+      kind: 'lifecycle', chatType: '', chatId: 0, chatName: '', senderId: 0, senderName: '',
+      operation: 'sign-http', code, summary: reason, details: { diagnosticCode: 'SIGNING_STORE_ERROR' } };
+    rerender(<Overview instances={[failed]} connections={[]} sign={null} signError=""
+      live={{ status: 'live', error: '', gap: '', logs: [log] }} />);
+    expect(screen.getByText(/设置设备目录权限失败.*HTTP 503/).textContent).toBe(expected);
+    expect(screen.getByText(reason)).not.toHaveClass('truncate');
+    expect(document.body).not.toHaveTextContent('private-');
+  });
+
+  it('二维码轮询先收到 409 时使用本地签名诊断，拒绝错型和超长原因', async () => {
+    const user = userEvent.setup();
+    const code = 'SIGNING_HTTP_OUTCOME_UNKNOWN';
+    const reason = '打开设备锁文件失败：权限不足，请检查签名服务对设备目录及文件的访问权限。';
+    const response = (text: unknown) => Response.json({ error: { code, message: 'private-message',
+      signingRejection: { code, diagnosticCode: 'SIGNING_STORE_ERROR', reason: text, remoteCode: 'STATE_IO', httpStatus: 503, remoteApiCode: 1503,
+        platform: 'linux', route: 'create-context', action: null, attempt: 1, hint: 'private-hint' } } }, { status: 409 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response(reason))
+      .mockResolvedValueOnce(response('private-text'.repeat(8192))).mockResolvedValueOnce(response({ text: 'private-text' })));
+    render(<Accounts instances={[{ ...instance, connected: true, state: 'fetching-qr' }]} nodes={[]} loading={false} refresh={vi.fn()} />);
+    for (const expected of [reason, '操作结果尚未确认', '操作结果尚未确认']) {
+      await user.click(screen.getByRole('button', { name: '二维码' }));
+      const dialog = within(screen.getByRole('dialog'));
+      const alert = await dialog.findByRole('alert');
+      expect(alert).toHaveTextContent(expected);
+      expect(alert).toHaveTextContent(code);
+      expect(alert).not.toHaveTextContent('private-');
+      await user.click(dialog.getByRole('button', { name: '关闭' }));
+    }
+  });
+
+  it('签名拒绝显示本次操作和业务码，展开可查服务端请求 ID，不沿用已过期诊断', async () => {
+    const user = userEvent.setup();
+    const code = 'SIGNING_REMOTE_REJECTED';
+    const signingRejection = { code, reason: '签名核心拒绝了请求，具体原因未识别', httpStatus: 409,
+      remoteApiCode: 2409, remoteCode: 'UNRECOGNIZED_REMOTE_ERROR', platform: 'macos', action: 'next',
+      route: 'context-action', attempt: 1, remoteRequestId: 'ec42dd90-b6d3-4dbc-8786-2bb134409294' };
+    const failed = { ...instance, error: code, signingRejection };
+    const props = { nodes: [], loading: false, refresh: vi.fn() };
+    const { rerender } = render(<Accounts {...props} instances={[failed]} />);
+    expect(screen.getByText(/签名核心拒绝了请求.*next.*HTTP 409.*业务码 2409/)).toBeInTheDocument();
+    await user.click(screen.getByText('签名诊断'));
+    expect(screen.getByText(signingRejection.remoteRequestId)).toBeVisible();
+    expect(screen.getByText('macos')).toBeVisible();
+    expect(screen.queryByText(/UNRECOGNIZED_REMOTE_ERROR/)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '查看此账号的日志' })).toHaveAttribute('href', '#logs?account=one');
+    rerender(<Accounts {...props} instances={[{ ...failed, error: 'SIGNING_UNAUTHORIZED' }]} />);
+    expect(screen.queryByText('签名诊断')).not.toBeInTheDocument();
+    expect(screen.queryByText(/2409/)).not.toBeInTheDocument();
+  });
+
   it.each([false, true])('扫码未完成时可直接获取新二维码，不先发停止请求（已有票据：%s）', async hasTickets => {
     const command = vi.spyOn(api, 'command').mockResolvedValue(undefined);
     const qr = vi.spyOn(api, 'qr').mockImplementation(() => new Promise(() => {}));

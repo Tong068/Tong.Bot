@@ -1,5 +1,6 @@
 //! A logical mutation owns its immutable wire body and key, including when its waiter is dropped.
 use super::*;
+use crate::remote::rejection::{self, SigningRejection};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, Notify};
@@ -44,6 +45,8 @@ pub(in crate::remote) struct Transport {
     instance: Option<uuid::Uuid>,
     commands: Option<String>,
     operation: &'static str,
+    action: Option<&'static str>,
+    platform: Option<&'static str>,
 }
 
 pub(in crate::remote) struct LogicalRequest {
@@ -77,6 +80,10 @@ impl LogicalRequest {
             Some("report_next") => "report_next",
             _ => route(&path),
         };
+        // 诊断只读取编码前的白名单字段，不保存原始参数，也不参与传输协商。
+        let action = rejection::action(&body);
+        let platform = rejection::platform(&path, &body);
+        let login_attempt = endpoint.rejections.lock().unwrap().login_attempt;
         if compact {
             wire::encode(&mut body);
         }
@@ -90,6 +97,8 @@ impl LogicalRequest {
                 instance,
                 commands,
                 operation,
+                action,
+                platform,
             },
             key: uuid::Uuid::new_v4().to_string(),
             body: Zeroizing::new(serde_json::to_vec(&body).expect("JSON value")),
@@ -110,7 +119,7 @@ impl LogicalRequest {
                     crate::logging::PARENT_REQUEST_ID.scope(parent, async move {
                         // All attempts share a single immutable key and encoded body.
                         let result = tokio::time::timeout(Duration::from_secs(45), async {
-                            let mut uncertain = false;
+                            let mut uncertain = None;
                             for attempt in 0..3 {
                                 if attempt > 0 {
                                     tokio::time::sleep(
@@ -137,24 +146,31 @@ impl LogicalRequest {
                                     .as_ref()
                                     .is_err_and(|e| e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN")
                                 {
-                                    uncertain = true;
+                                    uncertain = result.err();
                                     continue;
                                 }
                                 // Admission/rate errors on a reconciliation attempt do not settle the
                                 // earlier execution. Only an immutable successful receipt can advance it.
-                                if uncertain && result.is_err() {
+                                if uncertain.is_some() && result.is_err() {
                                     continue;
                                 }
                                 return result;
                             }
-                            Err(Error {
-                                code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
-                            })
+                            Err(uncertain.unwrap_or_else(Failure::unknown))
                         })
                         .await
-                        .unwrap_or(Err(Error {
-                            code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
-                        }));
+                        .unwrap_or_else(|_| Err(Failure::unknown()))
+                        .map_err(|failure| {
+                            // 每次失败都写日志，只有最终未恢复的逻辑请求才进入账号诊断。
+                            if let Some(diagnostic) = failure.diagnostic {
+                                endpoint
+                                    .rejections
+                                    .lock()
+                                    .unwrap()
+                                    .record(login_attempt, *diagnostic);
+                            }
+                            Error { code: failure.code }
+                        });
                         *pending.result.lock().await = Some(result);
                         pending.ready.notify_waiters();
                     }),
@@ -188,7 +204,8 @@ impl LogicalRequest {
                 Some((&self.key, &self.body, &self.transport)),
                 2,
             )
-            .await;
+            .await
+            .map_err(Failure::into_error);
             if result.is_ok()
                 || (self.is_close()
                     && result
@@ -200,18 +217,44 @@ impl LogicalRequest {
         }
     }
     pub fn is_close(&self) -> bool {
+        // 收尾判定独立于日志操作名白名单。
         let body: Value = serde_json::from_slice(&self.body).expect("logical request JSON");
         body["op"] == "close" || body["action"]["op"] == "close"
     }
 }
 
-pub(in crate::remote) async fn send(
+// 诊断只随当前请求返回。共享查询、旧请求对账均不写入当前登录。
+struct Failure {
+    code: &'static str,
+    diagnostic: Option<Box<SigningRejection>>,
+}
+
+impl Failure {
+    fn unknown() -> Self {
+        Self {
+            code: "SIGNING_HTTP_OUTCOME_UNKNOWN",
+            diagnostic: None,
+        }
+    }
+
+    fn into_error(self) -> Error {
+        Error { code: self.code }
+    }
+}
+
+pub(in crate::remote) async fn get(endpoint: &Endpoint, path: &str, attempt: u8) -> Result<Value> {
+    send(endpoint, reqwest::Method::GET, path, None, attempt)
+        .await
+        .map_err(Failure::into_error)
+}
+
+async fn send(
     endpoint: &Endpoint,
     method: reqwest::Method,
     path: &str,
     mutation: Option<(&str, &[u8], &Transport)>,
     attempt: u8,
-) -> Result<Value> {
+) -> std::result::Result<Value, Failure> {
     let _permit = if mutation.is_some() {
         Some(
             endpoint
@@ -247,6 +290,15 @@ pub(in crate::remote) async fn send(
         .http
         .request(method, format!("{}{path}", endpoint.url))
         .bearer_auth(endpoint.token.as_str());
+    let action = mutation.and_then(|(_, _, t)| t.action);
+    let platform = mutation.and_then(|(_, _, t)| t.platform);
+    // 能力查询和探活由整个端点共用，不能使用首个请求者的账号身份。
+    let shared_events = if mutation.is_none() {
+        endpoint.events.as_ref().map(crate::Events::unscoped)
+    } else {
+        None
+    };
+    let events = shared_events.as_ref().or(endpoint.events.as_ref());
     if let Some((key, body, transport)) = mutation {
         if let Some(instance) = transport.instance {
             request = request.header("x-tong-client-id", instance.to_string());
@@ -272,16 +324,18 @@ pub(in crate::remote) async fn send(
     let failed = |stage, status, code, timeout| {
         // Only fixed categories: reqwest errors can contain URLs, and response
         // bodies can contain credentials, signatures or untrusted remote text.
-        if let Some(events) = &endpoint.events {
+        if let Some(events) = events {
             events.publish(
                 "sign-http",
-                json!({"route":route(path), "attempt":attempt, "stage":stage,
+                json!({"route":route(path), "action":action, "platform":platform, "attempt":attempt, "stage":stage,
                 "httpStatus":status,"timeout":timeout,"code":code}),
             );
         } else {
             tracing::warn!(
                 operation = "sign-http",
                 route = route(path),
+                action,
+                platform,
                 attempt,
                 stage,
                 http_status = status,
@@ -289,7 +343,10 @@ pub(in crate::remote) async fn send(
                 code,
             );
         }
-        Error { code }
+        Failure {
+            code,
+            diagnostic: None,
+        }
     };
     counter.send(mutation.map_or(0, |(_, body, _)| body.len()));
     let response = request.send().await.map_err(|error| {
@@ -313,6 +370,7 @@ pub(in crate::remote) async fn send(
         *admission.backoff.lock().unwrap() = None;
     }
     drop(probe);
+    let remote_request_id = rejection::request_id(response.headers());
     let response_failed =
         |stage, timeout| failed(stage, Some(status.as_u16()), unknown().code, timeout);
     let mut stream = response.bytes_stream();
@@ -419,65 +477,49 @@ pub(in crate::remote) async fn send(
     } else {
         code
     };
-    // Log only known protocol codes, never arbitrary remote text or context IDs.
-    let remote_code = match message {
-        known @ ("HTTP_OUTCOME_UNKNOWN_RECONCILE_SAME_KEY"
-        | "OWNER_TASK_FAILED"
-        | "IDEMPOTENCY_CONFLICT"
-        | "GENERATION_MISMATCH"
-        | "GENERATION_OR_CONNECTION_MISMATCH"
-        | "CONNECTION_MISMATCH"
-        | "CALLBACK_BINDING_MISMATCH"
-        | "TRANSPORT_UIN_MISMATCH"
-        | "TRANSPORT_SEQUENCE_REUSED"
-        | "SEQUENCE_ALREADY_USED"
-        | "CONNECTION_OR_SEQUENCE_INVALID"
-        | "CONTEXT_CLOSED"
-        | "CONTEXT_OR_HANDLE_NOT_FOUND"
-        | "RESOURCE_LIMIT"
-        | "UNAUTHORIZED"
-        | "ACCESS_TOKEN_INVALID"
-        | "ACCOUNT_QUOTA_REQUIRED"
-        | "ACCOUNT_QUOTA_EXCEEDED"
-        | "ACCOUNT_REVOKED"
-        | "ACCOUNT_IDENTITY_REQUIRED"
-        | "SECURITY_REQUEST_NOT_DUE"
-        | "ACCOUNT_STAGE_REQUIRED"
-        | "DEVICE_OWNER_BUSY"
-        | "DEVICE_SIGNING_BUSY"
-        | "SESSION_STORE_BUSY"
-        | "SIGN_STORE_BINDING"
-        | "RECOVERY_BINDING_MISMATCH"
-        | "RECOVERY_EXPIRED"
-        | "RECOVERY_STATE"
-        | "SESSION_VERIFICATION_REQUIRED"
-        | "RECOVERY_INITIALIZATION_REQUIRED"
-        | "SIGNING_PLATFORM_UNSUPPORTED"
-        | "TOKEN_SOURCE_PLATFORM"
-        | "MACOS_PROFILE_REQUIRES_LINUX_X64"
-        | "MACOS_AUTHENTICATED_TOKEN_UNAVAILABLE"
-        | "SECURITY_ECDSA_REJECTED"
-        | "SECURITY_GCM_AUTHENTICATION"
-        | "SECURITY_AUTHENTICATED_TOKEN_UNAVAILABLE"
-        | "JSON_INVALID") => known,
-        _ => "UNRECOGNIZED_REMOTE_ERROR",
-    };
-    if let Some(events) = &endpoint.events {
-        events.publish("sign-http", json!({"route":route(path), "attempt":attempt,"stage":"remote-rejection",
-            "httpStatus":status.as_u16(),"remoteApiCode":value["code"].as_i64(),"remoteCode":remote_code,"code":code}));
+    // 以上错误码完全由上游协议决定。扩展诊断不得改变重试、对账或设备占用。
+    let remote_api_code = value["code"].as_i64();
+    let (category, reason, remote_code) =
+        rejection::classify(status, remote_api_code, route(path), &value);
+    let diagnostic_code =
+        (category != code && remote_code != "UNRECOGNIZED_REMOTE_ERROR").then_some(category);
+    let diagnostic = if let Some(events) = events {
+        let rejection = Box::new(SigningRejection {
+            diagnostic_code,
+            code,
+            reason,
+            remote_code,
+            remote_api_code,
+            remote_request_id,
+            http_status: status.as_u16(),
+            route: route(path),
+            action,
+            platform,
+            attempt,
+        });
+        let mut data = json!(rejection);
+        data["stage"] = json!("remote-rejection");
+        events.publish("sign-http", data);
+        Some(rejection)
     } else {
         tracing::warn!(
             operation = "sign-http",
             route = route(path),
+            action,
+            platform,
             attempt,
             stage = "remote-rejection",
             http_status = status.as_u16(),
-            remote_api_code = value["code"].as_i64(),
+            remote_api_code,
+            diagnostic_code,
             remote_code,
+            remote_request_id = remote_request_id.map(tracing::field::display),
             code,
+            message = reason.as_ref(),
         );
-    }
-    Err(Error { code })
+        None
+    };
+    Err(Failure { code, diagnostic })
 }
 
 fn route(path: &str) -> &'static str {

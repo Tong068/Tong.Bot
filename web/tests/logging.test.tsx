@@ -73,3 +73,32 @@ it('只在点击复制时序列化日志', async () => {
   expect(text).toHaveBeenCalledOnce();
   expect(await navigator.clipboard.readText()).toBe(JSON.stringify(base, null, 2));
 });
+
+it('签名日志可按操作、平台、远端业务码、错误名和服务端请求 ID 搜索', () => {
+  const sign = { ...base, operation: 'sign-http', category: 'signing', level: 'WARN',
+    code: 'SIGNING_LOGIN_STATE', summary: '签名操作与登录阶段不符',
+    details: { action: 'complete_login', platform: 'macos', route: 'context-action', httpStatus: 409,
+      remoteApiCode: 2409, remoteCode: 'LOGIN_OPERATION_OUT_OF_ORDER', remoteRequestId: 'sign-trace-123', other: 'hidden-field' },
+  } satisfies QqLog;
+  for (const query of ['complete_login', 'macOS', 'context-action', '409', '2409', 'login_operation_out_of_order', 'sign-trace-123']) {
+    expect(filterLogs([base, sign], '', '', '', query)).toEqual([sign]);
+  }
+  expect(filterLogs([sign], '', '', '', 'hidden-field')).toHaveLength(0);
+});
+
+it('实时签名日志与快照保留同一条完整的存储诊断，可按建议或技术信息检索', async () => {
+  const summary = '写入设备绑定临时文件失败：存储空间不足，请检查签名服务状态卷的剩余空间和可用 inode。';
+  const log = { ...base, operation: 'sign-http', category: 'signing', level: 'WARN', code: 'SIGNING_HTTP_OUTCOME_UNKNOWN', summary,
+    details: { diagnosticCode: 'SIGNING_STORE_ERROR', platform: 'linux', route: 'create-context', httpStatus: 503, remoteApiCode: 1503, remoteCode: 'STATE_IO' },
+  } satisfies QqLog;
+  const store = new LiveStore();
+  store.accept({ sequence: 1, kind: 'sign-http', time: log.time, instanceId: log.instanceId, data: {}, log });
+  store.flush();
+  expect(store.snapshot().logs).toEqual([log]);
+  vi.spyOn(api, 'logs').mockResolvedValue([{ ...log }]);
+  await store.reloadLogs();
+  for (const query of ['写入设备绑定临时文件', 'inode', 'STATE_IO', '1503', 'SIGNING_STORE_ERROR']) {
+    expect(filterLogs(store.snapshot().logs, '', '', '', query)).toEqual([log]);
+  }
+  store.stop();
+});

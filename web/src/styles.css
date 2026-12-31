@@ -133,6 +133,7 @@
   .recent-account { overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
   .alert-list { display: grid; gap: 10px; max-block-size: 220px; overflow: auto; }
   .alert-list a { display: grid; gap: 3px; color: var(--bad); font-size: .75rem; overflow-wrap: anywhere; }
+  .row-error, .notice.error, .alert-list a > span { white-space: pre-line; }
   .quick-link { display: flex; gap: 8px; align-items: center; padding: 10px 14px; font-size: .8125rem; }
   .profile-health { display: flex; flex-wrap: wrap; gap: 8px; margin-block-start: 10px; }
   .profile-health > div { display: flex; align-items: center; gap: 8px; padding: 5px 8px; background: var(--surface-alt); border-radius: 6px; font-size: .8125rem; }

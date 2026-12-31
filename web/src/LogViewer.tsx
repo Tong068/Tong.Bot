@@ -3,11 +3,12 @@ import { createLogSearch, filterLogs, memoizeMatch } from './logFilter';
 export { filterLogs } from './logFilter';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Download, Pause, Play, RefreshCw } from 'lucide-react';
-import { exportJsonLines } from './api';
+import { exportJsonLines, signingSummary } from './api';
 import type { DiagnosticEvent, InstanceStatus, QqLog } from './types';
 import type { LiveState } from './stream';
 import { useLiveSelector, type LiveStore } from './stream';
 import { Badge, CopyButton, Empty, Field, Modal, Notice, JsonView, timeLabel } from './ui';
+import { SigningFields } from './SigningFields';
 
 export type LiveData = LiveState & { reloadLogs: () => Promise<void> };
 const noEvents: DiagnosticEvent[] = [];
@@ -28,6 +29,7 @@ const LogRow = memo(function LogRow({ log, displayName, onSearch, onSelect }: {
   log: QqLog; displayName?: string; onSearch: (query: string) => void; onSelect: (log: QqLog) => void;
 }) {
   const requestId = log.requestId;
+  const sign = log.operation === 'sign-http' ? log.details : undefined;
   return <>
     <div className="log-meta">
       <time dateTime={log.time} title={new Date(log.time).toLocaleString()}>{timeLabel(log.time)}</time>
@@ -40,6 +42,7 @@ const LogRow = memo(function LogRow({ log, displayName, onSearch, onSelect }: {
     </div>
     <div className="log-content">
       <p>{log.summary}
+        {sign && <small className="log-code">{signingSummary(sign, log.code)}</small>}
         {log.code && (log.level === 'WARN' || log.level === 'ERROR') && <small className="log-code">{log.code}</small>}
         {log.durationMs != null && <small className="log-code">{log.durationMs} ms</small>}
         {requestId && <button type="button" className="log-request" title={requestId} onClick={() => onSearch(requestId)}>请求 {requestId.slice(0, 8)}</button>}
@@ -100,7 +103,21 @@ export function Logs({ live, instances, initialAccount = '' }: { live: LiveData;
         })}
       </div>}
     </div><p className="footnote">重载合并服务端最近 2000 条活动日志；重启前的日志不保留，断线遗漏不保证全部恢复。此页最多保留 2000 条，导出仅包含当前筛选结果。</p>
-    {selected && <Modal title="日志详情" wide onClose={() => setSelected(null)}><p>{selected.summary}</p>{selected.content && <p className="log-protocol-content"><code>{selected.content}</code></p>}<dl className="log-details"><dt>时间</dt><dd>{new Date(selected.time).toLocaleString()} ({selected.time})</dd><dt>等级 / 分类</dt><dd>{logLevelName(selected.level ?? 'INFO')} / {logCategoryName(selected.category ?? selected.kind)}</dd><dt>账号</dt><dd>{selected.accountName || selected.instanceId || '系统'} {selected.account || ''}</dd>{selected.code && <><dt>错误 / 结果码</dt><dd>{selected.code}</dd></>}{selected.requestId && <><dt>请求 ID</dt><dd><code>{selected.requestId}</code> <button type="button" onClick={() => { setSearch(selected.parentRequestId || selected.requestId!); setSelected(null); }}>查看关联日志</button></dd></>}{selected.durationMs != null && <><dt>耗时</dt><dd>{selected.durationMs} ms</dd></>}</dl>{selected.hint && <Notice>{selected.hint}</Notice>}<details><summary>原始结构化数据</summary><JsonView value={selected} /></details></Modal>}
+    {selected && <Modal title="日志详情" wide onClose={() => setSelected(null)}>
+      <p>{selected.summary}</p>
+      {selected.content && <p className="log-protocol-content"><code>{selected.content}</code></p>}
+      <dl className="log-details">
+        <dt>时间</dt><dd>{new Date(selected.time).toLocaleString()} ({selected.time})</dd>
+        <dt>等级 / 分类</dt><dd>{logLevelName(selected.level ?? 'INFO')} / {logCategoryName(selected.category ?? selected.kind)}</dd>
+        <dt>账号</dt><dd>{selected.accountName || selected.instanceId || '系统'} {selected.account || ''}</dd>
+        {selected.code && <><dt>错误 / 结果码</dt><dd>{selected.code}</dd></>}
+        {selected.operation === 'sign-http' && selected.details && <SigningFields data={selected.details} />}
+        {selected.requestId && <><dt>请求 ID</dt><dd><code>{selected.requestId}</code> <button type="button" onClick={() => { setSearch(selected.parentRequestId || selected.requestId!); setSelected(null); }}>查看关联日志</button></dd></>}
+        {selected.durationMs != null && <><dt>耗时</dt><dd>{selected.durationMs} ms</dd></>}
+      </dl>
+      {selected.hint && <Notice>{selected.hint}</Notice>}
+      <details><summary>原始结构化数据</summary><JsonView value={selected} /></details>
+    </Modal>}
   </>;
 }
 

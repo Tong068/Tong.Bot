@@ -306,7 +306,7 @@ export function PasswordLogin({ instance, newLogin, onClose, onQr, refresh }: {
           <PasswordField key={revision} label="QQ 密码" hint="密码仅用于本次登录，成功后只保存登录票据。"
             name="password" required autoFocus={!!instance.uin || !!lastUin} autoComplete="off" disabled={operation.busy}
             spellCheck={false} maxLength={256} validate={value => passwordError(value, false)} placeholder="输入 QQ 密码" />
-          {instance.error && !operation.busy && !operation.error && <Notice kind="error">{statusError(instance.error)}</Notice>}
+          {instance.error && !operation.busy && !operation.error && <Notice kind="error">{statusError(instance.error, instance.signingRejection)}</Notice>}
           <div className="form-actions">
             <button type="button" onClick={onClose}>取消</button>
             {instance.error && <button type="button" disabled={operation.busy} onClick={onQr}><QrCode size={16} />改用扫码登录</button>}

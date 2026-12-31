@@ -33,7 +33,7 @@ Tong.Bot React 管理台只调用 `/admin/api`，不依赖 旧管理网页 API�
 | `/debug/activity` | GET SSE；合并所有账号的 OneBot 事件和 API 调用，供开发者工具实时活动使用；与 `/events` 诊断流独立 |
 | `/debug/upload` | POST multipart `file`；最多 512 KiB PNG/JPEG/GIF/WebP，返回标准 image 段可用的 base64 file；上传本身不发送 QQ |
 | `/events?after={seq}&streamId={id}` | GET 认证实时 SSE；可检测续接缺口，不支持历史回放；支持 Last-Event-ID，断开后重新认证 |
-| `/logs` | GET 当前内存 QQ 消息日志快照（最近 128 条保留协议事件中的消息部分） |
+| `/logs` | GET 当前内存活动日志快照（最近 2000 条，包括 `sign-http`；重启后不保留） |
 | `/streams/status` | GET 实时流缓冲容量、回放能力和内存快照保留策略 |
 | `/audit` | GET 动作、结果和脱敏账号；不含正文、密码或票据 |
 | `/nodes` | GET 实际 OneBot 节点状态；全局连接按账号展开，不含凭据 |
@@ -86,6 +86,10 @@ Mac 和 Linux 密码登录可在 QQ 提供有效新设备确认参数时使用�
 `/start` 和 `/renew-qr` 可传 `?expectedUin=12345678` 限制本次登录的 QQ。新实例仍独立生成设备，扫码确认与目标不符时返回 `LOGIN_ACCOUNT_MISMATCH`，不会借用其他实例的票据或提前绑定。无目标的新建扫码不传此参数。
 
 启动、重新扫码和密码登录成功受理时返回 `loginAttemptId`（UUID）。实例列表包含同名字段以及 `lastLoginAt`（最近一次验证上线的 Unix 毫秒时间，无记录时为 `null`）。一次登录内的重连保留编号，重新发起登录会更换编号。插件可对 `GET /qr`、`GET/POST /verification`、`POST /stop` 和 `DELETE /instances/{id}` 追加查询参数 `?loginAttemptId=...`；编号过期返回 409 `LOGIN_ATTEMPT_CHANGED`。带编号的停止不打断在线账号。
+
+`GET /instances` 的 `error` 仍是稳定错误码。本次登录停止时若有匹配的签名拒绝，`signingRejection` 提供 `code`、本地中文 `reason`、`route`、`action`、`platform`、`attempt`、`httpStatus`、`remoteApiCode`、`remoteCode` 和 `remoteRequestId`；否则为 `null`。新登录会清空旧诊断。未识别的远端消息用 `UNRECOGNIZED_REMOTE_ERROR` 代替；不可用的操作、平台、业务码或服务端追踪编号为 `null`。`sign-http` 活动日志的 `details` 包含相同的可用诊断字段，中文原因在 `summary`，Bot 错误码在 `code`。
+
+`signingRejection.code` 与 `error` 一致。若识别到更具体的原因，可选的 `diagnosticCode` 用于检索和展示，不参与重试判断。例如 Linux 创建上下文遇到 `503 / 1503 / STATE_IO` 时，`code` 仍是 `SIGNING_HTTP_OUTCOME_UNKNOWN`，`diagnosticCode` 为 `SIGNING_STORE_ERROR`。此时二维码轮询的 409 响应也可在 `error.signingRejection` 中提供同一份诊断。共享探活和能力查询的失败只产生端点日志，不作为某个账号的签名拒绝。
 
 带编号的删除仅用于回收本次新建、未绑定、无票据、未迁移挂起且没有实例专属 OneBot 配置的临时实例。创建响应另含 `cleanupId`，仅在首次登录未受理时可将该回执作为删除请求的 `loginAttemptId`；一旦受理登录或服务重启就失效。没有有效编号时插件不自动回收；未传编号的人工管理操作保持原语义。
 
