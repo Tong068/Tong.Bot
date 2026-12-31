@@ -28,6 +28,18 @@ pub(crate) fn authorization_denied(code: &str) -> bool {
     )
 }
 
+/// Shared `/healthz` poller: one background task per `Endpoint` family,
+/// however many accounts subscribe. The latest poll result (or its error)
+/// is broadcast over a watch channel; `None` means no poll has completed
+/// since the task started.
+#[derive(Default)]
+struct BootWatcher {
+    // The slot keeps one receiver so late subscribers can clone it; the
+    // task exits once that is the only receiver left.
+    slot: std::sync::Mutex<Option<(u64, tokio::sync::watch::Receiver<Option<Result<String>>>)>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     http: reqwest::Client,
@@ -35,6 +47,7 @@ pub struct Endpoint {
     token: Zeroizing<String>,
     events: Option<crate::Events>,
     presence: std::sync::Arc<presence::Client>,
+    boot_watcher: std::sync::Arc<BootWatcher>,
     // Keep the last immutable request for each live/unresolved device across waiter/owner drops.
     owners: std::sync::Arc<
         std::sync::Mutex<
@@ -110,6 +123,71 @@ impl Endpoint {
                 code: "SIGNING_RESPONSE_INVALID",
             })
     }
+    /// Subscribe to the shared `/healthz` poller, starting it on first use.
+    /// One task polls every 15 seconds for all clones of this endpoint and
+    /// broadcasts each result, errors included, so subscribers fail exactly
+    /// as they did polling on their own. The returned receiver starts with
+    /// the current value marked seen: subscribers react to polls that
+    /// complete after they subscribe, first one within 15 seconds.
+    /// If `changed()` reports the sender dropped (poller exited because
+    /// the last other subscriber left), call again to restart it.
+    pub(crate) fn watch_boot_id(&self) -> tokio::sync::watch::Receiver<Option<Result<String>>> {
+        self.watch_boot_id_every(Duration::from_secs(15))
+    }
+    fn watch_boot_id_every(
+        &self,
+        interval: Duration,
+    ) -> tokio::sync::watch::Receiver<Option<Result<String>>> {
+        let mut slot = self.boot_watcher.slot.lock().unwrap();
+        if let Some((_, receiver)) = slot.as_ref() {
+            // `has_changed` errs once the polling task has exited.
+            if receiver.has_changed().is_ok() {
+                let mut receiver = receiver.clone();
+                receiver.borrow_and_update();
+                return receiver;
+            }
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let id = self
+            .boot_watcher
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot = Some((id, receiver.clone()));
+        drop(slot);
+        // The task must not keep this endpoint family alive: it holds a
+        // weak watcher reference plus a probe endpoint with its own empty
+        // watcher, so once every real clone is dropped the next tick sees
+        // the weak reference dead and exits instead of polling forever.
+        let watcher = std::sync::Arc::downgrade(&self.boot_watcher);
+        let mut probe = self.clone();
+        probe.boot_watcher = Default::default();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(watcher) = watcher.upgrade() else {
+                    return;
+                };
+                // Only the slot's receiver remains: nobody is watching.
+                // Clear the slot so the next subscriber starts a fresh
+                // poller; a subscriber racing this exit sees the sender
+                // drop and re-subscribes.
+                if sender.receiver_count() <= 1 {
+                    let mut slot = watcher.slot.lock().unwrap();
+                    if slot.as_ref().is_some_and(|(slot_id, _)| *slot_id == id) {
+                        *slot = None;
+                    }
+                    return;
+                }
+                drop(watcher);
+                // Send unconditionally, even when unchanged, so every
+                // subscriber re-checks against its own boot_id each poll.
+                let _ = sender.send(Some(probe.boot_id().await));
+            }
+        });
+        let mut receiver = receiver;
+        receiver.borrow_and_update();
+        receiver
+    }
     pub fn new_tong(url: &str, token: &str) -> Result<Self> {
         let u = reqwest::Url::parse(url).map_err(|_| Error {
             code: "CONNECTION_URL_INVALID",
@@ -145,6 +223,7 @@ impl Endpoint {
             token: Zeroizing::new(token.into()),
             events: None,
             presence: Default::default(),
+            boot_watcher: Default::default(),
             owners: Default::default(),
         })
     }
@@ -706,5 +785,99 @@ mod capability_tests {
             );
         }
         assert!(tong_capabilities(&json!({"profiles":[]})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod boot_watcher_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn subscribers_share_one_poller_and_its_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let failing = std::sync::Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let requests = requests.clone();
+            let failing = failing.clone();
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let requests = requests.clone();
+                    let failing = failing.clone();
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 4096];
+                        let _ = stream.read(&mut request).await;
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        let (status, body) = if failing.load(Ordering::Relaxed) {
+                            ("500 Internal Server Error", "{\"code\":1}".to_owned())
+                        } else {
+                            (
+                                "200 OK",
+                                json!({"code":0,"message":"OK","value":{"boot_id":"boot-1"}})
+                                    .to_string(),
+                            )
+                        };
+                        let _ = stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    });
+                }
+            }
+        });
+        let endpoint = Endpoint::new_tong(&url, "fixture").unwrap();
+        let mut subscribers: Vec<_> = (0..5)
+            .map(|_| {
+                endpoint
+                    .clone()
+                    .watch_boot_id_every(Duration::from_millis(40))
+            })
+            .collect();
+        for subscriber in &mut subscribers {
+            tokio::time::timeout(Duration::from_secs(2), subscriber.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                subscriber.borrow_and_update().as_ref().unwrap().as_deref(),
+                Ok("boot-1")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let shared = requests.load(Ordering::Relaxed);
+        // One poller at 40ms for ~200ms is a handful of requests; five
+        // independent pollers would be roughly five times that.
+        assert!((2..10).contains(&shared), "requests: {shared}");
+        failing.store(true, Ordering::Relaxed);
+        for subscriber in &mut subscribers {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    subscriber.changed().await.unwrap();
+                    if matches!(&*subscriber.borrow_and_update(), Some(Err(_))) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(subscribers);
+        // Poller notices the last subscriber left and stops requesting.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let stopped = requests.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(requests.load(Ordering::Relaxed), stopped);
+        server.abort();
     }
 }

@@ -56,7 +56,7 @@ Bot 默认有合法保存票据且未显式要求设备确认时尝试：签名 
 
 ### 运行中签名服务重启恢复（2026-12-07）
 
-Linux 和 Mac 账号运行循环均支持恢复签名服务重启。创建上下文时记录 `boot_id`，在线期间每 15 秒独立查询 `/healthz`；签名操作报告 `SIGNING_CONTEXT_EXPIRED`、`SIGNING_SERVER_DISCONNECTED` 或 `SIGNING_HTTP_OUTCOME_UNKNOWN` 也会触发恢复。检测和业务轮询并行，健康请求不会持有签名 owner 锁阻塞心跳。
+Linux 和 Mac 账号运行循环均支持恢复签名服务重启。创建上下文时记录 `boot_id`，在线期间由同一签名端点共享的轮询任务每 15 秒查询一次 `/healthz` 并广播结果（账号数不放大请求量），各账号仍与自己的 `boot_id` 对比，轮询失败同样触发恢复；签名操作报告 `SIGNING_CONTEXT_EXPIRED`、`SIGNING_SERVER_DISCONNECTED` 或 `SIGNING_HTTP_OUTCOME_UNKNOWN` 也会触发恢复。检测和业务轮询并行，健康请求不会持有签名 owner 锁阻塞心跳。
 
 恢复先关闭旧 QQ 连接及其业务消费者，撤销公开在线状态，然后保持 Bot 进程与账号存储锁，以 1、2、4、8、16、30 秒间隔持续重试，直到恢复或用户停止账号。服务启动标识变化时可废弃旧服务的上下文；同一服务进程则必须先对账并关闭旧 owner，不能强夺设备锁。HTTP 结果未知时仅使用原幂等键和原正文获取收据，收据不授予重发 QQ 包的权限。创建响应丢失时也先对账并关闭孤立 owner，再创建新的上下文。
 
