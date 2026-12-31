@@ -536,6 +536,17 @@ pub fn poke(
     use sha2::{Digest, Sha256};
     let conn = open(root)?;
     let resolve = |uid: &str| -> Result<u32> {
+        // The gray-tip uin_str1/uin_str2 fields normally contain decimal QQ
+        // numbers. Missing fields must never match empty routing UIDs.
+        if !uid.starts_with("u_") {
+            return uid
+                .parse::<u32>()
+                .ok()
+                .filter(|&uin| uin > 0 && uid.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or(Error {
+                    code: "ONEBOT_ID_UNRESOLVED",
+                });
+        }
         if uid == own_uid {
             return Ok(owner);
         }
@@ -549,11 +560,24 @@ pub fn poke(
     };
     let actor = resolve(&p.actor)?;
     let target = resolve(&p.target)?;
-    let identity = format!(
+    let mut identity = format!(
         "poke:{}:{}:{}:{}:{}:{}",
         p.group, p.peer, p.business, p.tips, actor, target
     );
-    let mut event = json!({"post_type":"notice","notice_type":"notify","sub_type":"poke","time":p.timestamp,"self_id":owner,"user_id":actor,"target_id":target,"raw_info":[{"type":"nor","txt":p.action},{"type":"nor","txt":p.suffix}]});
+    if p.tips == 0 {
+        // Distinguish successive pokes by the same pair without minting a
+        // recall reference from the transport sequence.
+        identity.push_str(&format!(
+            ":{}:{}:{}",
+            p.message_uid, p.sequence, p.timestamp
+        ));
+    }
+    let mut event = json!({
+        "post_type":"notice", "notice_type":"notify", "sub_type":"poke",
+        "time":p.timestamp, "self_id":owner, "user_id":actor, "target_id":target,
+        "action":p.action, "action_img_url":p.action_img_url, "suffix":p.suffix,
+        "raw_info":[{"type":"nor","txt":p.action},{"type":"nor","txt":p.suffix}]
+    });
     event[if p.group { "group_id" } else { "peer_id" }] = p.peer.into();
     if p.recallable && actor == owner {
         let id = format!(

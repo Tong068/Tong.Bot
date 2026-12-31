@@ -429,6 +429,7 @@ async fn mac_account_send(
         core::profile::Profile::Mac,
     );
     Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+    let mut notices = account.events.onebot_events(&fixture::UIN.to_string());
     let sign_state = f.state.clone();
     let online_state = account.clone();
     let peer = tokio::spawn(async move {
@@ -467,6 +468,10 @@ async fn mac_account_send(
                     // The account loop must keep polling the pending sign future
                     // when an independent QQ push wins its select branch.
                     peer.write_all(&response(90, sso::sync::PUSH, vec![]))
+                        .await
+                        .unwrap();
+                    let raw = super::group_sender_tests::group_poke(41, 123456);
+                    peer.write_all(&response(93, sso::PUSH, codec::bytes(1, raw)))
                         .await
                         .unwrap();
                 }
@@ -626,6 +631,17 @@ async fn mac_account_send(
     .unwrap();
     assert_eq!(result.delivery, "server-accepted");
     assert_eq!(result.message_sequence.as_deref(), Some("77"));
+    if push_during_sign {
+        let event = timeout(Duration::from_secs(2), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["sub_type"], "poke");
+        assert_eq!(event["self_id"], fixture::UIN);
+        assert_eq!(event["group_id"], 123456);
+        assert_eq!(event["user_id"], 2339890945u32);
+        assert_eq!(event["target_id"], 2339890947u32);
+    }
     if restart {
         f.state.lock().unwrap().restart();
         assert!(

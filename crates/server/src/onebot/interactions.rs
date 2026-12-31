@@ -425,6 +425,7 @@ mod tests {
             tips: 2,
             recallable: true,
             action: "poke".into(),
+            action_img_url: String::new(),
             suffix: String::new(),
         }
     }

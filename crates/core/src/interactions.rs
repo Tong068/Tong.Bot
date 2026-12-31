@@ -30,6 +30,9 @@ pub struct Poke {
     pub tips: u64,
     pub recallable: bool,
     pub action: String,
+    // Display metadata is not part of a persisted recall reference.
+    #[serde(skip)]
+    pub action_img_url: String,
     pub suffix: String,
 }
 #[derive(Clone, Debug)]
@@ -60,17 +63,22 @@ fn required(f: &[Field], tag: u32) -> Result<Vec<Field>> {
         2048,
     )
 }
-fn unwrap_group(data: &[u8]) -> Result<&[u8]> {
+fn unwrap_group(data: &[u8]) -> Result<(u32, &[u8])> {
     check(data.len() > 7, "NOTICE_FORMAT")?;
-    let size = u16::from_be_bytes([data[5], data[6]]) as usize;
-    if size > 0 && size <= data.len() - 7 {
-        return Ok(&data[7..7 + size]);
-    }
-    let size = u16::from_le_bytes([data[5], data[6]]) as usize;
-    if size > 0 && size <= data.len() - 7 {
-        return Ok(&data[7..7 + size]);
-    }
-    Ok(&data[7..])
+    let group = u32::from_be_bytes(data[..4].try_into().unwrap());
+    let payload = &data[7..];
+    let len = [data[5], data[6]];
+    let be = usize::from(u16::from_be_bytes(len));
+    let le = usize::from(u16::from_le_bytes(len));
+    let size = if be == 0 || le == payload.len() {
+        payload.len()
+    } else if be <= payload.len() {
+        be
+    } else {
+        le
+    };
+    check(size <= payload.len(), "NOTICE_FORMAT")?;
+    Ok((group, &payload[..size]))
 }
 pub fn decode(raw: &[u8], owner: u32) -> Result<Option<Notice>> {
     let outer = codec::decode(raw, 2048)?;
@@ -99,7 +107,12 @@ pub fn decode(raw: &[u8], owner: u32) -> Result<Option<Notice>> {
         )?;
         return Ok(Some(Notice::Ptt(v)));
     }
-    let routing = required(&outer, 1)?;
+    // A group gray tip may only carry its group number in the frame.
+    let routing = if (typ, sub) == (0x2dc, 20) && codec::blob(&outer, 1)?.is_none() {
+        Vec::new()
+    } else {
+        required(&outer, 1)?
+    };
     let routed_group = if codec::blob(&routing, 8)?.is_some() {
         word(&nested(&routing, 8)?, 1)?
     } else {
@@ -141,9 +154,14 @@ pub fn decode(raw: &[u8], owner: u32) -> Result<Option<Notice>> {
         })));
     }
     let group = typ == 0x2dc;
-    let wrapper = codec::decode(if group { unwrap_group(raw)? } else { raw }, 2048)?;
+    let (framed_group, payload) = if group { unwrap_group(raw)? } else { (0, raw) };
+    let wrapper = codec::decode(payload, 2048)?;
     let tip = if group {
-        required(&wrapper, 26)?
+        // 0x2dc/20 also carries unrelated gray tips.
+        if !matches!(scalar(&wrapper, 13)?, 0 | 19) || codec::blob(&wrapper, 26)?.is_none() {
+            return Ok(None);
+        }
+        nested(&wrapper, 26)?
     } else {
         wrapper.clone()
     };
@@ -167,7 +185,17 @@ pub fn decode(raw: &[u8], owner: u32) -> Result<Option<Notice>> {
     let from = word(&routing, 1)?;
     let to = word(&routing, 5)?;
     let peer = if group {
-        word(&wrapper, 4)?
+        // Both group identifiers refer to the same conversation when present.
+        let body_group = word(&wrapper, 4)?;
+        check(
+            framed_group == 0 || body_group == 0 || framed_group == body_group,
+            "NOTICE_GROUP_MISMATCH",
+        )?;
+        if body_group == 0 {
+            framed_group
+        } else {
+            body_group
+        }
     } else if from == owner {
         to
     } else {
@@ -220,8 +248,10 @@ pub fn decode(raw: &[u8], owner: u32) -> Result<Option<Notice>> {
         recallable,
         action: templates
             .get("action_str")
+            .filter(|action| !action.is_empty())
             .cloned()
             .unwrap_or_else(|| take("alt_str1")),
+        action_img_url: take("action_img_url"),
         suffix: take("suffix_str"),
     })))
 }

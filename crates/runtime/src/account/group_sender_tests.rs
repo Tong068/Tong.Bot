@@ -577,6 +577,75 @@ fn join_push(uid: &str, code: u64) -> Vec<u8> {
     [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat()
 }
 
+pub(super) fn group_poke(sequence: u64, body_group: u32) -> Vec<u8> {
+    let tip = [
+        u(1, 12),
+        u(2, 1061),
+        b(7, [b(1, "uin_str1"), b(2, ADMIN.to_string())].concat()),
+        b(7, [b(1, "uin_str2"), b(2, MEMBER.to_string())].concat()),
+        b(7, [b(1, "alt_str1"), b(2, "拍了拍")].concat()),
+    ]
+    .concat();
+    let notify = [u(1, 20), u(4, body_group.into()), u(13, 19), b(26, tip)].concat();
+    let content = [
+        GROUP.to_be_bytes().as_slice(),
+        &[1],
+        &(notify.len() as u16).to_be_bytes(),
+        &notify,
+    ]
+    .concat();
+    [
+        b(2, [u(1, 732), u(2, 20), u(5, sequence), u(6, 100)].concat()),
+        b(3, b(2, content)),
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn linux_group_poke_push_uses_framed_group_and_numeric_template_ids() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let events = Events::new();
+    let mut output = events.onebot_events(OWNER);
+    let (mut peer, (_temp, _account, stop, running)) =
+        tokio::join!(handshake(listener), start_account(address, events));
+    let _cancel_on_drop = stop.clone().drop_guard();
+
+    timeout(Duration::from_secs(5), async {
+        // A repeat and a mismatched group are both acknowledged. Neither is
+        // published. A second poke without a tips ID has a new sequence.
+        for (sso_seq, poke_seq, group, expected) in [
+            (101, 41, 0, true),
+            (102, 41, 0, false),
+            (103, 42, GROUP + 1, false),
+            (104, 42, GROUP, true),
+        ] {
+            let raw = group_poke(poke_seq, group);
+            let push = [b(1, raw), u(3, 1), b(4, "synthetic-cookie")].concat();
+            reply(&mut peer, sso::PUSH, sso_seq, push).await;
+            let (seq, command) = request(&mut peer).await;
+            assert_eq!(command, sso::ACK, "numeric IDs need no roster request");
+            reply(&mut peer, &command, seq, vec![]).await;
+            if expected {
+                let event = output.try_recv().expect("publish a new poke before ACK");
+                assert_eq!(event["post_type"], "notice");
+                assert_eq!(event["notice_type"], "notify");
+                assert_eq!(event["sub_type"], "poke");
+                assert_eq!(event["group_id"], GROUP);
+                assert_eq!(event["user_id"], ADMIN);
+                assert_eq!(event["target_id"], MEMBER);
+                assert_eq!(event["raw_info"][0]["txt"], "拍了拍");
+                assert!(event.get("poke_id").is_none());
+            }
+            assert!(output.try_recv().is_err());
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    running.await.unwrap().unwrap();
+}
+
 fn profile_reply(uid: &str, uin: u32) -> Vec<u8> {
     b(4, b(1, [b(1, uid), b(2, []), u(3, uin.into())].concat()))
 }

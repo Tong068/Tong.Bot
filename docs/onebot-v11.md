@@ -49,6 +49,8 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 | `request` | `friend`、`group`(add/invite) | `flag` 可用于申请处理；好友附言保留推送值，群申请 `comment` 暂为空 |
 | `meta_event` | HTTP POST：`lifecycle/enable`、`disable`；正/反向 WS：`lifecycle/connect`；两者都有 `heartbeat` | `status` 与 `get_status` 同源，`interval` 为毫秒 |
 
+群聊和私聊的戳一戳均投递 `post_type="notice"`、`notice_type="notify"`、`sub_type="poke"`。`user_id` 是发起者，`target_id` 是被戳者。群聊带 `group_id`，私聊带会话对端 `peer_id`，即使自己戳自己也保留该对端。`action`、`action_img_url`、`suffix` 分别表示动作、动作图片地址和后缀，缺省为空字符串。原有 `raw_info` 仍包含动作和后缀。重复推送只投递一次，同一对用户连续戳可分别投递。仅当本账号发起且推送提供完整撤回信息时，事件才带 `poke_id` 和 `recall_mode`。
+
 `sender.role`、`sender.nickname` 与 `sender.card` 并不都在推送里：群消息推送只带群名片，昵称和成员身份取自所属账号的群成员名单。默认优先复用有效缓存（最长 60 秒）；首次消息、缓存过期、重连或名单失效时，会读取真实名单，在补全 `sender.role` 后入库投递。可在账号配置中关闭“群消息 sender 优先使用缓存”，关闭后每次补全都请求新名单。
 
 - 管理员升降、成员进出通知使对应群的成员名单、群详情及账号群列表失效，其他群的成员名单继续有效。通知队列溢出、无法定位群的名单变更或可能修改名单的请求仍保守地使全部缓存失效。变更前发起的旧查询不能写回失效名单。
