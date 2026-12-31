@@ -1219,28 +1219,10 @@ impl Account {
         let signer = Arc::new(Mutex::new(initial_signer.take()));
         let boot = signer.lock().await.as_ref().map(|s| s.boot_id.clone());
         let health = async {
-            // All accounts on one endpoint share a single `/healthz`
-            // poller; each still compares against its own boot_id and
-            // fails on a broadcast poll error, as when polling alone.
-            if let (Some(endpoint), Some(boot)) = (&self.endpoint, &boot) {
-                let mut watched = endpoint.watch_boot_id();
-                loop {
-                    if watched.changed().await.is_err() {
-                        // Poller exited (last other subscriber left);
-                        // re-subscribing restarts it.
-                        watched = endpoint.watch_boot_id();
-                        continue;
-                    }
-                    match &*watched.borrow_and_update() {
-                        Some(Ok(current)) => check(current == boot, "SIGNING_CONTEXT_EXPIRED")?,
-                        Some(Err(error)) => return Err(error.clone()),
-                        None => {}
-                    }
-                }
+            match (&self.endpoint, &boot) {
+                (Some(endpoint), Some(boot)) => endpoint.watch_boot_id(boot).await,
+                _ => std::future::pending().await,
             }
-            std::future::pending::<()>().await;
-            #[allow(unreachable_code)]
-            Ok::<(), Error>(())
         };
         tokio::pin!(health);
         let response_metadata = metadata.clone();

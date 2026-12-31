@@ -65,7 +65,7 @@ async fn wait_for(account: &Account, online: bool) {
             if if online {
                 status.online
             } else {
-                !status.running
+                !status.running && status.state == "stopped"
             } {
                 return;
             }
@@ -502,6 +502,7 @@ const KEY: [u8; 16] = [9; 16];
 enum Restart {
     Business,
     Idle,
+    HealthErrors,
     Outage,
     Cancel,
     Rejected,
@@ -574,12 +575,16 @@ async fn online_restart(mode: Restart) {
     wait_for(&account, true).await;
     for cycle in 0..if mode == Restart::Business { 2 } else { 1 } {
         let generation = account.status().await.generation;
-        if matches!(mode, Restart::Outage | Restart::Cancel) {
+        if mode == Restart::HealthErrors {
+            // Exhaust one shared poll and fail the first direct retirement probe.
+            f.state.lock().unwrap().health_errors = [500, 429, 500, 429].into();
+            advance_clock(16).await;
+        } else if matches!(mode, Restart::Outage | Restart::Cancel) {
             f.state.lock().unwrap().unavailable = true;
         } else {
             f.state.lock().unwrap().restart();
         }
-        if mode != Restart::Idle {
+        if !matches!(mode, Restart::Idle | Restart::HealthErrors) {
             assert!(account.request(sso::SEND.into(), u(1, 1)).await.is_err());
             assert_eq!(
                 commands
@@ -625,6 +630,7 @@ async fn online_restart(mode: Restart) {
         })
         .await
         .expect("automatic recovery deadline");
+        assert!(f.state.lock().unwrap().health_errors.is_empty());
         assert!(account.status().await.token_ready);
         account.request(sso::SEND.into(), u(1, 1)).await.unwrap();
     }
@@ -643,6 +649,11 @@ async fn online_restart(mode: Restart) {
             .iter()
             .any(|c| c == KEY_EXCHANGE || c == EASY_LOGIN)
     );
+}
+
+#[tokio::test]
+async fn health_http_failures_recover_without_stopping_the_account() {
+    online_restart(Restart::HealthErrors).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

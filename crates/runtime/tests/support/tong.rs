@@ -1,7 +1,7 @@
 // Strict synthetic Tong.sign HTTP peer; shared by runtime and server integration tests.
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -30,6 +30,7 @@ impl Drop for Fixture {
 #[derive(Default)]
 pub struct State {
     pub boot: u64,
+    pub health_errors: VecDeque<u16>,
     pub unavailable: bool,
     pub cached_token: bool,
     pub login_sms: bool,
@@ -488,11 +489,21 @@ pub async fn fixture_on(listener: tokio::net::TcpListener) -> Fixture {
                 continue;
             }
             if first[0] == "GET" && first[1] == "/healthz" {
-                let body=json!({"code":0,"message":"OK","value":{"boot_id":format!("synthetic-{}",shared.lock().unwrap().boot)}}).to_string();
+                let (status, body) = {
+                    let mut state = shared.lock().unwrap();
+                    match state.health_errors.pop_front() {
+                        Some(status) => (status, json!({"code":1})),
+                        None => (
+                            200,
+                            json!({"code":0,"message":"OK","value":{"boot_id":format!("synthetic-{}", state.boot)}}),
+                        ),
+                    }
+                };
+                let body = body.to_string();
                 let _ = stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
                         )
