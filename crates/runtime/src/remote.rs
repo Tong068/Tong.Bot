@@ -3,6 +3,7 @@ use crate::core::{self, Error, Result, check, signing::Signature};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 mod macos;
@@ -28,6 +29,19 @@ pub(crate) fn authorization_denied(code: &str) -> bool {
     )
 }
 
+struct BootPoll {
+    sequence: u64,
+    result: Result<String>,
+}
+
+#[derive(Default)]
+struct BootWatcher {
+    // Starting a request and subscribing use the same lock. A new account
+    // must never act on a reply from an earlier signing service instance.
+    started: u64,
+    receiver: Option<watch::Receiver<Option<BootPoll>>>,
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     http: reqwest::Client,
@@ -35,6 +49,7 @@ pub struct Endpoint {
     token: Zeroizing<String>,
     events: Option<crate::Events>,
     presence: std::sync::Arc<presence::Client>,
+    boot_watcher: std::sync::Arc<std::sync::Mutex<BootWatcher>>,
     // Keep the last immutable request for each live/unresolved device across waiter/owner drops.
     owners: std::sync::Arc<
         std::sync::Mutex<
@@ -100,16 +115,91 @@ impl Endpoint {
         self.owners.lock().unwrap().remove(label);
         Ok(())
     }
-    pub(crate) async fn boot_id(&self) -> Result<String> {
-        let value = tong::http::send(self, reqwest::Method::GET, "/healthz", None, 1).await?;
+    async fn boot_id(&self, attempt: u8) -> Result<String> {
+        let value = tong::http::send(self, reqwest::Method::GET, "/healthz", None, attempt).await?;
         value["boot_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 128)
             .map(str::to_owned)
             .ok_or(Error {
-                code: "SIGNING_RESPONSE_INVALID",
+                code: "SIGNING_SERVER_DISCONNECTED",
             })
     }
+
+    pub(crate) async fn watch_boot_id(&self, expected: &str) -> Result<()> {
+        loop {
+            let (after, mut updates) = self.subscribe_boot();
+            while updates.changed().await.is_ok() {
+                if let Some(poll) = &*updates.borrow_and_update()
+                    && poll.sequence > after
+                {
+                    let current = poll.result.as_ref().map_err(Clone::clone)?;
+                    check(current == expected, "SIGNING_CONTEXT_EXPIRED")?;
+                }
+            }
+        }
+    }
+
+    fn subscribe_boot(&self) -> (u64, watch::Receiver<Option<BootPoll>>) {
+        let mut watcher = self.boot_watcher.lock().unwrap();
+        if let Some(receiver) = &watcher.receiver
+            && receiver.has_changed().is_ok()
+        {
+            let mut receiver = receiver.clone();
+            receiver.mark_unchanged();
+            return (watcher.started, receiver);
+        }
+
+        let (sender, receiver) = watch::channel(None);
+        watcher.receiver = Some(receiver.clone());
+        let shared = std::sync::Arc::downgrade(&self.boot_watcher);
+        // Keep the diagnostics feed without retaining the first account's
+        // identity or keeping the shared watcher alive via the probe.
+        let mut probe = self.clone();
+        probe.events = self.events.as_ref().map(crate::Events::unscoped);
+        probe.boot_watcher = Default::default();
+        tokio::spawn(async move {
+            let mut attempt = 1;
+            loop {
+                let delay = match attempt {
+                    1 => 15,
+                    2 => 1,
+                    _ => 2,
+                };
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let sequence = {
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    let mut watcher = shared.lock().unwrap();
+                    // Only the receiver in the slot is left. Clear it while
+                    // holding the subscription lock so the next join restarts us.
+                    if sender.receiver_count() == 1 {
+                        watcher.receiver = None;
+                        return;
+                    }
+                    watcher.started += 1;
+                    watcher.started
+                };
+                let result = probe.boot_id(attempt).await;
+                if attempt < 3
+                    && result.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.code,
+                            "SIGNING_SERVER_DISCONNECTED" | "SIGNING_HTTP_OUTCOME_UNKNOWN"
+                        )
+                    })
+                {
+                    attempt += 1;
+                    continue;
+                }
+                sender.send_replace(Some(BootPoll { sequence, result }));
+                attempt = 1;
+            }
+        });
+        (watcher.started, receiver)
+    }
+
     pub fn new_tong(url: &str, token: &str) -> Result<Self> {
         let u = reqwest::Url::parse(url).map_err(|_| Error {
             code: "CONNECTION_URL_INVALID",
@@ -145,6 +235,7 @@ impl Endpoint {
             token: Zeroizing::new(token.into()),
             events: None,
             presence: Default::default(),
+            boot_watcher: Default::default(),
             owners: Default::default(),
         })
     }
@@ -329,7 +420,7 @@ impl Context {
     /// Called only after the QQ connection and all its consumers have stopped.
     /// A new boot fences old callbacks; otherwise close the old owner first.
     pub(crate) async fn retire_for_recovery(&mut self) -> Result<()> {
-        let boot = self.endpoint.boot_id().await?;
+        let boot = self.endpoint.boot_id(1).await?;
         if boot != self.boot_id {
             if let Some(owner) = &mut self.owner {
                 owner.forget_after_restart().await;
@@ -706,5 +797,159 @@ mod capability_tests {
             );
         }
         assert!(tong_capabilities(&json!({"profiles":[]})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod boot_watcher_tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    async fn fixture() -> (TcpListener, Endpoint) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (listener, Endpoint::new_tong(&url, "fixture").unwrap())
+    }
+
+    async fn advance(seconds: u64) {
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds) + Duration::from_millis(1)).await;
+        tokio::time::resume();
+    }
+
+    async fn request(listener: &TcpListener, seconds: u64) -> TcpStream {
+        advance(seconds).await;
+        timeout(Duration::from_secs(3), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(b"GET /healthz "));
+            stream
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn reply(mut stream: TcpStream, status: u16, body: Value) {
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribers_share_one_poller_and_its_errors() {
+        let (listener, endpoint) = fixture().await;
+        let events = crate::Events::new();
+        let mut diagnostics = events.subscribe();
+        let first = events.scoped("first");
+        first.set_log_identity("12345678", "first account");
+        let (_, original) = endpoint.clone().with_events(first).subscribe_boot();
+        let mut subscribers: Vec<_> = (0..5)
+            .map(|_| endpoint.clone().subscribe_boot().1)
+            .collect();
+        assert!(subscribers.iter().all(|rx| rx.same_channel(&original)));
+        drop(original);
+
+        for (delay, status, attempt) in [(15, 500, 1), (1, 429, 2), (2, 500, 3)] {
+            reply(request(&listener, delay).await, status, json!({"code":1})).await;
+            let event = timeout(Duration::from_secs(3), diagnostics.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.kind, "sign-http");
+            assert_eq!(event.data["route"], "healthz");
+            assert_eq!(event.data["attempt"], attempt);
+            assert!(event.data.get("accountId").is_none());
+            if attempt < 3 {
+                assert!(!subscribers[0].has_changed().unwrap());
+            }
+        }
+        let log = events.recent_logs().pop().unwrap();
+        assert_eq!(log.account, 0);
+        assert!(log.account_name.is_empty());
+        for subscriber in &mut subscribers {
+            timeout(Duration::from_secs(3), subscriber.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let poll = subscriber.borrow_and_update();
+            let poll = poll.as_ref().unwrap();
+            assert_eq!(poll.sequence, 3);
+            assert_eq!(
+                poll.result.as_ref().unwrap_err().code,
+                "SIGNING_SERVER_DISCONNECTED"
+            );
+        }
+        drop(subscribers);
+        advance(15).await;
+        timeout(Duration::from_secs(2), async {
+            while endpoint.boot_watcher.lock().unwrap().receiver.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let watching = endpoint.watch_boot_id("current");
+        tokio::pin!(watching);
+        assert!(futures_util::poll!(&mut watching).is_pending());
+        reply(
+            request(&listener, 15).await,
+            401,
+            json!({"code":1,"message":"UNAUTHORIZED"}),
+        )
+        .await;
+        let error = timeout(Duration::from_secs(3), watching)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, "SIGNING_UNAUTHORIZED");
+    }
+
+    #[tokio::test]
+    async fn late_subscriber_ignores_in_flight_reply_but_detects_the_next_restart() {
+        let (listener, endpoint) = fixture().await;
+        let (_, mut first) = endpoint.subscribe_boot();
+        let old = request(&listener, 15).await;
+        let joined = endpoint.watch_boot_id("current");
+        tokio::pin!(joined);
+        assert!(futures_util::poll!(&mut joined).is_pending());
+        reply(old, 200, json!({"code":0,"value":{"boot_id":"old"}})).await;
+        timeout(Duration::from_secs(3), first.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(futures_util::poll!(&mut joined).is_pending());
+
+        for boot in ["current", "restarted"] {
+            reply(
+                request(&listener, 15).await,
+                200,
+                json!({"code":0,"value":{"boot_id":boot}}),
+            )
+            .await;
+            timeout(Duration::from_secs(3), first.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            if boot == "current" {
+                assert!(futures_util::poll!(&mut joined).is_pending());
+            }
+        }
+        let error = timeout(Duration::from_secs(3), joined)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, "SIGNING_CONTEXT_EXPIRED");
     }
 }

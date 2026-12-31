@@ -246,6 +246,16 @@ pub(in crate::remote) async fn send(
         }
         _ => "SIGNING_REMOTE_REJECTED",
     };
+    // A busy or unavailable health endpoint says nothing about an account's
+    // owner. Preserve explicit denials and the normal mutation error mapping.
+    let code = if path == "/healthz"
+        && (status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        && !authorization_denied(code)
+    {
+        "SIGNING_SERVER_DISCONNECTED"
+    } else {
+        code
+    };
     // Log only known protocol codes, never arbitrary remote text or context IDs.
     let remote_code = match message {
         known @ ("HTTP_OUTCOME_UNKNOWN_RECONCILE_SAME_KEY"
@@ -309,6 +319,7 @@ pub(in crate::remote) async fn send(
 
 fn route(path: &str) -> &'static str {
     match path {
+        "/healthz" => "healthz",
         "/api/tong/v1/contexts" => "create-context",
         "/api/tong/macos/v1/contexts" => "create-mac-context",
         "/api/tong/v1/capabilities" => "capabilities",

@@ -103,10 +103,16 @@ impl Events {
         }
     }
     pub fn scoped(&self, id: &str) -> Self {
-        let mut events = self.clone();
+        let mut events = self.unscoped();
         events.account_id = Some(id.into());
-        events.log_identity = Default::default();
         events
+    }
+    pub(crate) fn unscoped(&self) -> Self {
+        Self {
+            account_id: None,
+            log_identity: Default::default(),
+            ..self.clone()
+        }
     }
     pub fn set_log_identity(&self, uin: &str, name: &str) {
         *self.log_identity.lock().unwrap() = (uin.into(), name.into());

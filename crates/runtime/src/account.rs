@@ -1219,15 +1219,10 @@ impl Account {
         let signer = Arc::new(Mutex::new(initial_signer.take()));
         let boot = signer.lock().await.as_ref().map(|s| s.boot_id.clone());
         let health = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                if let (Some(endpoint), Some(boot)) = (&self.endpoint, &boot) {
-                    let current = endpoint.boot_id().await?;
-                    check(&current == boot, "SIGNING_CONTEXT_EXPIRED")?;
-                }
+            match (&self.endpoint, &boot) {
+                (Some(endpoint), Some(boot)) => endpoint.watch_boot_id(boot).await,
+                _ => std::future::pending().await,
             }
-            #[allow(unreachable_code)]
-            Ok::<(), Error>(())
         };
         tokio::pin!(health);
         let response_metadata = metadata.clone();
