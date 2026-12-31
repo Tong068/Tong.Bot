@@ -89,23 +89,29 @@ Linux 和 Mac 的 54395 密码登录使用本次挑战的临时加密通道。�
 
 Tong.sign 能力接口的 `profiles` 数组被转换为客户端内部能力结构，按所选 profile 检查 `cold_signing=true`、`full_lifecycle=true`、固定 transport；Mac 另检查固定策略，创建回执必须为 revision 1。它不提供设备模板；Mac 使用固定 Darwin `22.6.0`，GUID 来自独立 Mac SDK owner。Linux 新实例 `osVersion` 使用 `TONG_BOT_DEVICE_OS_VERSION`、本机 Linux kernel release 或非 Linux 宿主默认协议模板 `6.8.0`。该值保存在账号设备中，不声称是远端签名宿主的实际检测结果。已有设备不改写。
 
-## 向 Tong.sign 上报在线状态
+## Tong.sign 控制通道与在线状态
 
-首次有结果需要上报时，Bot 读取 `GET /api/tong/v1/capabilities` 中的 `value.presence_ws`，在已配置的签名服务上建立 WebSocket 长连接。路径通常为 `/api/tong/v1/presence`。签名地址仍填 `http://` 或 `https://`，上报分别使用 `ws://` 或 `wss://`。只接受同一主机和端口下的路径，不向旧版 HTTP POST 接口回退。测试签名配置和轮询健康状态不会建立上报连接。
+Bot 从 `GET /api/tong/v1/capabilities` 读取 `value.presence_ws`，在已配置的签名服务上建立 WebSocket 长连接。路径通常为 `/api/tong/v1/presence`。签名地址仍填 `http://` 或 `https://`，上报分别使用 `ws://` 或 `wss://`。只接受同一主机和端口下的路径。账号启动共享能力查询，成功缓存 60 秒，失败缓存 1 秒。管理端就绪检查和协议可用性检查读取本次或并发发起的实时结果。
 
 一个 Bot 实例的全部 Linux 和 Mac 账号共用这条连接。握手复用签名服务的 `Authorization: Bearer` 凭据，`X-Tong-Client-Id` 使用随机 UUID，保存在 Bot 私有目录的 `accounts/presence-client-id`。重启或重连沿用原 ID。若文件无法读取或写入，本次使用临时 ID 并记录告警。多个同时运行的 Bot 应分别使用独立的私有目录和实例 ID，同一 ID 会替换旧连接。
 
-Linux 上报 `StatusService.Register` 的结果，Linux 和 Mac 都上报首次及每次后续 `StatusService.SsoHeartBeat` 的结果。实际消息使用 QQ 命令全名。Mac 的注册走 `SsoInfoSync`，沿用 `login_state` 同步。Bot 当前没有独立的 `UnRegister` 请求，停止时关闭上下文。
+服务声明 `presence_control: 2` 后，Bot 在创建上下文时附带实例 ID，在 WS 握手时增加 `X-Tong-Control: 2`。服务先发 `hello`，Bot 确认版本和 `boot_id` 后按 UUID、profile、身份和连接代次绑定。每条连接内按递增短号映射，重连时重新绑定。绑定回执和稀疏通知只唤醒对应账号的原任务执行器。实际领取、发送确认、回调和幂等恢复仍通过原 HTTP 链路完成。
+
+连续 25 秒没有有效回执时探活，每 60 秒请求共享核对。单次等待上限 3 秒。断开后主动退避重连。已绑定的账号等待共享能力或健康请求成功，随后错开 3–8 秒恢复原轮询。期间若重连并完成绑定，则继续等待任务提示。若代理丢失握手协商头导致收不到有效 `hello`，Bot 暂用文本上报，60 秒后重新协商。旧服务继续使用文本上报、共享 `/healthz` 和原任务轮询。账号停止或更换代次后解绑。
+
+Linux 上报 `StatusService.Register` 的结果，Linux 和 Mac 都上报首次及每次后续 `StatusService.SsoHeartBeat` 的结果。Mac 的注册走 `SsoInfoSync`，沿用 `login_state` 同步。Bot 当前没有独立的 `UnRegister` 请求，停止时关闭上下文。
 
 Bot 在当前连接上匹配命令和包序号，核对 D2 加密、账号、返回码和业务响应后才上报 `success`。已发出的命令被拒绝或等待回包超时会报 `failed`。匿名、身份不匹配、主动取消和未发出的请求不报。账号运行期间的 `Heartbeat.Alive` 仅上报失败。成功保活、签名成功、轮询空闲都不续期。
 
-每条文本消息只包含 `seq`、`profile`、`context_id`、`generation`、`connection_generation`、`cmd`、`outcome`。消息不含服务令牌、QQ 号、密码、QQ 登录票据、设备资料、聊天内容或原始收发包。签名服务可通过既有上下文关联 QQ 号，也能识别同一 Bot 实例的多次连接。管理员能查看账号、协议版本、在线状态和最近确认时间。跨主机部署请使用 HTTPS 并限制管理台和日志访问。Tong.sign 可设置 `TONG_LOG_ACCOUNTS=masked` 遮罩日志中的账号，该选项不限制管理员查询。
+v2 将成功 D2 心跳合并约 1 秒，注册、失败、撤权和关闭前刷新立即处理。每条二进制消息上限 4096 字节，首字节为操作码，每条上报使用 2 字节短号、8 字节序号和 1 字节命令及结果，一批最多 372 条。旧版文本消息使用 `seq`、`profile`、`context_id`、`generation`、`connection_generation`、`cmd`、`outcome`。签名服务通过上下文关联 QQ 号，也能识别同一 Bot 实例的多次连接。管理员能查看账号、协议版本、在线状态和最近确认时间。跨主机部署请使用 HTTPS 并限制管理台和日志访问。Tong.sign 可设置 `TONG_LOG_ACCOUNTS=masked` 遮罩日志中的账号，该选项不限制管理员查询。
 
-每个上下文及两项代次内的 `seq` 从 1 递增，与签名幂等键和 QQ 包序号相互独立。服务按消息顺序回复。Bot 校验 `ok=true`、`context_id` 和 `seq`，接受 `replayed=true` 的重放回执。明确拒绝时记录错误类别，断线、回执超时或不匹配时退避重连，使用原序号和原正文补发每个有效绑定最新一条未确认的事件。连接空闲被关闭后，下一条事件会重新建连。Bot 不额外发送实例心跳。
+每个上下文及两项代次内的 `seq` 从 1 递增，与签名幂等键和 QQ 包序号相互独立。v2 逐行校验短号、序号和结果，接受新受理和幂等重放，独立处理过期、撤权与明确拒绝。暂忙行保序延后重试。断线、回执超时或不匹配时，重连后按原序号补发仍有效的未确认事件。文本通道按 `context_id` 和 `seq` 匹配，重连补发每个绑定最后一条待确认事件。
 
 上报使用有界内存队列。队列满时会丢弃新事件，切换代次或关闭前最多等待 500 毫秒，随后丢弃旧绑定尚未发送或确认的事件。上报失败不触发重新登录、重发 QQ 包或改变 Bot 本地在线判定。
 
-**部署时请检查签名服务的反向代理和 `[management]` 配置。** 代理需要支持 WebSocket Upgrade，透传 `Authorization` 和 `X-Tong-Client-Id`，建议读写空闲超时至少 600 秒。Bot 遵循 QQ 返回的账号心跳间隔，范围为 120–500 秒。新版 Tong.sign 默认 `online_window_seconds = 500`，升级前显式设置的旧值仍会生效。若实际心跳间隔接近 500 秒，可将确认窗口调到 600 秒以留出网络延迟余量，并保持 `context_idle_seconds` 至少等于该值。服务为连接保留的空闲宽限期不会延长 QQ 在线确认时间。
+**部署时请检查签名服务的反向代理和 `[management]` 配置。** 代理需要支持 WebSocket Upgrade，透传 `Authorization`、`X-Tong-Client-Id` 和 `X-Tong-Control`，建议读写空闲超时至少 600 秒。Bot 遵循 QQ 返回的账号心跳间隔，范围为 120–500 秒。新版 Tong.sign 默认 `online_window_seconds = 500`，升级前显式设置的旧值仍会生效。若实际心跳间隔接近 500 秒，可将确认窗口调到 600 秒以留出网络延迟余量，并保持 `context_idle_seconds` 至少等于该值。绑定、探活和共享核对只维护控制连接。
+
+服务声明 `compact_http: 1` 后，Bot 在动作和 `/api/sign/request` 上使用 `X-Tong-Wire: 1`。二进制字段可用 `~` 加无填充标准 Base64，原始内容至少 2048 字节且 zlib 节省至少 12.5% 时用 `!` 加压缩后的 Base64。小于 6 字节或超过 512 KiB 的字段继续使用 Hex。Mac 以 `X-Tong-Commands` 回传当前上下文缓存的 `commands_rev`，版本变化时接收完整列表。协议回执在交给原签名及回调检查前恢复原始字段。代理需透传这些请求头。测量方法见 [签名链路流量](signing-traffic.md)。
 
 ## Linux O3 生成与转发边界
 
@@ -114,7 +120,7 @@ Tong.Bot 不生成或修改“干净报告”。Tong.sign 的 `linux-o3-fixed-he
 Bot 通过 `actions next {connection_generation,seq}` 串行取得安全或 O3 任务。服务端优先选择安全任务；返回 `request:null` 表示空闲，不表示 token 已认证。正文、命令、签名及 callback 均来自同一个 owner；安全首次建链 `SsoEstablishShareKey` 与后续 `SsoSecureAccess` 分别按服务端命令发送。
 
 - 单次签名响应使用 `sign/token/extra`；`next` 内嵌 `signature` 依当前服务端实现仍使用 `sec_sign/sec_token/sec_extra`，分别解析，不调用旧签名入口。
-- 登录阶段在真实冷连接上拉取任务，包括匿名 O3；账号阶段复用 owner 锁处理安全和报告。任务请求至少间隔 5 秒，空闲指数退避到 60 秒；QQ Alive/D2 心跳保持原有职责。每次空闲拉取也消耗服务端台账额度。
+- 登录阶段在真实冷连接上拉取任务，包括匿名 O3。账号阶段复用 owner 锁处理安全和报告。v2 绑定有效时等待任务提示，兼容模式下空闲轮询退避到 60 秒。每次空闲拉取也消耗服务端台账额度。
 - TCP `write` 确认至少写出一个字节后通知 `dispatched`；不等待完整 QQ 回包。回包必须匹配当前 socket、seq、command、账号及加密类型，登录正文继续按原流程解码验证。
 - O3 回包保留实际 `sso_retcode`、正文长度；没有数字传输错误的匹配回包才使用 `transport_error:0`。明确安全 SSO 错误用 `security_failed`，未知网络错误不伪造错误码。报告超时、发送异常和取消回交 `unknown`，该报告不重发、不接受迟到完成。
 - 安全/登录已写出后的未知结果通知 `timed_out`，阻止继续签名或自动重连推进；安全尚未发送时用 `cancel_security`，尚未发送的登录请求保留 Prepared 直到关闭。当前 Bot 超时后退出本次流程，不实现迟到登录回包恢复或自动验证码/短信继续。
@@ -122,7 +128,7 @@ Bot 通过 `actions next {connection_generation,seq}` 串行取得安全或 O3 �
 
 生命周期 `generation`、SDK `sdk_generation` 和签名 owner 的 `connection_generation` 分开保存。连接回执还绑定实际 TCP 对象身份，账号在线状态中的连接计数不替代服务端代次。创建及具有状态快照的生命周期回执严格校验代次；`next`、`complete_report` 等服务端不提供快照的回执不会要求 Mac `progress`，也不发起补查 GET。
 
-每次签名和生命周期变更持有固定 Idempotency-Key、路径和原始 JSON 字节。响应丢失只用原键、原正文对账，最多 3 次 HTTP 传输、总期限 45 秒。首次收到确定的拒绝不重试。已经出现未知结果后，对账期间的限流或接入拒绝不能证明原操作未执行，仍保留未知状态。等待 future 被取消后，有限对账仍继续，回执用于收尾而不授权再次发送 QQ 包。新逻辑操作才生成新键。对账仍无法确认时保留内存台账并禁止同 endpoint/device 新建 owner，返回 `SIGNING_HTTP_OUTCOME_UNKNOWN` / `SIGNING_OWNER_UNRESOLVED`，不自动 retry/cancel/rebuild 掩盖未知结果。进程退出后不恢复此内存台账或旧安全 token。
+每次签名和生命周期变更固定 Idempotency-Key、路径、协商头和编码后的 JSON 字节。响应丢失、限流或网关临时故障时原键重试，单轮最多 3 次 HTTP 传输，总期限 45 秒。HTTP 429、502、503、504 和建连故障触发端点共享退避，随后只放行一个变更请求探测。明确的业务拒绝直接返回。已经出现未知结果后，对账期间的限流或接入拒绝不能证明原操作未执行，仍保留未知状态。等待 future 被取消后，有限对账仍继续，回执用于收尾而不授权再次发送 QQ 包。新逻辑操作才生成新键。对账仍无法确认时保留内存台账并禁止同 endpoint/device 新建 owner，返回 `SIGNING_HTTP_OUTCOME_UNKNOWN` / `SIGNING_OWNER_UNRESOLVED`。进程退出后不恢复此内存台账或旧安全 token。
 
 DNS/TCP 建连或 TLS 握手失败由 HTTP 库的连接错误分类确认，返回 `SIGNING_SERVER_DISCONNECTED`。若此前没有任何一次结果未知，则创建失败释放设备占用，网络恢复后可在同一 Bot 进程内重新启动实例。普通请求超时、响应体截断、无效 JSON 和缺失回执仍按未知结果处理；此前已出现未知结果时，后续连接失败也不能解除占用。`sign-http` 日志记录固定接口类别、尝试次数、失败阶段、可用的 HTTP 状态及超时标记，不记录原始错误文本、URL、设备身份、幂等键、请求或响应正文。
 

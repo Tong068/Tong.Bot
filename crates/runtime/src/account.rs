@@ -1400,6 +1400,10 @@ impl Account {
             tokio::select!{_=cancel.cancelled()=>return Ok(()),_=disconnected.cancelled()=>return Err(RequestError{code:"CONNECTION_CLOSED",delivery:Delivery::Unknown}),
                 _=revoked.cancelled()=>return Err(convert(Error{code:"SIGNING_ACCOUNT_REVOKED"})),
                 result=&mut health=>{result.map_err(convert)?;return Ok(())},
+                result=presence.notified(),if work.is_none()=>{
+                    result.map_err(convert)?;
+                    work=Some(Box::pin(crate::business::work(channel(),None)));
+                },
                 _=&mut roster=>return Ok(()),
                 _=&mut packets=>return Ok(()),
                 Some(())=joins.finish_next()=>{},

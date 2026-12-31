@@ -1,5 +1,7 @@
 //! The existing strict Mac signing state machine, multiplexed by context ID.
 //! This executable mode is a child process excluded from measured bot RSS.
+#[path = "control.rs"]
+mod control;
 #[allow(dead_code)]
 #[path = "../../tests/support/macos.rs"]
 mod fixture;
@@ -54,9 +56,14 @@ pub async fn run_with_extra(mut extra: Value) {
         }
     });
     let states = Arc::new(Mutex::new(HashMap::<String, fixture::State>::new()));
+    let mode = std::env::args().nth(3).unwrap_or_default();
+    let control = Arc::new(control::Peer::new(mode));
+    let timing = Arc::new(Mutex::new((std::time::Instant::now(), Vec::<u128>::new())));
     loop {
         let (mut socket, _) = http.accept().await.unwrap();
         let states = states.clone();
+        let control = control.clone();
+        let timing = timing.clone();
         let pushes = pushes.clone();
         tokio::spawn(async move {
             let mut header = Vec::new();
@@ -66,7 +73,15 @@ pub async fn run_with_extra(mut extra: Value) {
             }
             let header = String::from_utf8(header).unwrap();
             let path = header.split_whitespace().nth(1).unwrap();
+            if control.unavailable(path == fixture::presence::PATH) {
+                let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                return;
+            }
             if path == fixture::presence::PATH {
+                if header.to_ascii_lowercase().contains("x-tong-control: 2") {
+                    control.serve(socket, &header, states).await;
+                    return;
+                }
                 fixture::presence::serve(socket, &header, move |input| {
                     let mut states = states.lock().unwrap();
                     let state = states
@@ -90,9 +105,21 @@ pub async fn run_with_extra(mut extra: Value) {
                 serde_json::from_slice(&body).unwrap()
             };
             let value = if path == "/healthz" {
-                json!({"boot_id":"synthetic-0"})
+                json!({"boot_id":control.boot()})
             } else if path == "/api/tong/v1/capabilities" {
-                json!({"presence_ws":fixture::presence::PATH})
+                json!({"presence_ws":fixture::presence::PATH,"presence_control":if control.enabled() {2} else {1}})
+            } else if path == "/benchmark/tasks" {
+                let mut states = states.lock().unwrap();
+                timing.lock().unwrap().0 = std::time::Instant::now();
+                for state in states.values_mut() {
+                    state.reports += 1;
+                }
+                json!({})
+            } else if path == "/benchmark/latency" {
+                let mut timing = timing.lock().unwrap();
+                timing.1.sort_unstable();
+                let n = timing.1.len();
+                json!({"completed":n,"median_ms":timing.1.get(n/2),"p95_ms":timing.1.get(n*95/100),"max_ms":timing.1.last()})
             } else if path == "/benchmark/push" {
                 pushes
                     .send((
@@ -105,6 +132,7 @@ pub async fn run_with_extra(mut extra: Value) {
                 let mut states = states.lock().unwrap();
                 if path == "/api/tong/macos/v1/contexts" {
                     let mut state = fixture::State::default();
+                    state.boot = control.epoch();
                     state.cached_uin = Some(
                         body["device_id"]
                             .as_str()
@@ -126,6 +154,12 @@ pub async fn run_with_extra(mut extra: Value) {
                         .apply(path, &body)
                 }
             };
+            if body["op"] == "report_complete" {
+                let mut timing = timing.lock().unwrap();
+                let elapsed = timing.0.elapsed().as_millis();
+                timing.1.push(elapsed);
+            }
+            control.changed.notify_one();
             let body = json!({"code":0,"message":"OK","value":value}).to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });

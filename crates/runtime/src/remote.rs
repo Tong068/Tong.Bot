@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 mod macos;
 mod presence;
 mod tong;
+mod traffic;
 pub(crate) use presence::Presence;
 
 pub(crate) fn recoverable(code: &str) -> bool {
@@ -42,8 +43,37 @@ struct BootWatcher {
     receiver: Option<watch::Receiver<Option<BootPoll>>>,
 }
 
+struct Shared {
+    caps: tokio::sync::Mutex<Option<(Instant, Result<Value>)>>,
+    boot: tokio::sync::Mutex<Option<(Instant, Result<String>)>>,
+    compact: std::sync::atomic::AtomicBool,
+    known_boot: std::sync::Mutex<Option<String>>,
+    requests: tokio::sync::Semaphore,
+    admission: tong::http::Admission,
+    recovery: tokio::sync::Semaphore,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            caps: Default::default(),
+            boot: Default::default(),
+            compact: Default::default(),
+            known_boot: Default::default(),
+            admission: Default::default(),
+            requests: tokio::sync::Semaphore::new(24),
+            recovery: tokio::sync::Semaphore::new(8),
+        }
+    }
+}
+
+pub(crate) fn jitter(limit_ms: u64) -> Duration {
+    Duration::from_millis(uuid::Uuid::new_v4().as_u128() as u64 % limit_ms)
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
+    shared: std::sync::Arc<Shared>,
     http: reqwest::Client,
     url: String,
     token: Zeroizing<String>,
@@ -58,6 +88,49 @@ pub struct Endpoint {
     >,
 }
 impl Endpoint {
+    fn invalidate_capabilities(&self) {
+        if let Ok(mut caps) = self.shared.caps.try_lock() {
+            *caps = None;
+        }
+        self.shared
+            .compact
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.presence.observe_path(&Value::Null);
+    }
+
+    fn observe_boot(&self, boot: &str) {
+        let mut known = self.shared.known_boot.lock().unwrap();
+        if known.as_deref().is_some_and(|id| id != boot) {
+            self.invalidate_capabilities();
+        }
+        if known.as_deref() != Some(boot) {
+            *known = Some(boot.into());
+        }
+    }
+    pub(crate) async fn recovery_slot(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.shared
+            .recovery
+            .acquire()
+            .await
+            .expect("endpoint semaphore")
+    }
+
+    async fn recovery_boot(&self, expected: &str) -> Result<String> {
+        if let Some(boot) = self.presence.boot.lock().unwrap().clone()
+            && boot != expected
+        {
+            return Ok(boot);
+        }
+        let mut last = self.shared.boot.lock().await;
+        if let Some((stamp, result)) = last.as_ref()
+            && stamp.elapsed() < Duration::from_secs(1)
+        {
+            return result.clone();
+        }
+        let result = self.boot_id(1).await;
+        *last = Some((Instant::now(), result.clone()));
+        result
+    }
     /// Settle a creation whose HTTP response was lost before an owner existed.
     /// Never remove a live owner's lease or issue another creation blindly.
     pub(crate) async fn settle_creation(&self, device: &crate::device::Device) -> Result<()> {
@@ -166,7 +239,10 @@ impl Endpoint {
                     2 => 1,
                     _ => 2,
                 };
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                    _ = probe.presence.boot_changed.notified() => {},
+                }
                 let sequence = {
                     let Some(shared) = shared.upgrade() else {
                         return;
@@ -181,7 +257,23 @@ impl Endpoint {
                     watcher.started += 1;
                     watcher.started
                 };
-                let result = probe.boot_id(attempt).await;
+                let current = probe.presence.boot.lock().unwrap().clone();
+                let result = match current {
+                    Some(boot) => Ok(boot),
+                    None => {
+                        let result = probe.boot_id(attempt).await;
+                        if result.is_ok() {
+                            probe.presence.http_available();
+                        }
+                        probe
+                            .presence
+                            .boot
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .map_or(result, Ok)
+                    }
+                };
                 if attempt < 3
                     && result.as_ref().is_err_and(|error| {
                         matches!(
@@ -191,6 +283,16 @@ impl Endpoint {
                     })
                 {
                     attempt += 1;
+                    continue;
+                }
+                // A proxy outage alone gives no evidence that a v2 context expired.
+                if probe
+                    .presence
+                    .control
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && result.as_ref().is_err_and(|error| recoverable(error.code))
+                {
+                    attempt = 1;
                     continue;
                 }
                 sender.send_replace(Some(BootPoll { sequence, result }));
@@ -223,13 +325,14 @@ impl Endpoint {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(12)
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|_| Error {
                 code: "HTTP_INIT_FAILED",
             })?;
         Ok(Self {
+            shared: Default::default(),
             http,
             url: u.as_str().trim_end_matches('/').into(),
             token: Zeroizing::new(token.into()),
@@ -246,8 +349,10 @@ impl Endpoint {
         self.events = Some(events);
         self
     }
+    /// Admin profile gates and readiness checks require a live observation.
+    /// They may share a concurrent refresh with account startup.
     pub async fn capabilities(&self, _id: &str) -> Result<Value> {
-        let value = tong::capabilities(self).await?;
+        let value = tong::discover(self, Some(Instant::now())).await?;
         tong_capabilities(&value)
     }
     pub async fn capabilities_for(&self, profile: core::profile::Profile) -> Result<Value> {
@@ -323,6 +428,13 @@ impl Endpoint {
         device.validate()?;
         check(uin > 0, "SESSION_BINDING_MISMATCH")?;
         if device.profile == core::profile::Profile::Mac.id() {
+            // Warm negotiation once for a restore wave. Older Mac servers may
+            // lack discovery, so only an explicit denial blocks context creation.
+            if let Err(error) = tong::capabilities(self).await
+                && authorization_denied(error.code)
+            {
+                return Err(error);
+            }
             return macos::Owner::open(self.clone(), device, uin).await;
         }
         let caps = tong::capabilities(self).await?;
@@ -420,8 +532,9 @@ impl Context {
     /// Called only after the QQ connection and all its consumers have stopped.
     /// A new boot fences old callbacks; otherwise close the old owner first.
     pub(crate) async fn retire_for_recovery(&mut self) -> Result<()> {
-        let boot = self.endpoint.boot_id(1).await?;
+        let boot = self.endpoint.recovery_boot(&self.boot_id).await?;
         if boot != self.boot_id {
+            self.endpoint.observe_boot(&boot);
             if let Some(owner) = &mut self.owner {
                 owner.forget_after_restart().await;
             }

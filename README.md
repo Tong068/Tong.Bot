@@ -33,7 +33,7 @@ cargo run --locked --release -p tong-server
 3. 新建 QQ 实例，选择“启动 / 登录”扫码，或点“密码登录”输入 QQ 号和密码。
 4. 在“OneBot 连接”中添加连接，对接机器人应用。
 
-Bot 的所有账号共用一条 WebSocket 连接，向 Tong.sign 上报注册和账号心跳结果。原有签名地址和密钥继续使用，HTTPS 地址自动使用 WSS。签名服务管理员能关联 QQ 号并查看在线时间，请使用可信服务并在跨主机时启用 HTTPS。升级时请检查[代理设置、上报字段和确认窗口](docs/protocol.md#向-tongsign-上报在线状态)。
+Bot 的所有账号共用一条 WebSocket 连接，向 Tong.sign 上报注册和账号心跳结果。支持 v2 时，这条连接还接收任务提示并检测服务重启。原有签名地址和密钥继续使用，HTTPS 地址自动使用 WSS。签名服务管理员能关联 QQ 号并查看在线时间，请使用可信服务并在跨主机时启用 HTTPS。升级时请检查[代理设置、上报字段和确认窗口](docs/protocol.md#tongsign-控制通道与在线状态)。
 
 配置和账号数据默认保存在 `.private/tong-client/`，重启后保留。监听地址、端口及部署路径可通过 `--host`、`--port`、`--data-dir`、`--ui-dir` 调整。
 

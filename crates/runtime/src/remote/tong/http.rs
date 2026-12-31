@@ -1,20 +1,96 @@
 //! A logical mutation owns its immutable wire body and key, including when its waiter is dropped.
 use super::*;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, Notify};
 use tracing::Instrument;
+
+/// After a transient outage a single queued request tests the route. The probe
+/// owns its normal idempotency key, so retry never sends a second QQ packet.
+#[derive(Default)]
+pub(in crate::remote) struct Admission {
+    backoff: std::sync::Mutex<Option<(tokio::time::Instant, u32)>>,
+    probe: Mutex<()>,
+}
+
+impl Admission {
+    async fn enter(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.backoff.lock().unwrap().is_none() {
+            return None;
+        }
+        let guard = self.probe.lock().await;
+        let (until, _) = (*self.backoff.lock().unwrap())?;
+        tokio::time::sleep_until(until).await;
+        Some(guard)
+    }
+
+    fn unavailable(&self) {
+        let mut pause = self.backoff.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        if pause.is_some_and(|(until, _)| until > now) {
+            return;
+        }
+        let exponent = pause.map_or(0, |(_, n)| (n + 1).min(4));
+        *pause = Some((
+            now + Duration::from_millis(150 << exponent) + jitter(100),
+            exponent,
+        ));
+    }
+}
+
+#[derive(Default)]
+pub(in crate::remote) struct Transport {
+    compact: bool,
+    instance: Option<uuid::Uuid>,
+    commands: Option<String>,
+    operation: &'static str,
+}
 
 pub(in crate::remote) struct LogicalRequest {
     pub(in crate::remote) path: String,
     key: String,
+    transport: Transport,
     body: Zeroizing<Vec<u8>>,
     result: Mutex<Option<Result<Value>>>,
     ready: Notify,
 }
 impl LogicalRequest {
     pub fn start(endpoint: Endpoint, path: String, body: Value) -> Arc<Self> {
+        Self::with_commands(endpoint, path, body, None)
+    }
+
+    pub fn with_commands(
+        endpoint: Endpoint,
+        path: String,
+        mut body: Value,
+        revision: Option<&str>,
+    ) -> Arc<Self> {
+        let create = path.ends_with("/contexts");
+        let instance = (create && endpoint.presence.control.load(Ordering::Acquire))
+            .then(|| endpoint.presence.instance());
+        let compact = endpoint.shared.compact.load(Ordering::Acquire) && !create;
+        let operation = match body["op"]
+            .as_str()
+            .or_else(|| body["action"]["op"].as_str())
+        {
+            Some("next") => "next",
+            Some("report_next") => "report_next",
+            _ => route(&path),
+        };
+        if compact {
+            wire::encode(&mut body);
+        }
+        let commands = revision
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
         let request = Arc::new(Self {
             path,
+            transport: Transport {
+                compact,
+                instance,
+                commands,
+                operation,
+            },
             key: uuid::Uuid::new_v4().to_string(),
             body: Zeroizing::new(serde_json::to_vec(&body).expect("JSON value")),
             result: Mutex::new(None),
@@ -32,21 +108,31 @@ impl LogicalRequest {
                 .scope(
                     correlation,
                     crate::logging::PARENT_REQUEST_ID.scope(parent, async move {
-                        // Three transmissions, one logical request. Never retry a definite rejection.
+                        // All attempts share a single immutable key and encoded body.
                         let result = tokio::time::timeout(Duration::from_secs(45), async {
                             let mut uncertain = false;
                             for attempt in 0..3 {
                                 if attempt > 0 {
-                                    tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                                    tokio::time::sleep(
+                                        Duration::from_millis(250 << attempt) + jitter(250),
+                                    )
+                                    .await;
                                 }
                                 let result = send(
                                     &endpoint,
                                     reqwest::Method::POST,
                                     &pending.path,
-                                    Some((&pending.key, &pending.body)),
+                                    Some((&pending.key, &pending.body, &pending.transport)),
                                     attempt + 1,
                                 )
                                 .await;
+                                if attempt < 2
+                                    && result
+                                        .as_ref()
+                                        .is_err_and(|e| e.code == "SIGNING_RESOURCE_EXHAUSTED")
+                                {
+                                    continue;
+                                }
                                 if result
                                     .as_ref()
                                     .is_err_and(|e| e.code == "SIGNING_HTTP_OUTCOME_UNKNOWN")
@@ -99,8 +185,8 @@ impl LogicalRequest {
                 endpoint,
                 reqwest::Method::POST,
                 &self.path,
-                Some((&self.key, &self.body)),
-                1,
+                Some((&self.key, &self.body, &self.transport)),
+                2,
             )
             .await;
             if result.is_ok()
@@ -123,14 +209,54 @@ pub(in crate::remote) async fn send(
     endpoint: &Endpoint,
     method: reqwest::Method,
     path: &str,
-    mutation: Option<(&str, &[u8])>,
+    mutation: Option<(&str, &[u8], &Transport)>,
     attempt: u8,
 ) -> Result<Value> {
+    let _permit = if mutation.is_some() {
+        Some(
+            endpoint
+                .shared
+                .requests
+                .acquire()
+                .await
+                .expect("endpoint semaphore"),
+        )
+    } else {
+        None
+    };
+    let admission = &endpoint.shared.admission;
+    let probe = if mutation.is_some() {
+        admission.enter().await
+    } else {
+        None
+    };
+    let stats = &endpoint.presence.traffic;
+    if attempt > 1 {
+        stats.retries.fetch_add(1, Ordering::Relaxed);
+    }
+    let operation = mutation.map_or_else(|| route(path), |(_, _, t)| t.operation);
+    let counter = match operation {
+        "healthz" => &stats.health,
+        "capabilities" => &stats.capabilities,
+        "next" => &stats.next,
+        "report_next" => &stats.report_next,
+        "sign" => &stats.sign,
+        _ => &stats.actions,
+    };
     let mut request = endpoint
         .http
         .request(method, format!("{}{path}", endpoint.url))
         .bearer_auth(endpoint.token.as_str());
-    if let Some((key, body)) = mutation {
+    if let Some((key, body, transport)) = mutation {
+        if let Some(instance) = transport.instance {
+            request = request.header("x-tong-client-id", instance.to_string());
+        }
+        if transport.compact {
+            request = request.header("x-tong-wire", "1");
+            if let Some(revision) = &transport.commands {
+                request = request.header("x-tong-commands", revision);
+            }
+        }
         request = request
             .header("Content-Type", "application/json")
             .header("Idempotency-Key", key)
@@ -165,7 +291,11 @@ pub(in crate::remote) async fn send(
         }
         Error { code }
     };
+    counter.send(mutation.map_or(0, |(_, body, _)| body.len()));
     let response = request.send().await.map_err(|error| {
+        if mutation.is_some() {
+            admission.unavailable();
+        }
         // Connector failures (DNS/TCP/TLS) happen before the HTTP request can
         // reach the service. A timeout alone is NOT proof of non-delivery.
         // LogicalRequest still preserves ambiguity from any earlier attempt.
@@ -177,6 +307,12 @@ pub(in crate::remote) async fn send(
         failed(stage, None, code, error.is_timeout())
     })?;
     let status = response.status();
+    if mutation.is_some() && matches!(status.as_u16(), 429 | 502..=504) {
+        admission.unavailable();
+    } else if probe.is_some() {
+        *admission.backoff.lock().unwrap() = None;
+    }
+    drop(probe);
     let response_failed =
         |stage, timeout| failed(stage, Some(status.as_u16()), unknown().code, timeout);
     let mut stream = response.bytes_stream();
@@ -188,13 +324,38 @@ pub(in crate::remote) async fn send(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| response_failed("response-json", false))?;
+    counter.receive(bytes.len());
+    if matches!(status.as_u16(), 401 | 403) {
+        endpoint.invalidate_capabilities();
+    }
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        if status.as_u16() == 429 && mutation.is_some() {
+            failed(
+                "rate-limited",
+                Some(429),
+                "SIGNING_RESOURCE_EXHAUSTED",
+                false,
+            )
+        } else {
+            response_failed("response-json", false)
+        }
+    })?;
     if status.is_success() && value["code"].as_i64() == Some(0) {
-        return value
-            .get("value")
-            .cloned()
-            .ok_or_else(|| response_failed("response-envelope", false));
+        let inner = value
+            .get_mut("value")
+            .ok_or_else(|| response_failed("response-envelope", false))?;
+        if mutation.is_some_and(|(_, _, t)| t.compact) {
+            wire::decode(inner).ok_or_else(|| response_failed("response-encoding", false))?;
+        }
+        if matches!(operation, "next" | "report_next") {
+            let result = if inner["request"].is_null() {
+                &stats.empty
+            } else {
+                &stats.claimed
+            };
+            result.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(inner.take());
     }
     let message = value["message"].as_str().unwrap_or("");
     let code = match message {
@@ -241,7 +402,9 @@ pub(in crate::remote) async fn send(
         _ if status == reqwest::StatusCode::UNAUTHORIZED => "SIGNING_UNAUTHORIZED",
         _ if status == reqwest::StatusCode::NOT_FOUND => "SIGNING_CONTEXT_EXPIRED",
         _ if status == reqwest::StatusCode::TOO_MANY_REQUESTS => "SIGNING_RESOURCE_EXHAUSTED",
-        _ if status.is_server_error() && value["code"].as_i64().is_none() => {
+        _ if matches!(status.as_u16(), 502..=504)
+            || (status.is_server_error() && value["code"].as_i64().is_none()) =>
+        {
             "SIGNING_HTTP_OUTCOME_UNKNOWN"
         }
         _ => "SIGNING_REMOTE_REJECTED",

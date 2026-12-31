@@ -140,7 +140,7 @@ async fn tls_handshake_rejection_does_not_leave_an_unresolved_owner() {
     peer.await.unwrap();
 }
 
-async fn read_request(stream: &mut TcpStream) {
+async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         headers.push(stream.read_u8().await.unwrap());
@@ -158,6 +158,61 @@ async fn read_request(stream: &mut TcpStream) {
         .unwrap();
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await.unwrap();
+    (headers, body)
+}
+
+#[tokio::test]
+async fn temporary_gateway_errors_keep_the_encoded_body_and_key() {
+    for status in [429, 502, 503, 504] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new_tong(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        )
+        .unwrap();
+        endpoint.shared.compact.store(true, Ordering::Release);
+        let peer = tokio::spawn(async move {
+            let mut first = None;
+            for code in [status, 200] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                if let Some(previous) = first {
+                    assert_eq!(previous, request);
+                } else {
+                    let value: Value = serde_json::from_slice(&request.1).unwrap();
+                    assert!(value["body"].as_str().unwrap().starts_with('!'));
+                }
+                first = Some(request);
+                let reply = if code == 200 {
+                    r#"{"code":0,"value":{"sign":"~AAECAwQF"}}"#
+                } else {
+                    "gateway"
+                };
+                stream.write_all(format!("HTTP/1.1 {code} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let req = LogicalRequest::start(
+            endpoint.clone(),
+            "/api/sign/request".into(),
+            json!({"body":"a5".repeat(8192)}),
+        );
+        assert_eq!(req.receipt().await.unwrap()["sign"], "000102030405");
+        peer.await.unwrap();
+        assert_eq!(endpoint.signing_traffic()["retries"], 1);
+    }
+}
+
+#[tokio::test]
+async fn clones_share_discovery_and_restart_invalidates_it() {
+    let f = mac_fixture::fixture().await;
+    let endpoint = Endpoint::new_tong(&f.url, "fixture").unwrap();
+    let calls = (0..200).map(|_| super::super::capabilities(&endpoint));
+    futures_util::future::try_join_all(calls).await.unwrap();
+    assert_eq!(endpoint.signing_traffic()["capabilities"]["sent"], 1);
+    endpoint.observe_boot("one");
+    endpoint.observe_boot("two");
+    super::super::capabilities(&endpoint).await.unwrap();
+    assert_eq!(endpoint.signing_traffic()["capabilities"]["sent"], 2);
 }
 
 #[tokio::test]
@@ -245,7 +300,7 @@ async fn received_requests_with_unusable_receipts_remain_unknown_and_log_only_sa
                 &endpoint,
                 reqwest::Method::POST,
                 "/api/tong/macos/v1/contexts/private-context/actions",
-                Some(("private-key", b"private-body")),
+                Some(("private-key", b"private-body", &Transport::default())),
                 1,
             )
             .with_subscriber(subscriber.clone())
@@ -290,7 +345,7 @@ async fn timeout_after_request_arrival_is_not_classified_as_connection_refusal()
         &endpoint,
         reqwest::Method::POST,
         "/api/tong/macos/v1/contexts",
-        Some(("fixture", b"{}")),
+        Some(("fixture", b"{}", &Transport::default())),
         1,
     )
     .await

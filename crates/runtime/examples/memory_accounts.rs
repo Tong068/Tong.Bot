@@ -9,6 +9,8 @@ use tong_runtime::{Events, account::Account, core::profile::Profile, device::Dev
 mod meter;
 #[path = "memory_accounts/peer.rs"]
 pub mod peer;
+#[path = "memory_accounts/traffic.rs"]
+mod traffic;
 
 struct Peer(std::process::Child);
 impl Drop for Peer {
@@ -68,11 +70,13 @@ fn main() {
     let messages = number(2, 20);
     let bytes = number(3, 1024);
     let random_text = std::env::args().nth(4).as_deref() == Some("random");
+    let mode = std::env::args().nth(6).unwrap_or_else(|| "control".into());
     assert!((1..=3000).contains(&count) && bytes <= 65536 && messages <= 100000);
     let mut child = Peer(
         std::process::Command::new(std::env::current_exe().unwrap())
             .arg("peer")
             .arg(if random_text { "random" } else { "repeat" })
+            .arg(&mode)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -101,7 +105,13 @@ fn main() {
 
 async fn run(count: usize, messages: usize, bytes: usize, random_text: bool, url: &str) {
     let temp = tempfile::tempdir().unwrap();
-    let endpoint = tong_runtime::remote::Endpoint::new_tong(url, "fixture").unwrap();
+    let idle = std::env::args().nth(5).map(|v| v.parse::<u64>().unwrap());
+    let target = if idle.is_some() {
+        traffic::relay(url).await
+    } else {
+        url.to_owned()
+    };
+    let endpoint = tong_runtime::remote::Endpoint::new_tong(&target, "fixture").unwrap();
     let events = Events::new();
     let mut status_events = events.subscribe();
     tokio::spawn(async move {
@@ -113,6 +123,7 @@ async fn run(count: usize, messages: usize, bytes: usize, random_text: bool, url
         }
     });
     let mut accounts = Vec::new();
+    let mode = std::env::args().nth(6).unwrap_or_default();
     let mut receivers = Vec::new();
     let mut roots = Vec::new();
     snapshot("runtime", 0);
@@ -132,14 +143,45 @@ async fn run(count: usize, messages: usize, bytes: usize, random_text: bool, url
             ),
             Profile::Mac,
         );
-        account.start().await.unwrap();
+        if mode != "burst" {
+            account.start().await.unwrap();
+        }
         accounts.push(account);
         roots.push(root);
+    }
+    if mode == "burst" {
+        futures_util::future::try_join_all(accounts.iter().map(|a| a.start()))
+            .await
+            .unwrap();
     }
     println!("{}", json!({"stage":"accounts_started","accounts":count}));
     wait_for(&accounts, 0).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     snapshot("online_idle", count);
+    if let Some(seconds) = idle {
+        traffic::sample("warmup", &accounts, 100).await;
+        if matches!(mode.as_str(), "tasks" | "legacy-tasks" | "lost-hint") {
+            reqwest::Client::new()
+                .post(format!("{url}/benchmark/tasks"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        traffic::sample("steady", &accounts, seconds).await;
+        if matches!(mode.as_str(), "tasks" | "legacy-tasks" | "lost-hint") {
+            let latency: serde_json::Value = reqwest::get(format!("{url}/benchmark/latency"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            println!("{latency}");
+            assert_eq!(latency["value"]["completed"], count);
+        }
+        println!("{}", endpoint.signing_traffic());
+    }
 
     let readers: Vec<_> = receivers
         .into_iter()

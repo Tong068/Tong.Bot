@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tong::http::LogicalRequest;
 
 pub(super) struct Owner {
+    pub(super) tasks: Arc<presence::Tasks>,
     endpoint: Endpoint,
     pub(super) id: String,
     device: String,
@@ -120,6 +121,7 @@ impl Owner {
                     .to_owned();
                 let guid = v["guid"].as_str().unwrap_or("").to_owned();
                 let owner = Self {
+                    tasks: Default::default(),
                     endpoint: endpoint.clone(),
                     id,
                     device: label,
@@ -187,7 +189,12 @@ impl Owner {
     }
     async fn mutate(&mut self, path: String, input: Value) -> Result<Value> {
         self.failed = true;
-        let request = LogicalRequest::start(self.endpoint.clone(), path, input.clone());
+        let request = LogicalRequest::with_commands(
+            self.endpoint.clone(),
+            path,
+            input.clone(),
+            self.progress["commands_rev"].as_str(),
+        );
         self.endpoint
             .owners
             .lock()
@@ -213,7 +220,16 @@ impl Owner {
             return result;
         }
         let (_, input) = self.journal.take().unwrap();
-        let v = result?;
+        let mut v = result?;
+        if v["progress"].get("configured_commands").is_none()
+            && let Some(revision) = v["progress"]["commands_rev"].as_str()
+        {
+            check(
+                self.progress["commands_rev"] == revision,
+                "SIGNING_RESPONSE_INVALID",
+            )?;
+            v["progress"]["configured_commands"] = self.progress["configured_commands"].clone();
+        }
         self.apply(&input, &v)?;
         self.failed = false;
         Ok(v)
@@ -624,7 +640,7 @@ impl Owner {
             && self.journal.is_none()
             && self.pending.is_none()
             && self.attached
-            && Instant::now() >= self.poll_at
+            && self.tasks.ready(Instant::now() >= self.poll_at)
     }
     pub fn token_ready(&self) -> bool {
         self.available().is_ok() && self.attached && self.progress["token_ready"] == true
@@ -636,7 +652,15 @@ impl Owner {
         }
         check(seq <= i32::MAX as u32, "SIGNING_REQUEST_LIMIT")?;
         // Alternate bounded pulls; progress is only a hint. Security retains priority when due.
-        let report = self.report_next && self.progress["security_ready"] != true;
+        let fallback = if self.report_next && self.progress["security_ready"] != true {
+            TaskKind::Report
+        } else {
+            TaskKind::Security
+        };
+        let Some(kind) = self.tasks.take(Instant::now() >= self.poll_at, fallback) else {
+            return Ok(None);
+        };
+        let report = kind == TaskKind::Report;
         self.report_next = !report;
         let v = self
             .action(json!({"op":if report {"report_next"} else {"next"},"seq":seq}))

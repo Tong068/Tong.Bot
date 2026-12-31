@@ -2,18 +2,48 @@
 use super::*;
 use std::sync::Arc;
 pub(super) mod http;
+mod wire;
 use http::LogicalRequest;
 
 pub(super) async fn capabilities(endpoint: &Endpoint) -> Result<Value> {
-    let value = http::send(
+    discover(endpoint, None).await
+}
+
+pub(super) async fn discover(endpoint: &Endpoint, fresh_since: Option<Instant>) -> Result<Value> {
+    let mut cache = endpoint.shared.caps.lock().await;
+    if let Some((at, result)) = cache.as_ref() {
+        let ttl = if result.is_ok() { 60 } else { 1 };
+        if fresh_since.map_or_else(
+            || at.elapsed() < Duration::from_secs(ttl),
+            |start| *at >= start,
+        ) {
+            return result.clone();
+        }
+    }
+    let result = http::send(
         endpoint,
         reqwest::Method::GET,
         "/api/tong/v1/capabilities",
         None,
         1,
     )
-    .await?;
+    .await;
+    *cache = Some((Instant::now(), result.clone()));
+    let value = result?;
+    let control = value["presence_control"] == 2;
+    let previous = endpoint
+        .presence
+        .control
+        .swap(control, std::sync::atomic::Ordering::AcqRel);
+    endpoint.shared.compact.store(
+        value["compact_http"] == 1,
+        std::sync::atomic::Ordering::Release,
+    );
     endpoint.presence.observe_path(&value["presence_ws"]);
+    endpoint.presence.http_available();
+    if control && !previous {
+        endpoint.presence.changed.notify_one();
+    }
     Ok(value)
 }
 fn signature(v: &Value, single: bool) -> Result<Signature> {
@@ -72,6 +102,7 @@ struct Journal {
     signing_uin: u32,
 }
 pub(super) struct Owner {
+    pub(super) tasks: Arc<presence::Tasks>,
     endpoint: Endpoint,
     pub(super) id: String,
     device: String,
@@ -154,6 +185,7 @@ impl Owner {
                     "SIGNING_RESPONSE_INVALID",
                 )?;
                 let owner = Self {
+                    tasks: Default::default(),
                     endpoint: endpoint.clone(),
                     id,
                     device,
@@ -581,12 +613,17 @@ impl Owner {
             && self.journal.is_none()
             && self.pending.is_none()
             && self.connection > 0
-            && Instant::now() >= self.poll_at
+            && self.tasks.ready(Instant::now() >= self.poll_at)
     }
     pub async fn next(&mut self, seq: u32) -> Result<Option<Packet>> {
         self.available()?;
         check(self.pending.is_none(), "SIGNING_PENDING_REQUEST")?;
-        if !self.task_ready() {
+        if self.connection == 0
+            || self
+                .tasks
+                .take(Instant::now() >= self.poll_at, TaskKind::Security)
+                .is_none()
+        {
             return Ok(None);
         }
         let v = self

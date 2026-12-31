@@ -59,15 +59,16 @@ impl Account {
             self.state("restoring-signature", code).await;
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                _ = tokio::time::sleep(Duration::from_secs(delay)+crate::remote::jitter(500)) => {},
             }
             let result = crate::remote::cancellable(cancel, async {
+                let endpoint = self.endpoint.as_ref().unwrap();
+                let _slot = endpoint.recovery_slot().await;
                 if let Some(owner) = signer.as_mut() {
                     owner.retire_for_recovery().await?;
                     *signer = None;
                 }
                 let device = crate::device::Device::load(store)?;
-                let endpoint = self.endpoint.as_ref().unwrap();
                 endpoint.settle_creation(&device).await?;
                 let owner = endpoint
                     .open_saved(
@@ -139,7 +140,7 @@ impl Account {
                     self.state("restoring", error.code).await;
                     tokio::select! {
                         _ = cancel.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                        _ = tokio::time::sleep(Duration::from_secs(delay)+crate::remote::jitter(500)) => {},
                     }
                     delay = (delay * 2).min(30);
                 }
