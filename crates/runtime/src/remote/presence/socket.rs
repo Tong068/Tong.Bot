@@ -169,7 +169,7 @@ fn acknowledge(report: &Report, text: &str) -> Result<(), &'static str> {
 }
 
 async fn exchange(
-    mut socket: Socket,
+    socket: &mut Socket,
     client: Weak<Client>,
     receiver: &mut mpsc::Receiver<Report>,
     pending: &mut VecDeque<Report>,
@@ -205,7 +205,6 @@ async fn exchange(
                     return Err("PRESENCE_RENEGOTIATE");
                 }
                 if shared.links.lock().unwrap().is_empty() && pending.is_empty() {
-                    let _ = timeout(TIMEOUT, socket.close(None)).await;
                     return Ok(());
                 }
             }
@@ -236,10 +235,7 @@ async fn exchange(
                 _ => return Err("PRESENCE_DISCONNECTED"),
             },
             next = receiver.recv(), if pending.len() < MAX_PENDING => {
-                let Some(report) = next else {
-                    let _ = timeout(TIMEOUT, socket.close(None)).await;
-                    return Ok(());
-                };
+                let Some(report) = next else { return Ok(()) };
                 pending.push_back(report);
             }
         }
@@ -305,13 +301,13 @@ pub(super) async fn run(
                 .fetch_add(1, Ordering::Relaxed);
         }
         attempted = true;
-        let connected = timeout(TIMEOUT, connect(&endpoint, legacy_until.is_some()))
+        let mut connected = timeout(TIMEOUT, connect(&endpoint, legacy_until.is_some()))
             .await
             .unwrap_or(Err("PRESENCE_CONNECT_TIMEOUT"));
         let resources = Arc::downgrade(&endpoint.shared);
         let negotiated = matches!(connected, Ok((_, true)));
         drop(endpoint);
-        let result = match connected {
+        let result = match &mut connected {
             Ok((socket, true)) => {
                 control::exchange(
                     socket,
@@ -341,8 +337,15 @@ pub(super) async fn run(
                     session.await
                 }
             }
-            Err(code) => Err(code),
+            Err(code) => Err(*code),
         };
+        // Unbinding the last account can race the sender closing or a v2 sync
+        // losing its client. Both protocols owe the peer a Close on shutdown.
+        if let Ok((mut socket, _)) = connected
+            && (result.is_ok() || client.strong_count() == 0)
+        {
+            let _ = timeout(TIMEOUT, socket.close(None)).await;
+        }
         let Some(shared) = client.upgrade() else {
             return;
         };

@@ -21,7 +21,7 @@ struct Hello {
 
 struct Channel<'a> {
     client: &'a Weak<Client>,
-    socket: Socket,
+    socket: &'a mut Socket,
     boot: String,
     highest: u16,
     slots: BTreeMap<u16, (Uuid, Arc<Link>)>,
@@ -273,7 +273,7 @@ impl Channel<'_> {
 }
 
 pub(super) async fn exchange(
-    socket: Socket,
+    socket: &mut Socket,
     client: &Weak<Client>,
     receiver: &mut mpsc::Receiver<Report>,
     pending: &mut VecDeque<Report>,
@@ -314,7 +314,6 @@ pub(super) async fn exchange(
         let now = Instant::now();
         if sync_at.is_some_and(|at| at <= now) || channel.retry_bind.is_some_and(|at| at <= now) {
             if !channel.sync().await? {
-                let _ = timeout(TIMEOUT, channel.socket.close(None)).await;
                 pending.clear();
                 return Ok(());
             }

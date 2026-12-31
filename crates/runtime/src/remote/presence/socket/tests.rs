@@ -228,6 +228,8 @@ async fn profiles_share_one_socket_and_each_context_has_its_own_seq() {
     )
     .await;
     settled(&mut linux).await;
+    // Keep recv() pending so the unbind notification must close the socket.
+    let _sender = endpoint.presence.sender().clone();
     drop((linux, mac, endpoint));
     assert!(read(&mut socket).await.is_close());
 }
@@ -301,6 +303,8 @@ async fn control_rebinds_and_replays_unconfirmed_rows_with_new_short_ids() {
     ack[11] = 0;
     second.send(Message::binary(ack)).await.unwrap();
     settled(&mut active).await;
+    drop((active, endpoint));
+    assert!(read(&mut second).await.is_close());
 }
 
 #[tokio::test]
