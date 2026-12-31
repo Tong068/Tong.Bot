@@ -1,7 +1,7 @@
 //! Public log DTOs contain summaries and allowlisted diagnostics, never wire objects.
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,7 +24,7 @@ pub struct LogRecord {
     pub summary: String,
     pub content: Option<String>,
     pub code: String,
-    pub hint: Option<&'static str>,
+    pub hint: Option<Cow<'static, str>>,
     pub request_id: String,
     pub parent_request_id: String,
     pub duration_ms: Option<u64>,
@@ -76,6 +76,23 @@ pub fn hint(code: &str) -> Option<&'static str> {
         "SIGNING_SERVER_DISCONNECTED" => Some("检查签名服务是否运行以及网络是否可达。"),
         "SIGNING_HTTP_OUTCOME_UNKNOWN" => Some("签名服务的执行结果尚未确认，等待原请求核对结果。"),
         "SIGNING_CONTEXT_EXPIRED" => Some("签名会话已过期，正在尝试恢复。"),
+        "SIGNING_REMOTE_REJECTED" => {
+            Some("根据时间、操作和签名服务请求 ID，在 Tong.sign 日志中核对拒绝原因。")
+        }
+        "SIGNING_DEVICE_BUSY" => Some("停止使用同一设备的旧实例，或等待签名服务释放设备。"),
+        "SIGNING_DEVICE_STORE_BUSY" | "SIGNING_STORE_ERROR" => {
+            Some("检查签名服务的设备存储、权限和占用情况。")
+        }
+        "SIGNING_QUOTA_REQUIRED" | "SIGNING_QUOTA_EXCEEDED" => {
+            Some("请在 Tong.sign 用户页面核对账号额度和绑定。")
+        }
+        "SIGNING_UNAUTHORIZED" => Some("检查签名服务地址和访问密钥。"),
+        "SIGNING_IDENTITY_MISMATCH" => Some("核对登录账号与签名设备绑定的账号是否一致。"),
+        "SIGNING_GENERATION_MISMATCH"
+        | "SIGNING_PENDING_REQUEST"
+        | "SIGNING_LOGIN_STATE"
+        | "SIGNING_LOGIN_REQUIRED" => Some("请对照签名服务日志检查同一会话的操作顺序。"),
+        "LOGIN_CHALLENGE_EXPIRED" => Some("获取最新验证或重新登录。"),
         "QR_EXPIRED" | "QR_UNAVAILABLE" => Some("重新获取二维码并完成扫码确认。"),
         "LOGIN_QR_REQUIRED" | "TONG_SIGN_FRESH_QR_REQUIRED" => Some("在账号页面重新扫码登录。"),
         "LOGIN_NEW_DEVICE_SYSTEM_FAILED" | "LOGIN_SYSTEM_FAILED" => {
@@ -330,8 +347,10 @@ impl LogRecord {
                     log.summary = match stage {
                         "connect" => "无法连接签名服务",
                         "request" => "签名服务请求未确认",
-                        "remote-rejection" => "签名服务拒绝了请求",
+                        "remote-rejection" => d["reason"].as_str().unwrap_or("签名服务拒绝了请求"),
                         "response-json" => "签名服务响应格式异常",
+                        "rate-limited" => "签名服务限制了请求频率",
+                        "response-encoding" => "签名服务紧凑响应解码失败",
                         _ => "读取签名服务响应失败",
                     }
                     .into();
@@ -462,7 +481,26 @@ impl LogRecord {
             _ => return None,
         }
         log.summary = single_line(&log.summary, 1400);
-        log.hint = hint(&log.code);
+        log.hint = hint(&log.code).map(Cow::Borrowed);
+        if event.kind == "sign-http" && log.code == "SIGNING_REMOTE_REJECTED" {
+            log.hint = d["diagnosticCode"]
+                .as_str()
+                .and_then(hint)
+                .map(Cow::Borrowed)
+                .or(log.hint);
+        }
+        // 账号终态保留上游的对账提醒，并补上具体的存储排查步骤。
+        let rejection = &d["signingRejection"];
+        if event.kind == "account"
+            && rejection["code"] == log.code
+            && rejection["diagnosticCode"] == "SIGNING_STORE_ERROR"
+            && rejection["remoteCode"] == "STATE_IO"
+            && let Some(reason) = rejection["reason"].as_str()
+            && reason != crate::remote::SigningRejection::STORE_FALLBACK
+        {
+            let advice = log.hint.as_deref().unwrap_or_default();
+            log.hint = Some(Cow::Owned(single_line(&format!("{advice}{reason}"), 1400)));
+        }
         for key in [
             "state",
             "generation",
@@ -476,9 +514,12 @@ impl LogRecord {
             "stage",
             "smsMethod",
             "httpStatus",
+            "diagnosticCode",
             "remoteCode",
             "domain",
             "remoteApiCode",
+            "remoteRequestId",
+            "platform",
             "command",
             "sequence",
             "completeText",
@@ -554,6 +595,18 @@ impl LogRecord {
     }
 
     pub fn emit(&self) {
+        let signing = |key: &str| {
+            self.details
+                .get(key)
+                .filter(|_| self.operation == "sign-http")
+        };
+        // QQ 登录和域名票据用数字，签名服务用已识别的协议名称。保留结构化日志的原始类型。
+        let number = self.details.get("remoteCode").and_then(Value::as_u64);
+        let remote_code: Option<&dyn tracing::Value> = match (&number, signing("remoteCode")) {
+            (Some(n), _) => Some(n),
+            (_, Some(Value::String(name))) => Some(name),
+            _ => None,
+        };
         macro_rules! emit {
             ($level:ident) => { tracing::$level!(target: "tong_runtime::activity", operation = %self.operation, code = %self.code,
                 category = self.category, account_id = %self.instance_id, uin = self.account, account_name = %self.account_name,
@@ -562,7 +615,16 @@ impl LogRecord {
                 sender_id = self.sender_id, sender_name = %self.sender_name,
                 duration_ms = self.duration_ms, repeat_count = self.repeat_count,
                 domain = self.details.get("domain").and_then(serde_json::Value::as_str).unwrap_or(""),
-                remote_code = self.details.get("remoteCode").and_then(serde_json::Value::as_u64),
+                remote_code,
+                diagnostic_code = signing("diagnosticCode").and_then(serde_json::Value::as_str),
+                remote_api_code = signing("remoteApiCode").and_then(serde_json::Value::as_i64),
+                remote_request_id = signing("remoteRequestId").and_then(serde_json::Value::as_str),
+                http_status = signing("httpStatus").and_then(serde_json::Value::as_u64),
+                route = signing("route").and_then(serde_json::Value::as_str),
+                action = signing("action").and_then(serde_json::Value::as_str),
+                platform = signing("platform").and_then(serde_json::Value::as_str),
+                attempt = signing("attempt").and_then(serde_json::Value::as_u64),
+                timeout = signing("timeout").and_then(serde_json::Value::as_bool),
                 remote_state = self.details.get("remoteState").and_then(serde_json::Value::as_u64),
                 stage = self.details.get("stage").and_then(serde_json::Value::as_str),
                 sms_flow = self.details.get("smsFlow").and_then(serde_json::Value::as_str),
@@ -608,7 +670,25 @@ impl LogGate {
             record.details.get("transport").unwrap_or(&Value::Null),
             record.details.get("route").unwrap_or(&Value::Null)
         );
-        let fingerprint = format!("{}:{}:{}", record.level, record.code, record.summary);
+        let mut fingerprint = format!("{}:{}:{}", record.level, record.code, record.summary);
+        if record.operation == "sign-http" {
+            // 追踪编号和尝试次数每次都可能变化，不参与同类告警去重。
+            for field in [
+                "platform",
+                "action",
+                "stage",
+                "httpStatus",
+                "diagnosticCode",
+                "remoteApiCode",
+                "remoteCode",
+                "timeout",
+            ] {
+                fingerprint.push(':');
+                if let Some(value) = record.details.get(field) {
+                    fingerprint.push_str(&value.to_string());
+                }
+            }
+        }
         if let Some(previous) = self.entries.get_mut(&key) {
             if previous.fingerprint == fingerprint {
                 previous.suppressed += 1;

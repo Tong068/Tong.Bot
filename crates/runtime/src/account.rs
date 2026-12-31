@@ -197,6 +197,8 @@ pub struct Status {
     pub generation: u64,
     /// 每次主动登录一个编号；同一任务内的断线重连不改变编号。
     pub login_attempt_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_rejection: Option<Box<crate::remote::SigningRejection>>,
     pub registered: bool,
     pub token_ready: bool,
     pub heartbeat_count: u64,
@@ -220,6 +222,7 @@ impl Default for Status {
             code: "ACCOUNT_STOPPED".into(),
             generation: 0,
             login_attempt_id: None,
+            signing_rejection: None,
             registered: false,
             token_ready: false,
             heartbeat_count: 0,
@@ -862,10 +865,13 @@ impl Account {
         *self.cancel.lock().await = cancel.clone();
         let this = self.clone();
         *self.qr.lock().await = None;
+        let endpoint = self.endpoint.as_ref().unwrap();
+        endpoint.rejections.lock().unwrap().begin(attempt_id);
         {
             let mut status = self.status.lock().unwrap();
             status.running = true;
             status.login_attempt_id = Some(attempt_id);
+            status.signing_rejection = None;
             status.online = false;
             status.registered = false;
             let (state, code) = match mode {
@@ -975,11 +981,20 @@ impl Account {
                 if let Err(error) = crate::store::remove_private(&store.root, "qrcode.png") {
                     tracing::warn!(operation = "qr-cleanup", code = error.code);
                 }
-                this.state(
-                    "stopped",
-                    result.as_ref().err().map_or("ACCOUNT_STOPPED", |e| e.code),
-                )
-                .await;
+                let code = result.as_ref().err().map_or("ACCOUNT_STOPPED", |e| e.code);
+                let rejection = this
+                    .endpoint
+                    .as_ref()
+                    .unwrap()
+                    .rejections
+                    .lock()
+                    .unwrap()
+                    .finish(attempt_id, code);
+                {
+                    let mut status = this.status.lock().unwrap();
+                    status.signing_rejection = rejection.map(Box::new);
+                    this.publish_state(&mut status, "stopped", code);
+                }
                 this.storage_owner.lock().unwrap().take();
                 drop(store);
                 drop(identity);
@@ -1837,6 +1852,57 @@ mod session_tests {
         }
         assert!(Session::parse(&vec![b' '; 1024 * 1024 + 1]).is_err());
     }
+    #[tokio::test]
+    async fn account_exposes_only_the_current_signing_rejection() {
+        let f = signing_fixture::fixture().await;
+        let endpoint = crate::remote::Endpoint::new_tong(&f.url, "fixture").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".private/account");
+        let device = crate::device::Device::generate("fixture").unwrap();
+        Store::acquire(&root)
+            .unwrap()
+            .write("device.json", &serde_json::to_vec(&device).unwrap())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut account = Account::with_remote_pending(root, Events::new(), false, endpoint);
+        Arc::get_mut(&mut account).unwrap().address = listener.local_addr().unwrap().to_string();
+        for (message, code, remote) in [
+            (
+                "DEVICE_SIGNING_BUSY",
+                "SIGNING_DEVICE_BUSY",
+                "DEVICE_SIGNING_BUSY",
+            ),
+            (
+                "private-response",
+                "SIGNING_REMOTE_REJECTED",
+                "UNRECOGNIZED_REMOTE_ERROR",
+            ),
+        ] {
+            f.state.lock().unwrap().reject = Some(("create".into(), 409, message));
+            let mode = StartMode::Password(crate::login::Credentials {
+                uin: signing_fixture::UIN,
+                password: zeroize::Zeroizing::new("fixture-password".to_owned()),
+            });
+            let attempt = account.start_locked(mode, false).await.unwrap();
+            let task = account.task.lock().await.take().unwrap();
+            timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let status = account.status().await;
+            assert_eq!(status.login_attempt_id, Some(attempt));
+            assert_eq!(status.failure_code(), Some(code));
+            let data = json!(status);
+            let rejection = &data["signingRejection"];
+            assert_eq!(rejection["code"], code);
+            assert_eq!(rejection["remoteCode"], remote);
+            assert_eq!(rejection["route"], "create-context");
+            assert_eq!(rejection["httpStatus"], 409);
+            assert_eq!(rejection["remoteApiCode"], 1409);
+            assert!(!data.to_string().contains("private-response"));
+        }
+    }
+
     #[tokio::test]
     async fn terminal_run_waits_for_signing_release_before_immediate_restart() {
         for cancelled in [false, true] {

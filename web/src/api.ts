@@ -28,7 +28,8 @@ export type LoginAnswer =
 let csrf: string | undefined;
 export function setCsrf(value?: string) { csrf = value; }
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public code?: string) { super(message); }
+  constructor(public status: number, message: string, public code?: string,
+    public signingRejection?: InstanceStatus['signingRejection']) { super(message); }
 }
 function messageOf(body: unknown, status: number): string {
   if (body && typeof body === 'object') {
@@ -60,7 +61,8 @@ export async function requestResponse(path: string, options: RequestInit & { tim
     const message = messageOf(body, response.status);
     const detail = isObject(body) && isObject(body.error) ? body.error : body;
     const code = isObject(detail) && typeof detail.code === 'string' ? detail.code : message;
-    throw new ApiError(response.status, message, code);
+    const rejection = isObject(detail) ? detail.signingRejection : undefined;
+    throw new ApiError(response.status, message, code, isStoreRejection(rejection) ? rejection : undefined);
   }
   return response;
 }
@@ -73,6 +75,15 @@ export async function request<T>(path: string, options: RequestInit & { timeoutM
 }
 const post = <T>(path: string, value?: unknown, blob = false) => request<T>(path, { method: 'POST', body: value === undefined ? undefined : JSON.stringify(value) }, blob);
 const instancePath = (id: string) => `/instances/${encodeURIComponent(id)}`;
+// 只消费管理接口生成的诊断，不从原始错误正文或远端提示拼装原因。
+function isStoreRejection(value: unknown): value is NonNullable<InstanceStatus['signingRejection']> {
+  return isObject(value) && value.code === 'SIGNING_HTTP_OUTCOME_UNKNOWN'
+    && value.diagnosticCode === 'SIGNING_STORE_ERROR' && value.remoteCode === 'STATE_IO'
+    && value.route === 'create-context' && value.action == null && value.platform === 'linux'
+    && value.httpStatus === 503 && value.remoteApiCode === 1503 && typeof value.attempt === 'number'
+    && typeof value.reason === 'string' && value.reason.length > 0 && value.reason.length <= 128
+    && !/[\r\n]/.test(value.reason);
+}
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -193,7 +204,14 @@ const statusErrors: Record<string, string> = {
   signing_device_busy: '此设备的签名上下文仍被占用。请停止使用同一设备的旧 Bot 实例；异常退出后需等待签名服务回收旧上下文，再重新登录。',
   signing_device_store_busy: '签名服务中的设备状态被锁定，请检查签名服务是否重复运行或遗留状态锁。',
   signing_device_binding_mismatch: '签名服务保存的设备绑定不匹配，请检查签名服务的设备状态。',
-  signing_remote_rejected: '签名服务拒绝了登录请求，请查看后端 sign-http 日志中的状态码和远端错误码。',
+  signing_remote_rejected: '签名服务拒绝了请求。请在 QQ 日志中搜索 sign-http，查看操作、业务码和签名服务请求 ID。',
+  signing_login_state: '登录操作与签名服务当前阶段不符，请核对登录顺序。',
+  signing_login_required: '签名服务尚未确认登录成功。',
+  signing_identity_mismatch: '签名身份与当前账号不匹配，请检查设备绑定。',
+  signing_generation_mismatch: '签名上下文或连接代次不匹配。',
+  signing_pending_request: '仍有签名请求等待处理。',
+  signing_store_error: '请检查签名服务的设备存储及访问权限。',
+  signing_profile_mismatch: '客户端版本与签名上下文不一致。',
   onebot_revision_conflict: '配置版本已变更，请读取最新版本后重试',
   onebot_name_conflict: '同一配置范围内已有此名称，请更换连接名称',
   onebot_port_conflict: '端口已被其他已启用连接占用，请更换端口或停用该连接',
@@ -295,7 +313,22 @@ function statusErrorLabel(code: string) {
   return statusErrors[key] ?? (/^qq_login_rejected_-?\d+$/.test(key) ? 'QQ 拒绝登录' :
     /^(tong_|macos_)/.test(key) ? '签名服务运行异常' : undefined);
 }
-export function statusError(code: string) { return `${statusErrorLabel(code) ?? '运行状态异常'}（${code}）`; }
+export function signingSummary(data: Record<string, unknown>, code?: string | null) {
+  const { action, route, httpStatus, remoteApiCode, remoteCode } = data;
+  return [action || route, typeof httpStatus === 'number' && `HTTP ${httpStatus}`,
+    typeof remoteApiCode === 'number' && `业务码 ${remoteApiCode}`,
+    remoteCode !== 'UNRECOGNIZED_REMOTE_ERROR' && remoteCode !== code && remoteCode,
+  ].filter(value => typeof value === 'string' && value).join(' · ');
+}
+export function statusError(code: string, rejection?: InstanceStatus['signingRejection']) {
+  if (rejection?.code === code) {
+    // 排查建议不能替代上游的结果未知提示，也不能据此提示用户重新发送。
+    const uncertain = code === 'SIGNING_HTTP_OUTCOME_UNKNOWN' && rejection.diagnosticCode;
+    const advice = uncertain ? `${rejection.reason}\n${statusErrorLabel(code)}\n` : `${rejection.reason} · `;
+    return `${advice}${signingSummary(rejection, code)}（${code}）`;
+  }
+  return `${statusErrorLabel(code) ?? '运行状态异常'}（${code}）`;
+}
 export function errorText(error: unknown) {
   if (error && typeof error === 'object' && 'name' in error) {
     if (error.name === 'TimeoutError') return '请求超时，请检查网络后重试。';
@@ -303,7 +336,7 @@ export function errorText(error: unknown) {
   }
   if (!(error instanceof Error)) return '操作失败，请重试。';
   if (error instanceof TypeError) return '网络连接失败，请检查服务和网络后重试。';
-  if (error instanceof ApiError && error.code && statusErrorLabel(error.code)) return statusError(error.code);
+  if (error instanceof ApiError && error.code && statusErrorLabel(error.code)) return statusError(error.code, error.signingRejection);
   if (error instanceof ApiError && error.status === 401) return '管理会话已失效，请重新登录。';
   return statusErrorLabel(error.message) ? statusError(error.message) : error.message;
 }

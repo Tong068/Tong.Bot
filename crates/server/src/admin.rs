@@ -621,6 +621,7 @@ fn instance_rows(value: &Value) -> Vec<Value> {
             "state":status["state"].as_str().unwrap_or("stopped"),"connected":status["running"] == true,
             "online":status["online"] == true,"tokenReady":status["tokenReady"] == true,
             "signHealthy":true,"error":error,"hasTickets":row["hasSession"] == true,
+            "signingRejection":status.get("signingRejection").filter(|r| error.is_some() && r["code"].as_str() == error),
             "transferSuspended":row["transferSuspended"] == true,
             "packetDebug":row["packetDebug"] == true,"packetDebugStatus":row["packetDebugStatus"]
         })
@@ -1110,16 +1111,28 @@ async fn instance_qr(
     let (status, qr) = account.qr_for(query.login_attempt_id).await?;
     Ok(qr_response(qr.map(|qr| qr.image), status))
 }
+fn qr_error(code: &str, rejection: Value) -> Value {
+    let mut error = json!({"code":code,"message":code});
+    // 二维码轮询可能先于账号状态刷新收到失败，只附带本次匹配的本地诊断。
+    if code == "SIGNING_HTTP_OUTCOME_UNKNOWN"
+        && rejection["diagnosticCode"] == "SIGNING_STORE_ERROR"
+        && rejection["route"] == "create-context"
+        && rejection["httpStatus"] == 503
+        && rejection["remoteApiCode"] == 1503
+        && rejection["code"] == code
+        && rejection["remoteCode"] == "STATE_IO"
+    {
+        error["signingRejection"] = rejection;
+    }
+    json!({"error":error})
+}
 fn qr_response(image: Option<Vec<u8>>, status: tong_runtime::account::Status) -> Response {
     if status.online {
         return StatusCode::NO_CONTENT.into_response();
     }
     if let Some(code) = status.failure_code() {
-        return (
-            StatusCode::CONFLICT,
-            axum::Json(json!({"error":{"code":code,"message":code}})),
-        )
-            .into_response();
+        let body = qr_error(code, json!(status.signing_rejection));
+        return (StatusCode::CONFLICT, axum::Json(body)).into_response();
     }
     if !status.running {
         return ApiError("RUNTIME_NOT_STARTED", 409).into_response();
@@ -1717,6 +1730,7 @@ mod tests {
             "QR_EXPIRED",
             "SIGNING_UNAUTHORIZED",
             "SIGNING_SERVER_DISCONNECTED",
+            "SIGNING_HTTP_OUTCOME_UNKNOWN",
         ] {
             status.code = code.into();
             let response = qr_response(None, status.clone());
@@ -1728,6 +1742,35 @@ mod tests {
             let rows = instance_rows(&json!({"accounts":[{"status":status}]}));
             assert_eq!(rows[0]["error"], code);
         }
+    }
+    #[test]
+    fn storage_diagnostic_matches_in_qr_error_and_instance_status() {
+        let code = "SIGNING_HTTP_OUTCOME_UNKNOWN";
+        let diagnostic = json!({"code":code,"diagnosticCode":"SIGNING_STORE_ERROR","httpStatus":503,"remoteApiCode":1503,
+            "remoteCode":"STATE_IO","platform":"linux","route":"create-context","attempt":1,
+            "reason":"创建设备目录失败：文件系统只读，请检查签名服务状态卷的挂载模式。"});
+        let status = json!({"code":code,"running":false,"signingRejection":diagnostic});
+        let rows = instance_rows(&json!({"accounts":[{"status":status},
+            {"status":status,"storageCode":"STATE_IO"}]}));
+        assert_eq!(rows[0]["signingRejection"], diagnostic);
+        assert!(rows[1]["signingRejection"].is_null());
+        let body = qr_error(code, diagnostic.clone());
+        assert_eq!(body["error"]["signingRejection"], diagnostic);
+        assert!(qr_error("STATE_IO", diagnostic)["error"]["signingRejection"].is_null());
+        assert!(qr_error(code, Value::Null)["error"]["signingRejection"].is_null());
+    }
+    #[test]
+    fn signing_rejection_is_only_exposed_for_the_matching_instance_error() {
+        let diagnostic =
+            json!({"code":"SIGNING_REMOTE_REJECTED","httpStatus":409,"remoteApiCode":2409});
+        let status =
+            json!({"code":"SIGNING_REMOTE_REJECTED","running":false,"signingRejection":diagnostic});
+        let rows = instance_rows(&json!({"accounts":[{"status":status},
+            {"status":status,"storageCode":"STORAGE_BUSY"},
+            {"status":{"running":true,"signingRejection":diagnostic}}]}));
+        assert_eq!(rows[0]["signingRejection"], diagnostic);
+        assert!(rows[1]["signingRejection"].is_null());
+        assert!(rows[2]["signingRejection"].is_null());
     }
     #[test]
     fn password_derivation_matches_pbkdf2_hmac_sha256() {

@@ -195,7 +195,12 @@ fn cookie_failure_logs_domain_and_remote_code_without_credentials() {
         let log = events.recent_logs().pop().unwrap();
         assert_eq!(log.details["domain"], "aq.qq.com");
         assert_eq!(log.details["remoteCode"], 1003);
-        assert!(log.hint.unwrap().contains("domain no permission"));
+        assert!(
+            log.hint
+                .as_deref()
+                .unwrap()
+                .contains("domain no permission")
+        );
         assert!(!serde_json::to_string(&log).unwrap().contains("private-"));
     });
     let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
@@ -282,4 +287,52 @@ fn terminal_message_uses_icqq_group_and_image_tokens() {
         line.contains("recv from: [Group: 测试群(333), Member: 张三(222)] {image:ABCDEF}"),
         "{line}"
     );
+}
+
+#[test]
+fn signing_rejections_print_diagnostics_and_only_merge_identical_causes() {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .event_format(super::text::Readable)
+        .with_writer(buffer.clone())
+        .finish();
+    let events = Events::new().scoped("one");
+    let id = uuid::Uuid::new_v4();
+    let mut data = json!({"stage":"remote-rejection", "code":"SIGNING_DEVICE_BUSY",
+        "remoteCode":"DEVICE_SIGNING_BUSY", "remoteApiCode":2409, "httpStatus":409,
+        "remoteRequestId":id, "platform":"linux", "route":"context-action", "attempt":1,
+        "action":"next", "reason":"设备签名上下文已被占用", "body":"private-response"});
+    tracing::subscriber::with_default(subscriber, || events.publish("sign-http", data.clone()));
+    let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    for field in [
+        "设备签名上下文已被占用",
+        "remote_code=DEVICE_SIGNING_BUSY",
+        "remote_api_code=2409",
+        "http_status=409",
+        "route=context-action",
+        "action=next",
+        "platform=linux",
+        "attempt=1",
+        &format!("remote_request_id={id}"),
+    ] {
+        assert!(output.contains(field), "{output}");
+    }
+    assert!(!output.contains("private-"));
+    data["attempt"] = json!(2);
+    data["remoteRequestId"] = json!(uuid::Uuid::new_v4());
+    events.publish("sign-http", data.clone());
+    assert_eq!(events.recent_logs().len(), 1);
+    for (key, value) in [
+        ("remoteCode", json!("DEVICE_OWNER_BUSY")),
+        ("action", json!("close")),
+        ("remoteApiCode", json!(1409)),
+        ("httpStatus", json!(400)),
+        ("platform", json!("macos")),
+    ] {
+        let count = events.recent_logs().len();
+        data[key] = value;
+        events.publish("sign-http", data.clone());
+        assert_eq!(events.recent_logs().len(), count + 1, "{key}");
+    }
 }

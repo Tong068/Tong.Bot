@@ -1,10 +1,16 @@
 export interface DeviceIdentity {
   name: string; model: string; guidHex: string; androidId: string; qimei: string; signDeviceId: string; bound: boolean;
 }
+export type SigningRejection = {
+  code: string; diagnosticCode?: string; reason: string; httpStatus: number; remoteApiCode: number | null;
+  remoteCode: string; remoteRequestId?: string | null; route: string;
+  action?: string | null; platform?: string | null; attempt: number;
+};
 export interface InstanceStatus {
   id: string; displayName: string; profile: string; device: DeviceIdentity;
   uin: number; nickname: string; state: string; connected: boolean; online: boolean;
   tokenReady: boolean; signHealthy: boolean; error: string | null; hasTickets: boolean;
+  signingRejection?: SigningRejection | null;
   pendingLogin?: boolean;
   transferSuspended?: boolean;
   packetDebug?: boolean;

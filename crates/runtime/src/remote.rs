@@ -8,6 +8,8 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 mod macos;
 mod presence;
+mod rejection;
+pub use rejection::SigningRejection;
 mod tong;
 mod traffic;
 pub(crate) use presence::Presence;
@@ -78,6 +80,7 @@ pub struct Endpoint {
     url: String,
     token: Zeroizing<String>,
     events: Option<crate::Events>,
+    pub(crate) rejections: std::sync::Arc<std::sync::Mutex<rejection::Rejections>>,
     presence: std::sync::Arc<presence::Client>,
     boot_watcher: std::sync::Arc<std::sync::Mutex<BootWatcher>>,
     // Keep the last immutable request for each live/unresolved device across waiter/owner drops.
@@ -189,7 +192,7 @@ impl Endpoint {
         Ok(())
     }
     async fn boot_id(&self, attempt: u8) -> Result<String> {
-        let value = tong::http::send(self, reqwest::Method::GET, "/healthz", None, attempt).await?;
+        let value = tong::http::get(self, "/healthz", attempt).await?;
         value["boot_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 128)
@@ -230,6 +233,7 @@ impl Endpoint {
         // identity or keeping the shared watcher alive via the probe.
         let mut probe = self.clone();
         probe.events = self.events.as_ref().map(crate::Events::unscoped);
+        probe.rejections = Default::default();
         probe.boot_watcher = Default::default();
         tokio::spawn(async move {
             let mut attempt = 1;
@@ -336,6 +340,7 @@ impl Endpoint {
             http,
             url: u.as_str().trim_end_matches('/').into(),
             token: Zeroizing::new(token.into()),
+            rejections: Default::default(),
             events: None,
             presence: Default::default(),
             boot_watcher: Default::default(),
@@ -346,6 +351,8 @@ impl Endpoint {
         self.presence.use_store(store);
     }
     pub(crate) fn with_events(mut self, events: crate::Events) -> Self {
+        // 不同账号可以共用 HTTP 连接池，但不能共用登录失败原因。
+        self.rejections = Default::default();
         self.events = Some(events);
         self
     }

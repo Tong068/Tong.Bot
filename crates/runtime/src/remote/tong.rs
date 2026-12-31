@@ -20,14 +20,7 @@ pub(super) async fn discover(endpoint: &Endpoint, fresh_since: Option<Instant>) 
             return result.clone();
         }
     }
-    let result = http::send(
-        endpoint,
-        reqwest::Method::GET,
-        "/api/tong/v1/capabilities",
-        None,
-        1,
-    )
-    .await;
+    let result = http::get(endpoint, "/api/tong/v1/capabilities", 1).await;
     *cache = Some((Instant::now(), result.clone()));
     let value = result?;
     let control = value["presence_control"] == 2;

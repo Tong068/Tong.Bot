@@ -20,7 +20,11 @@ export function createLogSearch(query: string) {
     const text = `${log.summary} ${log.content ?? ''} ${log.account} ${log.accountName ?? ''} ${log.instanceId} `
       + `${log.senderName} ${log.senderId} ${log.chatName} ${log.chatId} ${log.code ?? ''} `
       + `${log.requestId ?? ''} ${log.parentRequestId ?? ''} ${log.operation ?? ''}`;
-    return text.toLocaleLowerCase().includes(term);
+    if (text.toLocaleLowerCase().includes(term)) return true;
+    if (log.operation !== 'sign-http' || !log.details) return false;
+    const { diagnosticCode, remoteCode, remoteApiCode, httpStatus, remoteRequestId, route, action, platform, stage } = log.details;
+    return [diagnosticCode, remoteCode, remoteApiCode, httpStatus, remoteRequestId, route, action, platform, stage]
+      .some(value => (typeof value === 'string' || typeof value === 'number') && String(value).toLocaleLowerCase().includes(term));
   });
 }
 

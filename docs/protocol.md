@@ -87,6 +87,12 @@ Linux 和 Mac 的 54395 密码登录使用本次挑战的临时加密通道。�
 
 签名服务的 `DEVICE_SIGNING_BUSY` / `DEVICE_OWNER_BUSY` 映射为 `SIGNING_DEVICE_BUSY`，表示同一设备仍有未关闭的签名上下文；`SESSION_STORE_BUSY` 映射为 `SIGNING_DEVICE_STORE_BUSY`，与 Bot 本地账号存储锁区分。`sign-http` 日志记录接口类别、HTTP 状态和已知远端错误码，不记录凭据、正文、上下文 ID 或任意远端错误文本。正常结束、停止及登录连接建立失败会等待签名上下文关闭；强制终止后的旧上下文仍需停止旧实例或等待签名服务按其空闲回收配置释放，不通过换设备、重发登录或清除票据绕过占用。
 
+签名请求遭拒时，在 QQ 日志中搜索 `sign-http`，或在账号页展开“签名诊断”。终端与日志详情显示固定接口类别 `route`、可用的 `platform` / `action`、`attempt`、`http_status`、数字业务码 `remote_api_code` 和白名单内的错误名 `remote_code`。例如 `LOGIN_OPERATION_OUT_OF_ORDER` 表示登录操作顺序不符，`SIGN_IDENTITY_MISMATCH` 表示签名身份不匹配。`409 / 1409` 表示请求状态或绑定冲突，`409 / 2409` 表示签名核心拒绝，不能单凭这两个数字断定具体原因。
+
+`SIGNING_REMOTE_REJECTED` 仅作兜底。未识别的远端文本不回显；如有 `remote_request_id`，可在 Tong.sign 日志里按该编号查找对应的 `error_code`。它来自响应头 `X-Request-ID`（仅接受标准 UUID v4），不是 Bot 的 `request_id`、业务回调 ID 或幂等键。没有编号时按时间、接口和操作核对。不同操作、平台、HTTP 状态、业务码或已知错误名不会合并成同一条签名告警。
+
+`diagnostic_code` 是可选的本地细分类，不替代 `code`。例如 Linux 创建上下文收到 `503 / 1503 / STATE_IO` 时，可根据已知存储步骤和失败原因给出权限、空间等排查建议，但这不证明请求未执行。仍使用原键、原协商头和原正文对账，不能据此重发 QQ 包或释放设备占用。已恢复的重试不写入账号终态；对账期间的限流或其他拒绝不覆盖先前未确认的结果。
+
 Tong.sign 能力接口的 `profiles` 数组被转换为客户端内部能力结构，按所选 profile 检查 `cold_signing=true`、`full_lifecycle=true`、固定 transport；Mac 另检查固定策略，创建回执必须为 revision 1。它不提供设备模板；Mac 使用固定 Darwin `22.6.0`，GUID 来自独立 Mac SDK owner。Linux 新实例 `osVersion` 使用 `TONG_BOT_DEVICE_OS_VERSION`、本机 Linux kernel release 或非 Linux 宿主默认协议模板 `6.8.0`。该值保存在账号设备中，不声称是远端签名宿主的实际检测结果。已有设备不改写。
 
 ## Tong.sign 控制通道与在线状态

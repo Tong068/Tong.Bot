@@ -5,6 +5,8 @@ import { inQrPhase, needsQrLogin, requiresQrLogin, signMissing } from './account
 export { signMissing } from './accountActions';
 import { PasswordLogin, waitingForVerification } from './PasswordLogin';
 import { api, ApiError, download, errorText, statusError } from './api';
+import { SigningFields } from './SigningFields';
+import { pageLink } from './navigation';
 import { Badge, Empty, Field, Modal, Notice, useOperation } from './ui';
 import { PROFILES, type InstanceStatus, type MigrationPreview, type NodeStatus, type SignStatus } from './types';
 
@@ -118,7 +120,12 @@ export function Accounts({ instances, nodes, refresh, loading, unavailable = fal
             <span className="account-avatar" aria-hidden="true">{(item.nickname || item.displayName).slice(0, 1)}</span>
             <span><strong>{item.displayName}</strong><small>{item.uin ? `${item.nickname || 'QQ'} · ${item.uin}` : '尚未绑定 QQ'}</small></span>
           </label>
-          {item.error && <p className="row-error">{statusError(item.error)}</p>}
+          {item.error && <p className="row-error">{statusError(item.error, item.signingRejection)}</p>}
+          {item.signingRejection && item.signingRejection.code === item.error && <details>
+            <summary>签名诊断</summary>
+            <dl className="log-details"><SigningFields data={item.signingRejection} /></dl>
+            <a href={pageLink('logs', item.id)}>查看此账号的日志</a>
+          </details>}
         </th>
         <td data-label="QQ 连接"><Badge tone={item.transferSuspended ? 'warn' : item.online ? 'good' : item.error ? 'bad' : 'neutral'}>{item.transferSuspended ? '迁移已导出' : stateName(item.state)}</Badge><small>{item.transferSuspended ? '本机登录已暂停' : item.online ? '已登录' : item.connected ? '已连接 · 未登录' : '未连接'}</small>{item.packetDebug && <small><Badge tone={item.packetDebugStatus?.error ? 'bad' : 'warn'}>{item.packetDebugStatus?.error ? 'Debug 记录异常' : item.packetDebugStatus?.recording ? 'Debug 记录中' : 'Debug 已启用'}</Badge></small>}</td>
         <td data-label="签名 / 认证"><Badge tone={item.signHealthy ? 'good' : signMissing(item, nodes) ? 'warn' : 'neutral'}>{signMissing(item, nodes) ? '配置缺失' : item.signState === 'checking' ? '检测中' : item.signHealthy ? '健康' : '未就绪'}</Badge><small>{item.tokenReady ? '认证就绪' : '认证未就绪'} · {item.hasTickets ? '有票据' : '无票据'}</small></td>
@@ -213,7 +220,7 @@ function QrLogin({ instance, onClose, refresh, onStart, starting = false, startE
     setLoading(true); void load();
     return () => { controller.abort(); clearTimeout(timer); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [instance.id, instance.online, instance.error, qrPhase, qrReady, starting, startError, retry]);
-  const failure = startError || (instance.error ? statusError(instance.error) : error);
+  const failure = startError || (instance.error ? statusError(instance.error, instance.signingRejection) : error);
   const canStart = !instance.online && (qrPhase || !instance.connected || !!startError);
   const instructions = qrPhase ? instance.hasTickets ? '使用原 QQ 账号扫描，并在手机上确认登录。' : '使用手机 QQ 扫描，并在手机上确认登录。' : instance.state === 'authenticating' ? '扫码已确认，正在完成登录认证，无需再次扫码。' : instance.pendingLogin && renew ? '上次登录未完成。将在此实例重新扫码，保留设备与 OneBot 配置，无需创建新实例。' : renew ? '重新扫码后更新登录态，账号、设备和 OneBot 连接配置会保留。请使用原 QQ 账号扫码确认。' : instance.hasTickets ? '将使用已保存的登录态恢复登录，无需重新获取二维码。' : '启动后将自动更新登录状态。';
   return <Modal title={`${instance.displayName} · ${qrPhase || renew ? '扫码登录' : '登录状态'}`} onClose={onClose}><div className="qr-content">{instance.online ? <><div className="qr-success">✓</div><h2>QQ 已登录</h2><p>{instance.nickname} {instance.uin}</p></> : <><p>{instructions}</p>{qrPhase && <div className="qr-frame">{url && !failure ? <img src={url} alt={`${instance.displayName} 的 QQ 登录二维码`} width={256} height={256} /> : <QrCode size={80} aria-hidden="true" />}</div>}<Badge tone="warn">{starting ? '正在启动账号' : failure ? '登录暂不可用' : stateName(instance.state)}</Badge><p className="muted">{starting ? '正在连接服务，请稍候。' : failure ? renew ? '请处理下方提示后重新扫码登录。' : '请检查下方原因及签名服务配置后重试登录。' : !qrPhase ? '登录状态会自动更新。' : loading ? '正在获取二维码…' : url ? '等待扫码，二维码和登录状态会自动刷新。' : '正在等待二维码，生成后会自动显示。'}</p></>}</div><Notice kind="error">{!starting && !instance.online ? failure : ''}</Notice><div className="form-actions"><button disabled={starting} onClick={() => { if (canStart) onStart(); else { setRetry(v => v + 1); void refresh(); } }}><RefreshCw size={16} />{canStart ? renew ? '重新扫码登录' : instance.hasTickets ? '重新登录' : '重新获取二维码' : '刷新'}</button><button className="primary" onClick={onClose}>{instance.online ? '完成' : '关闭'}</button></div></Modal>;
