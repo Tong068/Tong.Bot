@@ -35,6 +35,8 @@ fn nested_nodes(content: &Value) -> Option<&Vec<Value>> {
 fn preview_news(value: &Value) -> Result<Option<Vec<String>>, Value> {
     value
         .get("news")
+        // Lain uses false to request the automatically generated preview.
+        .filter(|news| news.as_bool() != Some(false))
         .map(|news| {
             news.as_array()
                 .filter(|v| v.len() <= 50)
@@ -974,6 +976,31 @@ pub(super) async fn execute(app: &App, r: &Record, name: &str, p: &Value) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_news_accepts_lain_default_but_preserves_explicit_and_invalid_values() {
+        for value in [json!({}), json!({"news":false})] {
+            assert_eq!(preview_news(&value).unwrap(), None);
+        }
+        assert_eq!(preview_news(&json!({"news":[]})).unwrap(), Some(vec![]));
+        assert_eq!(
+            preview_news(&json!({"news":[{"text":"custom preview"}]})).unwrap(),
+            Some(vec!["custom preview".into()])
+        );
+        for news in [
+            Value::Null,
+            json!(true),
+            json!("false"),
+            json!({"text":"wrong shape"}),
+            json!([{"text":false}]),
+            json!([{}]),
+            json!(vec![json!({"text":"too many"}); 51]),
+        ] {
+            assert_eq!(
+                preview_news(&json!({"news":news})).unwrap_err()["retcode"],
+                1400
+            );
+        }
+    }
     #[test]
     fn temporary_forward_upload_is_peer_scoped_and_publish_retains_source_group() {
         use core::codec::{self, blob, scalar};

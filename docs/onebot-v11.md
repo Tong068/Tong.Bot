@@ -25,6 +25,12 @@ OneBot 由 Rust `crates/server/src/onebot.rs`、`onebot/` 和 `onebot_net.rs` �
 
 各 HTTP POST / WS 连接独立投递，不承诺“等待 HTTP POST 快速操作完成后才发 WS”的跨连接顺序；这是与官方文档描述的已知差异，慢接收端不会阻塞其他连接。
 
+## 消息兼容
+
+私聊发送中的 `at` 段会转换为普通文字 `@QQ号 `（`qq=all` 为 `@全体成员 `），保留相邻消息段的内容和顺序，不解析群成员 UID，也不发送群聊专用的提醒元数据。CQ 字符串和结构化消息段行为一致；群聊 `at` 不受影响。
+
+合并转发兼容 Lain 默认请求中的 `news:false`，与省略 `news` 一样自动生成预览。显式 `news:[]` 仍表示空预览，自定义 `[{"text":"预览文字"}]` 保留；其他非法类型仍返回参数错误。
+
 ## 音乐卡片
 
 音乐卡片：支持 `music` 消息段，包括平台歌曲 ID（如 `{"type":"music","data":{"type":"163","id":"185"}}`）以及自定义音卡（`type: "custom"`，必填 `url`、`audio`、`title`，可选 `image`、`content`）。也兼容带平台名、无 ID 的自定义数据；有 ID 时优先按平台歌曲处理。`content` 映射为音卡 API 的 `singer`。群聊、私聊、临时会话、混合文件消息和合并转发节点共用转换流程，CQ 字符串同样支持。
