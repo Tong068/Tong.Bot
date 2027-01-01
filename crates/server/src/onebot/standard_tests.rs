@@ -20,6 +20,108 @@ async fn fixture() -> (tempfile::TempDir, Arc<App>, Record) {
 }
 
 #[tokio::test]
+async fn private_reply_mentions_pass_preflight_without_group_uid_resolution() {
+    let (_temp, app, record) = fixture().await;
+    for (action, route) in [
+        ("send_private_msg", json!({"user_id":42})),
+        ("send_msg", json!({"user_id":42,"message_type":"private"})),
+    ] {
+        for message in [
+            json!([{"type":"at","data":{"qq":"42"}},{"type":"text","data":{"text":"reply"}}]),
+            json!("[CQ:at,qq=42]reply"),
+        ] {
+            let mut params = route.clone();
+            params["message"] = message;
+            let result = last(
+                app.clone(),
+                record.clone(),
+                json!({"action":action,"params":params}),
+            )
+            .await;
+            assert_eq!(result["message"], "CONNECTION_NOT_CONFIGURED", "{result}");
+            assert_eq!(result["delivery"], "not-sent");
+        }
+    }
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lain_default_forward_news_passes_preflight_for_group_and_private() {
+    let (_temp, app, record) = fixture().await;
+    for (action, route) in [
+        ("send_group_forward_msg", json!({"group_id":42})),
+        ("send_private_forward_msg", json!({"user_id":42})),
+    ] {
+        let mut params = route;
+        params["messages"] = json!([{"type":"node","data":{"nickname":"fixture","user_id":12345678,"content":[{"type":"text","data":{"text":"link accepted"}}]}}]);
+        params["news"] = false.into();
+        for key in ["prompt", "summary", "source"] {
+            params[key] = "".into();
+        }
+        let result = last(
+            app.clone(),
+            record.clone(),
+            json!({"action":action,"params":params}),
+        )
+        .await;
+        assert_eq!(result["message"], "CONNECTION_NOT_CONFIGURED", "{result}");
+        assert_eq!(result["delivery"], "not-sent");
+    }
+    app.close().await.unwrap();
+}
+
+#[test]
+fn private_mentions_become_wire_encodable_text_without_changing_other_segments() {
+    let root = tempfile::tempdir().unwrap();
+    for message in [
+        json!([{"type":"at","data":{"qq":42}},{"type":"text","data":{"text":"reply"}},{"type":"at","data":{"qq":"all"}}]),
+        json!("[CQ:at,qq=42]reply[CQ:at,qq=all]"),
+    ] {
+        let mut parts = segments(&json!({"message":message})).unwrap();
+        normalize_private_mentions(&mut parts).unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                json!({"type":"text","data":{"text":"@42 "}}),
+                json!({"type":"text","data":{"text":"reply"}}),
+                json!({"type":"text","data":{"text":"@全体成员 "}}),
+            ]
+        );
+        let encoded = outgoing(root.path(), 42, &parts, true).unwrap();
+        for target in [
+            core::message::Target::Private {
+                uid: String::new(),
+                uin: Some(42),
+            },
+            core::message::Target::Temporary {
+                group_uin: 30,
+                uid: "u_peer".into(),
+                uin: 42,
+            },
+        ] {
+            core::message::encode_message(&target, &encoded, 1, 1).unwrap();
+        }
+        assert_eq!(raw_output(&parts), "@42 reply@全体成员 ");
+    }
+    let mut literal =
+        segments(&json!({"message":"[CQ:at,qq=42]reply","auto_escape":true})).unwrap();
+    normalize_private_mentions(&mut literal).unwrap();
+    assert_eq!(literal[0]["data"]["text"], "[CQ:at,qq=42]reply");
+    let group = segments(&json!({"message":"[CQ:at,qq=all]"})).unwrap();
+    assert!(matches!(
+        outgoing(root.path(), 42, &group, false).unwrap()[0],
+        core::message::OutgoingSegment::At { uin: 0, .. }
+    ));
+    for qq in [Value::Null, json!(0), json!(-1), json!("invalid")] {
+        let mut invalid = vec![json!({"type":"at","data":{"qq":qq}})];
+        assert_eq!(
+            normalize_private_mentions(&mut invalid).unwrap_err()["retcode"],
+            1400
+        );
+    }
+}
+
+#[tokio::test]
 async fn all_standard_honor_types_pass_validation_but_unknown_types_fail() {
     let (_temp, app, record) = fixture().await;
     for kind in [

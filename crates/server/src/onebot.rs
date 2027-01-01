@@ -873,6 +873,21 @@ fn segments(p: &Value) -> Result<Vec<Value>, Value> {
         _ => Err(bad()),
     }
 }
+fn normalize_private_mentions(parts: &mut [Value]) -> Result<(), Value> {
+    for part in parts {
+        if part["type"] != "at" {
+            continue;
+        }
+        // Private chats have no mention metadata; keep the visible text instead.
+        let text = if part["data"]["qq"] == "all" {
+            "@全体成员 ".to_owned()
+        } else {
+            format!("@{} ", id(&part["data"], "qq")?)
+        };
+        *part = json!({"type":"text","data":{"text":text}});
+    }
+    Ok(())
+}
 fn forward_nodes(parts: &[Value]) -> Result<Option<Vec<Value>>, Value> {
     if !parts.iter().any(|p| p["type"] == "node") {
         return Ok(None);
@@ -1405,6 +1420,9 @@ async fn execute(
                     &params,
                 ))
                 .await;
+            }
+            if private {
+                normalize_private_mentions(&mut parts)?;
             }
             if parts.iter().any(|p| p["type"] == "file") {
                 if temporary.is_some() {
